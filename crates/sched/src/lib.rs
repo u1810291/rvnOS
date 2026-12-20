@@ -456,9 +456,21 @@ mod tests {
         assert_eq!(s.block_current(0), Ok(true));
         assert_eq!(s.wake(0), Ok(Some(0)), "blocked: queued again");
         // Peer is ahead in the queue, so thread 0 switches away while queued...
-        assert_eq!(s.schedule(0), Some(Switch { prev: Some(0), next: peer }));
+        assert_eq!(
+            s.schedule(0),
+            Some(Switch {
+                prev: Some(0),
+                next: peer
+            })
+        );
         // ...and runs again on the next rotation instead of being lost.
-        assert_eq!(s.schedule(0), Some(Switch { prev: Some(peer), next: 0 }));
+        assert_eq!(
+            s.schedule(0),
+            Some(Switch {
+                prev: Some(peer),
+                next: 0
+            })
+        );
         assert_eq!(s.thread(0).unwrap().state, State::Running);
 
         // Same race with nothing else queued: the woken thread just keeps running.
@@ -466,7 +478,11 @@ mod tests {
         assert_eq!(s.wake(0), Ok(Some(0)));
         s.cpus[0].queues[1].retain(|&t| t != peer); // only thread 0 queued
         assert_eq!(s.schedule(0), None);
-        assert_eq!(s.thread(0).unwrap().state, State::Running, "must not stay Runnable");
+        assert_eq!(
+            s.thread(0).unwrap().state,
+            State::Running,
+            "must not stay Runnable"
+        );
         assert_eq!(s.block_current(0), Ok(true), "and can block again normally");
     }
 
