@@ -264,6 +264,19 @@ pub fn park() {
     });
 }
 
+/// [`park`] with a deadline: returns after an [`unpark`] or once at least `ms` milliseconds
+/// have passed (rounded up to ticks, as in [`sleep_ms`]). Callers re-check their condition.
+pub fn park_timeout(ms: u64) {
+    let cpu = kcore::cpu::id();
+    let ticks = (ms * crate::tick::HZ).div_ceil(1000).max(1);
+    let until = crate::tick::ticks_on(cpu) + ticks + 1;
+    kcore::irq::without_interrupts(|| {
+        if SCHED.with(|s| s.as_mut().map(|s| s.block_current_until(cpu, until))) == Some(Ok(true)) {
+            reschedule();
+        }
+    });
+}
+
 pub fn unpark(tid: Tid) {
     if let Some(Ok(Some(cpu))) = SCHED.with(|s| s.as_mut().map(|s| s.wake(tid))) {
         poke(cpu);

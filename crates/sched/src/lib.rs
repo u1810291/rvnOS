@@ -286,6 +286,16 @@ impl Scheduler {
         Ok(true)
     }
 
+    /// [`Self::block_current`] with a deadline: the thread wakes on [`Self::wake`] or at tick
+    /// `until`, whichever comes first. A pending wake-up is consumed (returns `false`).
+    pub fn block_current_until(&mut self, cpu: usize, until: u64) -> Result<bool, Error> {
+        if !self.block_current(cpu)? {
+            return Ok(false);
+        }
+        self.sleep_current(cpu, until)?;
+        Ok(true)
+    }
+
     /// Puts the current thread of `cpu` to sleep until tick `until`.
     pub fn sleep_current(&mut self, cpu: usize, until: u64) -> Result<(), Error> {
         let cur = self.current(cpu).ok_or(Error::NotCurrent)?;
@@ -493,6 +503,21 @@ mod tests {
         assert_eq!(s.schedule(0).unwrap().next, 1);
         assert!(!s.tick(0, 9));
         assert!(s.tick(0, 10), "sleeper became runnable; idle must yield");
+        assert_eq!(s.schedule(0).unwrap().next, 0);
+    }
+
+    #[test]
+    fn timed_block_ends_on_wake_or_deadline() {
+        let mut s = one_cpu(1);
+        s.wake(0).unwrap(); // a wake-up that arrives before the block is not lost
+        assert_eq!(s.block_current_until(0, 10), Ok(false));
+        assert_eq!(s.block_current_until(0, 10), Ok(true));
+        assert_eq!(s.schedule(0).unwrap().next, 1);
+        assert_eq!(s.wake(0), Ok(Some(0)), "woken before the deadline");
+        assert_eq!(s.schedule(0).unwrap().next, 0);
+        assert_eq!(s.block_current_until(0, 20), Ok(true));
+        assert_eq!(s.schedule(0).unwrap().next, 1);
+        assert!(s.tick(0, 20), "deadline reached without a wake-up");
         assert_eq!(s.schedule(0).unwrap().next, 0);
     }
 
