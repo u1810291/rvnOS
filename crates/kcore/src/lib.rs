@@ -12,6 +12,8 @@
 
 #![no_std]
 
+extern crate alloc;
+
 #[cfg(not(all(target_arch = "aarch64", target_os = "none")))]
 compile_error!("kcore builds only for aarch64 bare-metal targets (aarch64-unknown-none-softfloat)");
 
@@ -47,7 +49,9 @@ pub mod psci;
 pub mod resources;
 pub mod smp;
 pub mod sync;
+pub mod thread;
 pub mod timer;
 
 core::arch::global_asm!(include_str!("entry.s"));
 core::arch::global_asm!(include_str!("vectors.s"));
+core::arch::global_asm!(include_str!("switch.s"));
