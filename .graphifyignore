@@ -1,0 +1,15 @@
+# Graphify: paths excluded from the knowledge graph (gitignore syntax).
+# Code + markdown docs only; skip build output, lockfiles, binaries and local state.
+target/
+graphify-out/
+.obsidian/
+.claude/
+CLAUDE.local.md
+Cargo.lock
+*.dtb
+*.lock
+*.pdf
+*.png
+*.jpg
+*.jpeg
+*.svg
