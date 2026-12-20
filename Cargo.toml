@@ -8,6 +8,7 @@ members = [
     "crates/hal",
     "crates/mm",
     "crates/devgraph",
+    "crates/sched",
     "crates/drivers/pl011",
     "crates/drivers/samsung-uart",
     "crates/drivers/gic-v3",
@@ -24,6 +25,7 @@ default-members = [
     "crates/hal",
     "crates/mm",
     "crates/devgraph",
+    "crates/sched",
     "crates/drivers/pl011",
     "crates/drivers/samsung-uart",
     "crates/drivers/gic-v3",
@@ -44,6 +46,7 @@ fdt = { path = "crates/fdt" }
 hal = { path = "crates/hal" }
 mm = { path = "crates/mm" }
 devgraph = { path = "crates/devgraph" }
+sched = { path = "crates/sched" }
 kcore = { path = "crates/kcore" }
 pl011 = { path = "crates/drivers/pl011" }
 samsung-uart = { path = "crates/drivers/samsung-uart" }

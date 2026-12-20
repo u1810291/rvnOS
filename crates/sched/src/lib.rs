@@ -1,0 +1,426 @@
+//! Scheduler policy, independent of how threads are switched.
+//!
+//! * Threads are pinned to a CPU (migration is later work). Each CPU has one run queue per
+//!   priority level (0 = highest) and an idle thread that runs only when nothing else can.
+//! * Round robin within a priority level, preempted when the time slice (in timer ticks)
+//!   runs out; a newly runnable thread of higher priority preempts at the next decision
+//!   point.
+//! * `block_current` / `wake` cannot lose a wake-up: a `wake` that arrives while the target
+//!   is still running (before it blocks) is remembered and makes its next `block_current`
+//!   return immediately.
+//!
+//! Every operation is O(threads on the CPU) or better and allocation happens only when a
+//! thread is added. The kernel holds one `Scheduler` behind a lock.
+
+#![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+
+use alloc::collections::VecDeque;
+use alloc::vec::Vec;
+
+pub type Tid = usize;
+pub const PRIORITIES: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    Runnable,
+    Running,
+    Blocked,
+    /// Blocked until the tick counter reaches this value.
+    Sleeping { until: u64 },
+    Exited,
+}
+
+#[derive(Debug, Clone)]
+pub struct Thread {
+    pub cpu: usize,
+    pub priority: u8,
+    pub idle: bool,
+    pub state: State,
+    /// A wake-up that arrived while the thread was not blocked.
+    pub wake_pending: bool,
+    pub slice_left: u32,
+    /// Ticks spent running.
+    pub runtime: u64,
+    /// Times it was switched in.
+    pub switches: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    BadCpu,
+    BadTid,
+    BadPriority,
+    NotCurrent,
+}
+
+struct Cpu {
+    queues: [VecDeque<Tid>; PRIORITIES],
+    current: Option<Tid>,
+    idle: Option<Tid>,
+}
+
+pub struct Scheduler {
+    threads: Vec<Option<Thread>>,
+    cpus: Vec<Cpu>,
+    slice: u32,
+}
+
+/// What the caller must do after `schedule`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Switch {
+    pub prev: Option<Tid>,
+    pub next: Tid,
+}
+
+impl Scheduler {
+    pub fn new(cpus: usize, slice_ticks: u32) -> Self {
+        Self {
+            threads: Vec::new(),
+            cpus: (0..cpus)
+                .map(|_| Cpu { queues: core::array::from_fn(|_| VecDeque::new()), current: None, idle: None })
+                .collect(),
+            slice: slice_ticks.max(1),
+        }
+    }
+
+    pub fn thread(&self, tid: Tid) -> Option<&Thread> {
+        self.threads.get(tid)?.as_ref()
+    }
+
+    pub fn threads(&self) -> impl Iterator<Item = (Tid, &Thread)> {
+        self.threads.iter().enumerate().filter_map(|(i, t)| t.as_ref().map(|t| (i, t)))
+    }
+
+    pub fn current(&self, cpu: usize) -> Option<Tid> {
+        self.cpus.get(cpu)?.current
+    }
+
+    fn cpu(&mut self, cpu: usize) -> Result<&mut Cpu, Error> {
+        self.cpus.get_mut(cpu).ok_or(Error::BadCpu)
+    }
+
+    fn get(&mut self, tid: Tid) -> Result<&mut Thread, Error> {
+        self.threads.get_mut(tid).and_then(Option::as_mut).ok_or(Error::BadTid)
+    }
+
+    /// Adds a thread. `running` marks the context already executing on `cpu` (a boot or
+    /// secondary-CPU context adopted as a thread); otherwise it is queued as runnable.
+    /// An `idle` thread is never queued; it runs when the queues are empty.
+    pub fn add(&mut self, cpu: usize, priority: u8, idle: bool, running: bool) -> Result<Tid, Error> {
+        if usize::from(priority) >= PRIORITIES {
+            return Err(Error::BadPriority);
+        }
+        let slice = self.slice;
+        let c = self.cpu(cpu)?;
+        if running && c.current.is_some() {
+            return Err(Error::NotCurrent);
+        }
+        let tid = self.threads.len();
+        let c = self.cpu(cpu)?;
+        if idle {
+            c.idle = Some(tid);
+        }
+        if running {
+            c.current = Some(tid);
+        } else if !idle {
+            c.queues[usize::from(priority)].push_back(tid);
+        }
+        self.threads.push(Some(Thread {
+            cpu,
+            priority,
+            idle,
+            state: if running { State::Running } else { State::Runnable },
+            wake_pending: false,
+            slice_left: slice,
+            runtime: 0,
+            switches: u64::from(running),
+        }));
+        Ok(tid)
+    }
+
+    fn best_queued(&self, cpu: usize) -> Option<(usize, Tid)> {
+        let c = self.cpus.get(cpu)?;
+        c.queues.iter().enumerate().find_map(|(p, q)| q.front().map(|&t| (p, t)))
+    }
+
+    /// Timer tick on `cpu` at tick count `now`: charges the running thread, wakes sleepers
+    /// whose time has come, and returns whether the CPU should reschedule.
+    pub fn tick(&mut self, cpu: usize, now: u64) -> bool {
+        let sleepers: Vec<Tid> = self
+            .threads()
+            .filter(|(_, t)| t.cpu == cpu && matches!(t.state, State::Sleeping { until } if until <= now))
+            .map(|(i, _)| i)
+            .collect();
+        for tid in sleepers {
+            let _ = self.make_runnable(tid);
+        }
+        let Some(cur) = self.current(cpu) else { return self.best_queued(cpu).is_some() };
+        let Ok(t) = self.get(cur) else { return false };
+        t.runtime += 1;
+        let (prio, idle) = (usize::from(t.priority), t.idle);
+        t.slice_left = t.slice_left.saturating_sub(1);
+        let expired = t.slice_left == 0;
+        match self.best_queued(cpu) {
+            None => false,
+            Some(_) if idle => true,
+            Some((p, _)) => p < prio || (expired && p <= prio),
+        }
+    }
+
+    /// Whether a queued thread should displace the current one right away (used after a
+    /// wake-up, without waiting for the slice to end).
+    pub fn should_preempt(&self, cpu: usize) -> bool {
+        let Some(cur) = self.current(cpu).and_then(|c| self.thread(c)) else {
+            return self.best_queued(cpu).is_some();
+        };
+        match self.best_queued(cpu) {
+            None => false,
+            Some((p, _)) => cur.idle || cur.state != State::Running || p < usize::from(cur.priority),
+        }
+    }
+
+    /// Picks the next thread for `cpu`. A current thread that is still `Running` goes to the
+    /// back of its queue. Returns `None` if the current thread should simply continue.
+    pub fn schedule(&mut self, cpu: usize) -> Option<Switch> {
+        let prev = self.current(cpu);
+        let prev_running = prev.and_then(|p| self.thread(p)).is_some_and(|t| t.state == State::Running);
+        let next = match self.best_queued(cpu) {
+            Some((p, tid)) => {
+                // Keep running a current thread of strictly higher priority.
+                if let Some(cur) = prev.and_then(|p| self.thread(p))
+                    && prev_running
+                    && !cur.idle
+                    && usize::from(cur.priority) < p
+                {
+                    return None;
+                }
+                self.cpus[cpu].queues[p].pop_front();
+                tid
+            }
+            None if prev_running => return None,
+            None => self.cpus.get(cpu)?.idle?,
+        };
+        if let Some(p) = prev
+            && prev_running
+            && p != next
+        {
+            let t = self.threads[p].as_mut()?;
+            t.state = State::Runnable;
+            t.slice_left = self.slice;
+            if !t.idle {
+                let prio = usize::from(t.priority);
+                self.cpus[cpu].queues[prio].push_back(p);
+            }
+        }
+        if prev == Some(next) {
+            return None;
+        }
+        let slice = self.slice;
+        let t = self.threads[next].as_mut()?;
+        t.state = State::Running;
+        t.slice_left = slice;
+        t.switches += 1;
+        self.cpus[cpu].current = Some(next);
+        Some(Switch { prev, next })
+    }
+
+    /// Blocks the current thread of `cpu`, unless a wake-up is already pending (then it
+    /// consumes it and returns `false`: do not switch away).
+    pub fn block_current(&mut self, cpu: usize) -> Result<bool, Error> {
+        let cur = self.current(cpu).ok_or(Error::NotCurrent)?;
+        let t = self.get(cur)?;
+        if t.idle {
+            return Err(Error::NotCurrent);
+        }
+        if t.wake_pending {
+            t.wake_pending = false;
+            return Ok(false);
+        }
+        t.state = State::Blocked;
+        Ok(true)
+    }
+
+    /// Puts the current thread of `cpu` to sleep until tick `until`.
+    pub fn sleep_current(&mut self, cpu: usize, until: u64) -> Result<(), Error> {
+        let cur = self.current(cpu).ok_or(Error::NotCurrent)?;
+        let t = self.get(cur)?;
+        if t.idle {
+            return Err(Error::NotCurrent);
+        }
+        t.state = State::Sleeping { until };
+        Ok(())
+    }
+
+    fn make_runnable(&mut self, tid: Tid) -> Result<usize, Error> {
+        let t = self.get(tid)?;
+        t.state = State::Runnable;
+        let (cpu, prio) = (t.cpu, usize::from(t.priority));
+        self.cpu(cpu)?.queues[prio].push_back(tid);
+        Ok(cpu)
+    }
+
+    /// Wakes `tid`. Returns the CPU whose run queue gained a thread (the caller should poke
+    /// it), or `None` if the thread was not blocked (the wake-up is then remembered).
+    pub fn wake(&mut self, tid: Tid) -> Result<Option<usize>, Error> {
+        let t = self.get(tid)?;
+        match t.state {
+            State::Blocked | State::Sleeping { .. } => self.make_runnable(tid).map(Some),
+            State::Exited => Ok(None),
+            State::Runnable | State::Running => {
+                t.wake_pending = true;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Marks the current thread of `cpu` exited; the caller must switch away and never
+    /// return. The slot is freed by [`Self::reap`].
+    pub fn exit_current(&mut self, cpu: usize) -> Result<Tid, Error> {
+        let cur = self.current(cpu).ok_or(Error::NotCurrent)?;
+        let t = self.get(cur)?;
+        if t.idle {
+            return Err(Error::NotCurrent);
+        }
+        t.state = State::Exited;
+        Ok(cur)
+    }
+
+    /// Removes an exited thread that is no longer current anywhere.
+    pub fn reap(&mut self, tid: Tid) -> bool {
+        let exited = self.thread(tid).is_some_and(|t| t.state == State::Exited);
+        let current = self.cpus.iter().any(|c| c.current == Some(tid));
+        if exited && !current {
+            self.threads[tid] = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One CPU with an adopted running boot thread (tid 0) and an idle thread (tid 1).
+    fn one_cpu(slice: u32) -> Scheduler {
+        let mut s = Scheduler::new(1, slice);
+        assert_eq!(s.add(0, 1, false, true), Ok(0));
+        assert_eq!(s.add(0, PRIORITIES as u8 - 1, true, false), Ok(1));
+        s
+    }
+
+    #[test]
+    fn round_robin_within_a_priority() {
+        let mut s = one_cpu(1);
+        let a = s.add(0, 1, false, false).unwrap();
+        let b = s.add(0, 1, false, false).unwrap();
+        let mut order = Vec::new();
+        for _ in 0..6 {
+            let sw = s.schedule(0).unwrap();
+            order.push(sw.next);
+        }
+        assert_eq!(order, [a, b, 0, a, b, 0]);
+    }
+
+    #[test]
+    fn slice_expiry_and_priority_drive_tick_decisions() {
+        let mut s = one_cpu(2);
+        assert!(!s.tick(0, 1), "alone: keep running");
+        let low = s.add(0, 2, false, false).unwrap();
+        assert!(!s.tick(0, 2), "lower priority waits even after the slice ends");
+        let peer = s.add(0, 1, false, false).unwrap();
+        assert!(s.tick(0, 3), "slice already used up and a same-priority peer is now queued");
+        assert_eq!(s.schedule(0), Some(Switch { prev: Some(0), next: peer }));
+        assert!(!s.tick(0, 4), "peer's fresh slice of 2 not yet used up");
+        assert!(s.tick(0, 5), "peer's slice expired, boot thread queued");
+        assert_eq!(s.schedule(0), Some(Switch { prev: Some(peer), next: 0 }));
+        let high = s.add(0, 0, false, false).unwrap();
+        assert!(s.tick(0, 6), "higher priority preempts immediately");
+        assert_eq!(s.schedule(0).unwrap().next, high);
+        let _ = low;
+    }
+
+    #[test]
+    fn idle_runs_only_when_nothing_else_can() {
+        let mut s = one_cpu(1);
+        assert_eq!(s.block_current(0), Ok(true));
+        assert_eq!(s.schedule(0), Some(Switch { prev: Some(0), next: 1 }));
+        assert_eq!(s.wake(0), Ok(Some(0)));
+        assert!(s.should_preempt(0), "idle yields to a woken thread");
+        assert_eq!(s.schedule(0), Some(Switch { prev: Some(1), next: 0 }));
+        assert_eq!(s.schedule(0), None, "no one else runnable: keep running");
+    }
+
+    #[test]
+    fn wake_before_block_is_not_lost() {
+        let mut s = one_cpu(1);
+        assert_eq!(s.wake(0), Ok(None), "target still running: remembered");
+        assert_eq!(s.block_current(0), Ok(false), "block consumes the pending wake");
+        assert_eq!(s.thread(0).unwrap().state, State::Running);
+        assert_eq!(s.block_current(0), Ok(true), "no wake pending: really blocks");
+    }
+
+    #[test]
+    fn sleepers_wake_on_their_tick() {
+        let mut s = one_cpu(1);
+        s.sleep_current(0, 10).unwrap();
+        assert_eq!(s.schedule(0).unwrap().next, 1);
+        assert!(!s.tick(0, 9));
+        assert!(s.tick(0, 10), "sleeper became runnable; idle must yield");
+        assert_eq!(s.schedule(0).unwrap().next, 0);
+    }
+
+    #[test]
+    fn exit_and_reap() {
+        let mut s = one_cpu(1);
+        let t = s.add(0, 1, false, false).unwrap();
+        assert_eq!(s.schedule(0).unwrap().next, t);
+        assert_eq!(s.exit_current(0), Ok(t));
+        assert!(!s.reap(t), "still current");
+        assert_eq!(s.schedule(0), Some(Switch { prev: Some(t), next: 0 }));
+        assert!(s.reap(t));
+        assert!(s.thread(t).is_none());
+        assert_eq!(s.wake(t), Err(Error::BadTid));
+    }
+
+    #[test]
+    fn idle_cannot_block_or_exit() {
+        let mut s = one_cpu(1);
+        s.block_current(0).unwrap();
+        s.schedule(0).unwrap();
+        assert_eq!(s.block_current(0), Err(Error::NotCurrent));
+        assert_eq!(s.exit_current(0), Err(Error::NotCurrent));
+    }
+
+    #[test]
+    fn fairness_simulation() {
+        // 4 CPU-bound threads plus the boot thread sharing one CPU for 1000 ticks.
+        let mut s = one_cpu(1);
+        let workers: Vec<Tid> = (0..4).map(|_| s.add(0, 1, false, false).unwrap()).collect();
+        for now in 1..=1000 {
+            if s.tick(0, now) {
+                s.schedule(0);
+            }
+        }
+        let shares: Vec<u64> = workers.iter().map(|&w| s.thread(w).unwrap().runtime).collect();
+        let (min, max) = (shares.iter().min().unwrap(), shares.iter().max().unwrap());
+        assert!(max - min <= 1, "{shares:?}");
+        assert_eq!(s.thread(0).unwrap().runtime + shares.iter().sum::<u64>(), 1000);
+    }
+
+    #[test]
+    fn per_cpu_queues_are_independent() {
+        let mut s = Scheduler::new(2, 1);
+        s.add(0, 1, true, true).unwrap();
+        s.add(1, 1, true, true).unwrap();
+        let t = s.add(1, 1, false, false).unwrap();
+        assert_eq!(s.schedule(0), None, "cpu0 has nothing queued");
+        assert_eq!(s.schedule(1).unwrap().next, t);
+        assert_eq!(s.add(2, 1, false, false), Err(Error::BadCpu));
+        assert_eq!(s.add(0, 9, false, false), Err(Error::BadPriority));
+    }
+}

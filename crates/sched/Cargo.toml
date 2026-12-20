@@ -1,0 +1,9 @@
+[package]
+name = "sched"
+description = "Scheduler policy: per-CPU priority run queues, time slices, sleep/block/wake without lost wake-ups. Safe and host-testable; the kernel does the context switching."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

@@ -101,6 +101,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sched"
+version = "0.1.0"
+
+[[package]]
 name = "virtio-mmio"
 version = "0.1.0"
 dependencies = [
