@@ -30,7 +30,14 @@ CMD=(qemu-system-aarch64 -M "virt,gic-version=3$EL2" ${ACCEL[@]+"${ACCEL[@]}"} -
 # Watchdog: QEMU ignores SIGALRM-style timeouts, so kill it outright after TIMEOUT seconds.
 flag="$(mktemp -t qemu-timeout)"; rm -f "$flag"
 "${CMD[@]}" & pid=$!
-( sleep "$TIMEOUT"; kill -0 "$pid" 2>/dev/null && touch "$flag" && kill -KILL "$pid" ) 2>/dev/null &
+# The watchdog must not hold the caller's stdout/stderr (a pipe would stay open until the
+# sleep ends) and must not leave its sleep behind when cancelled.
+(
+  trap 'kill "$sp" 2>/dev/null; exit 0' TERM
+  sleep "$TIMEOUT" & sp=$!
+  wait "$sp"
+  kill -0 "$pid" 2>/dev/null && touch "$flag" && kill -KILL "$pid"
+) >/dev/null 2>&1 &
 watchdog=$!
 status=0; wait "$pid" || status=$?
 kill "$watchdog" 2>/dev/null || true; wait "$watchdog" 2>/dev/null || true
