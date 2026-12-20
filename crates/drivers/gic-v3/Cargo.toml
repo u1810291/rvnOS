@@ -1,0 +1,15 @@
+[package]
+name = "gic-v3"
+description = "Arm GICv3 distributor and redistributor"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+mmio.workspace = true
+
+[dev-dependencies]
+mmio = { workspace = true, features = ["mock"] }
+
+[lints]
+workspace = true

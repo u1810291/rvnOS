@@ -14,6 +14,13 @@ name = "fdt"
 version = "0.1.0"
 
 [[package]]
+name = "gic-v3"
+version = "0.1.0"
+dependencies = [
+ "mmio",
+]
+
+[[package]]
 name = "hal"
 version = "0.1.0"
 
