@@ -52,6 +52,13 @@ pub fn read_byte() -> Option<u8> {
     CONSOLE.get()?.read_byte()
 }
 
+/// Writes raw bytes (e.g. from user space) under the output lock.
+pub fn write_bytes(bytes: &[u8]) {
+    if let Some(console) = CONSOLE.get() {
+        OUTPUT.with_reentrant(|| console.write_bytes(bytes));
+    }
+}
+
 /// Prints atomically with respect to other CPUs and this CPU's interrupt handlers. A panic
 /// while this CPU is printing still gets its message out (re-entrant path).
 pub fn print(args: fmt::Arguments<'_>) {

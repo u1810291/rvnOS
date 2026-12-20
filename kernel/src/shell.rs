@@ -40,7 +40,7 @@ fn execute(command: &str, fdt: &Fdt) {
     match command.trim() {
         "" => {}
         "help" => kprintln!(
-            "commands: uptime, cpus, threads, timeline, mem, devices, dt, date, selftest, poweroff, reboot"
+            "commands: uptime, cpus, threads, ps, timeline, mem, devices, dt, date, selftest, poweroff, reboot"
         ),
         "cpus" => {
             for (cpu, d) in crate::smp::cpus().iter().enumerate() {
@@ -55,6 +55,11 @@ fn execute(command: &str, fdt: &Fdt) {
                     },
                     crate::tick::ticks_on(cpu)
                 );
+            }
+        }
+        "ps" => {
+            for (pid, name, status, written) in crate::process::list() {
+                kprintln!("{pid:>3} {name:<8} {status:?}, wrote {written} bytes");
             }
         }
         "threads" => {

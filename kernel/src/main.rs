@@ -7,6 +7,7 @@
 //! 3. device graph from the DT (GIC, timer, RTC, GPIO, keys, virtio, ...), each probe after
 //!    its suppliers → IRQs on → scheduler (boot context becomes a thread) → secondary
 //!    CPUs (PSCI CPU_ON, each adopting its context as its idle thread) → `ready`
+//! 5. the first user process, `init` (user/init, embedded), runs at EL0
 //! 4. optional self-test (`selftest` on the command line), then the debug shell.
 //!
 //! No hard-coded board addresses: the same binary discovers QEMU `virt` and the Pixel 6 Pro
@@ -34,6 +35,7 @@ mod gpio;
 mod interrupts;
 mod memory;
 mod power;
+mod process;
 mod rtc;
 mod sched;
 mod selftest;
@@ -102,6 +104,7 @@ fn boot(info: &'static BootInfo) -> ! {
             Ok(()) => timeline::mark("sched"),
             Err(e) => kprintln!("boot: scheduler not started: {e}"),
         }
+        process::init();
     }
     if interrupts::is_ready() && !cmdline.has("nosmp") {
         smp::start(&fdt);
@@ -124,6 +127,12 @@ fn boot(info: &'static BootInfo) -> ! {
     }
     if cmdline.has("poweroff") {
         power::off();
+    }
+    if sched::is_running() && !cmdline.has("noinit") {
+        match process::spawn("init", process::INIT_ELF, 0, 0, 0) {
+            Ok(pid) => kprintln!("boot: started init (pid {pid})"),
+            Err(e) => kprintln!("boot: cannot start init: {e}"),
+        }
     }
     shell::run(&fdt)
 }

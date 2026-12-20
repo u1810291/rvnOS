@@ -22,6 +22,7 @@ samsung-uart.workspace = true
 gic-v3.workspace = true
 devgraph.workspace = true
 sched.workspace = true
+elf.workspace = true
 pl031.workspace = true
 pl061.workspace = true
 virtio-mmio.workspace = true

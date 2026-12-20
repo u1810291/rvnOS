@@ -18,7 +18,9 @@ use gic_v3::Trigger;
 use kcore::smp::MAX_CPUS;
 use kcore::sync::IrqCell;
 use kcore::thread::Thread;
-use sched::{Scheduler, State, Tid};
+use sched::{Scheduler, State};
+
+pub use sched::Tid;
 
 pub use sched::PRIORITIES;
 
@@ -59,7 +61,8 @@ pub fn init() -> Result<(), &'static str> {
     let ctx = kcore::thread::adopt_current(boot).ok_or("boot CPU already has a thread")?;
     CONTEXTS.with(|c| c.insert(boot, ctx));
     NAMES.with(|n| n.insert(boot, "boot"));
-    spawn_inner(0, PRIO_IDLE, true, "idle0", idle_main, 0).ok_or("cannot create idle thread")?;
+    spawn_inner(0, PRIO_IDLE, true, "idle0", idle_main, 0, None)
+        .ok_or("cannot create idle thread")?;
     Ok(())
 }
 
@@ -96,13 +99,14 @@ fn spawn_inner(
     name: &'static str,
     f: fn(usize),
     arg: usize,
+    aspace: Option<Arc<kcore::mm::AddressSpace>>,
 ) -> Option<Tid> {
     SCHED.with(|s| {
         let s = s.as_mut()?;
         // Create the context before the thread becomes runnable, under the scheduler lock,
         // so no CPU can pick it up half-built.
         let tid = s.next_tid();
-        let ctx = kcore::thread::create(tid, thread_main, tid, STACK_PAGES, None)?;
+        let ctx = kcore::thread::create(tid, thread_main, tid, STACK_PAGES, aspace)?;
         let added = s.add(cpu, priority, idle, false).ok()?;
         if added != tid {
             return None;
@@ -125,10 +129,31 @@ pub fn spawn(
     if usize::from(priority) >= PRIORITIES - 1 || cpu >= MAX_CPUS {
         return None;
     }
-    let tid = spawn_inner(cpu, priority, false, name, f, arg)?;
+    spawn_with(cpu, priority, name, f, arg, None)
+}
+
+/// Like [`spawn`], with the thread running on a user address space (TTBR0) when switched in.
+pub fn spawn_with(
+    cpu: usize,
+    priority: u8,
+    name: &'static str,
+    f: fn(usize),
+    arg: usize,
+    aspace: Option<Arc<kcore::mm::AddressSpace>>,
+) -> Option<Tid> {
+    if usize::from(priority) >= PRIORITIES - 1 || cpu >= MAX_CPUS {
+        return None;
+    }
+    let tid = spawn_inner(cpu, priority, false, name, f, arg, aspace)?;
     poke(cpu);
     preempt_now_if_needed(cpu);
     Some(tid)
+}
+
+/// Thread running on this CPU.
+pub fn current() -> Option<Tid> {
+    let cpu = kcore::cpu::id();
+    SCHED.with(|s| s.as_ref().and_then(|s| s.current(cpu)))
 }
 
 /// After making a thread runnable on this CPU from thread context: switch now if it should
