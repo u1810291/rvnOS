@@ -9,9 +9,13 @@
 //!
 //! Every access is bounds- and alignment-checked against the region, so a driver bug becomes a
 //! panic with a register offset instead of a stray write to some other device.
+//!
+//! Memory shared with devices (DMA) has the same shape: the [`dma::DmaMemory`] trait, with
+//! the real buffers in `kcore::dma` and a fake RAM in [`mock::MockRam`].
 
 #![cfg_attr(not(test), no_std)]
 
+pub mod dma;
 #[cfg(any(test, feature = "mock"))]
 pub mod mock;
 

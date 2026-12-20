@@ -6,14 +6,21 @@
 //! * [`MockIo::on_write`] installs a hook that models hardware side effects of a write
 //!   (for example, clearing GICR_WAKER.ProcessorSleep also clearing ChildrenAsleep).
 //! * Every access is logged in order, with its width, so tests can assert exact sequences.
+//!
+//! [`MockRam`] is fake physical memory for DMA: drivers get [`MockDma`] buffers from it
+//! through [`DmaAllocator`], and a device model in the test reads and writes the same bytes
+//! by bus address.
 
 extern crate std;
 
 use std::boxed::Box;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
+use std::rc::Rc;
+use std::vec;
 use std::vec::Vec;
 
+use crate::dma::{DmaAllocator, DmaMemory, check_range};
 use crate::{Io, check_access};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,9 +188,237 @@ impl Io for MockIo {
     }
 }
 
+/// Bus address of the first byte of every [`MockRam`].
+pub const MOCK_RAM_BASE: u64 = 0x4000_0000;
+const PAGE: usize = 4096;
+
+struct Ram {
+    bytes: Vec<u8>,
+    next: usize,
+    allocs_left: Option<usize>,
+}
+
+/// Fake physical memory shared by the driver under test (through [`MockDma`] buffers) and a
+/// device model (through bus addresses). Clones share the same memory.
+#[derive(Clone)]
+pub struct MockRam(Rc<RefCell<Ram>>);
+
+impl MockRam {
+    pub fn new(size: usize) -> Self {
+        Self(Rc::new(RefCell::new(Ram {
+            bytes: vec![0; size],
+            next: 0,
+            allocs_left: None,
+        })))
+    }
+
+    /// Makes allocations fail after `n` more succeed.
+    pub fn fail_allocs_after(&self, n: usize) {
+        self.0.borrow_mut().allocs_left = Some(n);
+    }
+
+    #[track_caller]
+    fn index(&self, bus: u64, len: usize) -> usize {
+        let size = self.0.borrow().bytes.len();
+        let offset = bus
+            .checked_sub(MOCK_RAM_BASE)
+            .and_then(|o| usize::try_from(o).ok())
+            .filter(|&o| o.checked_add(len).is_some_and(|end| end <= size));
+        offset.unwrap_or_else(|| panic!("device access {bus:#x}+{len} outside mock RAM"))
+    }
+
+    /// Device-side read at a bus address.
+    #[track_caller]
+    pub fn read(&self, bus: u64, dst: &mut [u8]) {
+        let i = self.index(bus, dst.len());
+        dst.copy_from_slice(&self.0.borrow().bytes[i..i + dst.len()]);
+    }
+
+    /// Device-side write at a bus address.
+    #[track_caller]
+    pub fn write(&self, bus: u64, src: &[u8]) {
+        let i = self.index(bus, src.len());
+        self.0.borrow_mut().bytes[i..i + src.len()].copy_from_slice(src);
+    }
+
+    #[track_caller]
+    pub fn bytes(&self, bus: u64, len: usize) -> Vec<u8> {
+        let mut v = vec![0; len];
+        self.read(bus, &mut v);
+        v
+    }
+
+    #[track_caller]
+    pub fn read_u16(&self, bus: u64) -> u16 {
+        let mut b = [0; 2];
+        self.read(bus, &mut b);
+        u16::from_le_bytes(b)
+    }
+
+    #[track_caller]
+    pub fn read_u32(&self, bus: u64) -> u32 {
+        let mut b = [0; 4];
+        self.read(bus, &mut b);
+        u32::from_le_bytes(b)
+    }
+
+    #[track_caller]
+    pub fn read_u64(&self, bus: u64) -> u64 {
+        let mut b = [0; 8];
+        self.read(bus, &mut b);
+        u64::from_le_bytes(b)
+    }
+
+    #[track_caller]
+    pub fn write_u16(&self, bus: u64, value: u16) {
+        self.write(bus, &value.to_le_bytes());
+    }
+
+    #[track_caller]
+    pub fn write_u32(&self, bus: u64, value: u32) {
+        self.write(bus, &value.to_le_bytes());
+    }
+
+    /// Bytes handed out so far (allocations are never reused).
+    pub fn used(&self) -> usize {
+        self.0.borrow().next
+    }
+}
+
+impl DmaAllocator for MockRam {
+    type Memory = MockDma;
+
+    fn alloc(&self, size: usize) -> Option<MockDma> {
+        let mut ram = self.0.borrow_mut();
+        if let Some(left) = ram.allocs_left.as_mut() {
+            if *left == 0 {
+                return None;
+            }
+            *left -= 1;
+        }
+        let start = ram.next;
+        let end = start.checked_add(size.max(1).next_multiple_of(PAGE))?;
+        if end > ram.bytes.len() {
+            return None;
+        }
+        ram.next = end;
+        Some(MockDma {
+            ram: self.clone(),
+            start,
+            size,
+        })
+    }
+}
+
+/// A buffer inside a [`MockRam`].
+pub struct MockDma {
+    ram: MockRam,
+    start: usize,
+    size: usize,
+}
+
+impl MockDma {
+    #[track_caller]
+    fn at(&self, offset: usize, len: usize, align: usize) -> usize {
+        check_range(self.size, offset, len, align);
+        self.start + offset
+    }
+}
+
+impl DmaMemory for MockDma {
+    fn bus_address(&self) -> u64 {
+        MOCK_RAM_BASE + self.start as u64
+    }
+    fn size(&self) -> usize {
+        self.size
+    }
+    fn read16(&self, offset: usize) -> u16 {
+        let i = self.at(offset, 2, 2);
+        let ram = self.ram.0.borrow();
+        u16::from_le_bytes([ram.bytes[i], ram.bytes[i + 1]])
+    }
+    fn read32(&self, offset: usize) -> u32 {
+        let mut b = [0; 4];
+        self.read_bytes_aligned(offset, &mut b, 4);
+        u32::from_le_bytes(b)
+    }
+    fn read64(&self, offset: usize) -> u64 {
+        let mut b = [0; 8];
+        self.read_bytes_aligned(offset, &mut b, 8);
+        u64::from_le_bytes(b)
+    }
+    fn write16(&self, offset: usize, value: u16) {
+        self.write_bytes_aligned(offset, &value.to_le_bytes(), 2)
+    }
+    fn write32(&self, offset: usize, value: u32) {
+        self.write_bytes_aligned(offset, &value.to_le_bytes(), 4)
+    }
+    fn write64(&self, offset: usize, value: u64) {
+        self.write_bytes_aligned(offset, &value.to_le_bytes(), 8)
+    }
+    fn read_bytes(&self, offset: usize, dst: &mut [u8]) {
+        self.read_bytes_aligned(offset, dst, 1)
+    }
+    fn write_bytes(&self, offset: usize, src: &[u8]) {
+        self.write_bytes_aligned(offset, src, 1)
+    }
+    fn fill(&self, offset: usize, len: usize, value: u8) {
+        let i = self.at(offset, len, 1);
+        self.ram.0.borrow_mut().bytes[i..i + len].fill(value);
+    }
+}
+
+impl MockDma {
+    #[track_caller]
+    fn read_bytes_aligned(&self, offset: usize, dst: &mut [u8], align: usize) {
+        let i = self.at(offset, dst.len(), align);
+        dst.copy_from_slice(&self.ram.0.borrow().bytes[i..i + dst.len()]);
+    }
+
+    #[track_caller]
+    fn write_bytes_aligned(&self, offset: usize, src: &[u8], align: usize) {
+        let i = self.at(offset, src.len(), align);
+        self.ram.0.borrow_mut().bytes[i..i + src.len()].copy_from_slice(src);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dma_buffers_share_ram_with_the_device_side() {
+        let ram = MockRam::new(4 * PAGE);
+        let a = ram.alloc(100).unwrap();
+        let b = ram.alloc(PAGE + 1).unwrap();
+        assert_eq!(a.bus_address(), MOCK_RAM_BASE);
+        assert_eq!(b.bus_address(), MOCK_RAM_BASE + PAGE as u64, "page-aligned");
+        assert!(ram.alloc(PAGE + 1).is_none(), "only one page left");
+        b.write32(4, 0xdead_beef);
+        assert_eq!(ram.read_u32(b.bus_address() + 4), 0xdead_beef);
+        ram.write_u16(a.bus_address() + 2, 0x1234);
+        assert_eq!(a.read16(2), 0x1234);
+        a.fill(8, 4, 0xaa);
+        assert_eq!(
+            ram.bytes(a.bus_address() + 7, 6),
+            [0, 0xaa, 0xaa, 0xaa, 0xaa, 0]
+        );
+    }
+
+    #[test]
+    fn allocation_failure_injection() {
+        let ram = MockRam::new(8 * PAGE);
+        ram.fail_allocs_after(1);
+        assert!(ram.alloc(1).is_some());
+        assert!(ram.alloc(1).is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "outside")]
+    fn dma_overrun_panics() {
+        let ram = MockRam::new(PAGE);
+        ram.alloc(16).unwrap().read64(12);
+    }
 
     #[test]
     fn scripted_reads_then_stored_value() {
