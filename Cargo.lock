@@ -40,6 +40,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "kernel"
+version = "0.1.0"
+dependencies = [
+ "devgraph",
+ "fdt",
+ "gic-v3",
+ "hal",
+ "kcore",
+ "mm",
+ "mmio",
+ "pl011",
+ "pl031",
+ "pl061",
+ "samsung-uart",
+ "virtio-mmio",
+]
+
+[[package]]
 name = "mm"
 version = "0.1.0"
 dependencies = [

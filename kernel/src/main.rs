@@ -1,0 +1,198 @@
+//! Kernel: boot orchestration and services, written in safe Rust on top of `kcore`.
+//!
+//! Boot phases (each boundary is timestamped, see `timeline`):
+//! 0. kernel entry (T0, counter read by the first instruction in `entry.s`)
+//! 1. DTB → console (stdout-path) → banner
+//! 2. memory plan → page tables → MMU + caches on → frames → heap
+//! 3. device graph from the DT (GIC, timer, RTC, GPIO, keys, virtio, ...), each probe after
+//!    its suppliers → IRQs on → secondary CPUs (PSCI CPU_ON) → `ready`
+//! 4. optional self-test (`selftest` on the command line), then the debug shell.
+//!
+//! No hard-coded board addresses: the same binary discovers QEMU `virt` and the Pixel 6 Pro
+//! (GS101) from the device tree the bootloader passes.
+
+#![no_std]
+#![no_main]
+#![deny(unsafe_code)]
+
+extern crate alloc;
+
+macro_rules! kprint {
+    ($($arg:tt)*) => { $crate::console::print(format_args!($($arg)*)) };
+}
+
+macro_rules! kprintln {
+    () => { $crate::console::print(format_args!("\n")) };
+    ($($arg:tt)*) => { $crate::console::print(format_args!("{}\n", format_args!($($arg)*))) };
+}
+
+mod cmdline;
+mod console;
+mod devices;
+mod gpio;
+mod interrupts;
+mod memory;
+mod power;
+mod rtc;
+mod selftest;
+mod shell;
+mod smp;
+mod tick;
+mod timeline;
+mod virtio;
+
+use fdt::Fdt;
+use kcore::boot::BootInfo;
+
+// The two symbols the trusted core calls; everything below them is safe Rust.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+extern "Rust" fn kernel_main(info: &'static BootInfo) -> ! {
+    boot(info)
+}
+
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+extern "Rust" fn kernel_secondary_main(cpu: usize) -> ! {
+    smp::secondary_main(cpu)
+}
+
+fn boot(info: &'static BootInfo) -> ! {
+    timeline::record("kernel-entry", info.t0);
+
+    // Without a DTB there is no console to complain on: park. On the Pixel, a silent hang
+    // here is diagnosed with experiment E3 (UART adapter attached).
+    let Some(fdt) = info.dtb.and_then(|d| Fdt::new(d).ok()) else {
+        kcore::cpu::halt()
+    };
+    for ram in fdt.memory() {
+        let _ = kcore::resources::add_ram(ram.base, ram.size);
+    }
+    match devices::console_from_dt(&fdt) {
+        Ok(console) => console::install(console),
+        Err(_) => kcore::cpu::halt(),
+    }
+    timeline::mark("console");
+    banner(info, &fdt);
+
+    let cmdline = cmdline::Cmdline::new(fdt.bootargs().unwrap_or(""));
+    kprintln!("  cmdline    : \"{}\"", cmdline.as_str());
+    power::init(&fdt, cmdline.has("selftest") || cmdline.has("poweroff"));
+    kcore::exception::set_sync_handler(selftest::sync_hook);
+
+    if let Err(e) = memory::init(&fdt, info) {
+        panic!("memory: {e}");
+    }
+    timeline::mark("memory");
+
+    let devices = devices::probe_all(fdt, &cmdline);
+    timeline::mark("devices");
+    if interrupts::is_ready() {
+        kcore::irq::enable();
+    } else {
+        kprintln!("boot: no interrupt controller bound; interrupts stay masked");
+    }
+    if !devices.healthy() {
+        kprintln!("boot: continuing with a degraded device set");
+    }
+    if interrupts::is_ready() && !cmdline.has("nosmp") {
+        smp::start(&fdt);
+        timeline::mark("smp");
+    }
+    timeline::mark("ready");
+    kprintln!(
+        "boot: ready, {} us after kernel entry",
+        timeline::since_entry_us("ready")
+    );
+
+    if cmdline.has("selftest") {
+        let ok = selftest::run(&fdt, Some(info), cmdline.has("selftest.slow"));
+        timeline::print();
+        kprintln!("SELFTEST: {}", if ok { "PASS" } else { "FAIL" });
+    }
+    if cmdline.has("crashtest") {
+        kprintln!("crashtest: raising an unhandled exception");
+        kcore::cpu::unhandled_breakpoint();
+    }
+    if cmdline.has("poweroff") {
+        power::off();
+    }
+    shell::run(&fdt)
+}
+
+fn banner(info: &BootInfo, fdt: &Fdt) {
+    let freq = kcore::timer::frequency();
+    let midr = kcore::cpu::midr();
+    let root = fdt.root();
+    kprintln!();
+    kprintln!(
+        "kernel {} ({} build)",
+        env!("CARGO_PKG_VERSION"),
+        if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        }
+    );
+    kprintln!(
+        "  model      : {}",
+        root.and_then(|r| r.prop_str("model")).unwrap_or("?")
+    );
+    kprintln!(
+        "  compatible : {}",
+        root.and_then(|r| r.prop_str("compatible")).unwrap_or("?")
+    );
+    kprintln!(
+        "  cpu        : {} (MIDR {:#010x}, MPIDR {:#x})",
+        kcore::cpu::core_name(midr),
+        midr,
+        kcore::cpu::mpidr()
+    );
+    kprintln!(
+        "  entry EL   : EL{}{}",
+        info.entry_el,
+        if info.entry_el == 2 {
+            " (dropped to EL1)"
+        } else {
+            ""
+        }
+    );
+    kprintln!(
+        "  image      : {:#x}..{:#x} ({} KiB incl. BSS and boot stack)",
+        info.load_base,
+        info.load_base + info.image_size,
+        info.image_size / 1024
+    );
+    kprintln!(
+        "  dtb        : {:#x} ({} bytes)",
+        info.dtb_phys,
+        fdt.total_size()
+    );
+    if let Some((node, _)) = fdt.stdout() {
+        kprintln!("  console    : {} ({})", node.path(), console::kind());
+    }
+    kprintln!(
+        "  counter    : {} Hz, T0 = {} ticks = {} us since counter start",
+        freq,
+        info.t0,
+        kcore::timer::ticks_to_us(info.t0, freq)
+    );
+    for r in fdt.memory() {
+        kprintln!(
+            "  memory     : {:#x}..{:#x} ({} MiB)",
+            r.base,
+            r.base + r.size,
+            r.size >> 20
+        );
+    }
+    for r in fdt.reservations() {
+        kprintln!("  memreserve : {:#x}..{:#x}", r.base, r.base + r.size);
+    }
+}
+
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    kcore::irq::disable();
+    kprintln!("\nKERNEL PANIC: {info}");
+    power::panic_action()
+}

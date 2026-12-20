@@ -1,0 +1,524 @@
+//! Boot self-tests (`selftest` on the command line). Output lines `TEST <name>: PASS|FAIL`.
+
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+use fdt::Fdt;
+use kcore::boot::BootInfo;
+use kcore::exception::{EC_DABT_CURRENT, Esr, TrapFrame};
+use kcore::resources::{ClaimError, claim_mmio};
+
+// Touched only by the boot CPU and its synchronous exceptions: plain loads and stores.
+static BRK_HITS: AtomicU32 = AtomicU32::new(0);
+/// Address a self-test expects a data abort on (0 = none expected).
+static EXPECTED_FAULT: AtomicU64 = AtomicU64::new(0);
+/// ESR of the last expected data abort.
+static FAULT_ESR: AtomicU64 = AtomicU64::new(0);
+
+/// Synchronous exception hook: skips the self-test breakpoint and expected probe faults,
+/// rejects everything else.
+pub fn sync_hook(frame: &mut TrapFrame) -> bool {
+    let esr = Esr(frame.esr);
+    if esr.brk_immediate() == Some(kcore::cpu::SELFTEST_BRK_IMM) {
+        frame.elr += 4;
+        BRK_HITS.fetch_add(1, Ordering::Relaxed); // self-tests run after the MMU is on
+        return true;
+    }
+    let expected = EXPECTED_FAULT.load(Ordering::Relaxed);
+    if expected != 0 && esr.class() == EC_DABT_CURRENT && frame.far == expected {
+        EXPECTED_FAULT.store(0, Ordering::Relaxed);
+        FAULT_ESR.store(frame.esr, Ordering::Relaxed);
+        frame.elr += 4;
+        return true;
+    }
+    false
+}
+
+struct Results {
+    passed: u32,
+    total: u32,
+}
+
+impl Results {
+    fn skip(&self, name: &str, why: &str) {
+        kprintln!("TEST {name}: SKIP ({why})");
+    }
+
+    fn check(&mut self, name: &str, ok: bool, detail: core::fmt::Arguments<'_>) {
+        self.total += 1;
+        if ok {
+            self.passed += 1;
+        }
+        kprintln!(
+            "TEST {name}: {} ({detail})",
+            if ok { "PASS" } else { "FAIL" }
+        );
+    }
+}
+
+pub fn run(fdt: &Fdt, info: Option<&BootInfo>, slow: bool) -> bool {
+    let mut r = Results {
+        passed: 0,
+        total: 0,
+    };
+
+    let first_ram = fdt.memory().next();
+    r.check(
+        "dt-memory",
+        first_ram.is_some(),
+        format_args!("{} region(s)", fdt.memory().count()),
+    );
+
+    let console = fdt.stdout().and_then(|(n, _)| n.mmio_region(0));
+    let again = console.map(|c| claim_mmio(c.base, c.size).err());
+    r.check(
+        "mmio-exclusive",
+        again == Some(Some(ClaimError::AlreadyClaimed)),
+        format_args!("second console claim -> {again:?}"),
+    );
+    let ram_claim = first_ram.map(|m| claim_mmio(m.base, 0x1000).err());
+    r.check(
+        "mmio-not-ram",
+        ram_claim == Some(Some(ClaimError::OverlapsRam)),
+        format_args!("claim in RAM -> {ram_claim:?}"),
+    );
+
+    let before = BRK_HITS.load(Ordering::Relaxed);
+    kcore::cpu::selftest_breakpoint();
+    let hits = BRK_HITS.load(Ordering::Relaxed) - before;
+    r.check(
+        "exception-brk",
+        hits == 1,
+        format_args!("{hits} BRK exception(s) taken and returned"),
+    );
+
+    if crate::tick::running() {
+        timer_test(&mut r);
+    } else {
+        r.check("timer-irq", false, format_args!("no timer bound"));
+    }
+    devgraph_test(&mut r);
+    rtc_tests(&mut r, slow);
+    mmu_tests(&mut r, console.map(|c| c.base));
+    frame_test(&mut r, info);
+    heap_test(&mut r);
+    smp_tests(&mut r);
+
+    kprintln!("selftest: {}/{} passed", r.passed, r.total);
+    r.passed == r.total
+}
+
+fn timer_test(r: &mut Results) {
+    const TICKS: u64 = 20;
+    let period = crate::tick::period();
+    let freq = crate::tick::frequency();
+    let start_ticks = crate::tick::ticks();
+    let start = kcore::timer::counter();
+    let give_up = start + 5 * TICKS * period + freq;
+    while crate::tick::ticks() < start_ticks + TICKS && kcore::timer::counter() < give_up {
+        kcore::cpu::wait_for_interrupt();
+    }
+    let elapsed = kcore::timer::counter() - start;
+    let got = crate::tick::ticks() - start_ticks;
+    // The first tick may land anywhere in the current period, so the floor is TICKS - 1.
+    let ok = got >= TICKS && elapsed >= (TICKS - 1) * period && elapsed <= 3 * TICKS * period;
+    r.check(
+        "timer-irq",
+        ok,
+        format_args!(
+            "{got} ticks in {} us, expected ~{} us; late {}, unhandled IRQs {}",
+            kcore::timer::ticks_to_us(elapsed, freq),
+            kcore::timer::ticks_to_us(TICKS * period, freq),
+            crate::tick::late_ticks(),
+            crate::interrupts::unhandled_count()
+        ),
+    );
+}
+
+static DATA_PROBE: AtomicU32 = AtomicU32::new(0);
+
+fn mmu_tests(r: &mut Results, console: Option<u64>) {
+    let text = run as fn(&Fdt, Option<&BootInfo>, bool) -> bool as usize as u64;
+    let data = &DATA_PROBE as *const AtomicU32 as u64;
+    let stack_var = 0u64;
+    let stack = &stack_var as *const u64 as u64;
+
+    let text_pa = kcore::mm::translate(text);
+    r.check(
+        "mmu-identity",
+        kcore::mm::is_enabled()
+            && text_pa == Some(text)
+            && kcore::mm::translate(stack) == Some(stack),
+        format_args!(
+            "MMU {}, text {text:#x} -> {text_pa:x?}",
+            if kcore::mm::is_enabled() { "on" } else { "off" }
+        ),
+    );
+    // Hardware checks of the permissions (AT S1E1R / S1E1W), not of our own bookkeeping.
+    let text_w = kcore::mm::is_writable(text);
+    let data_w = kcore::mm::is_writable(data);
+    let stack_w = kcore::mm::is_writable(stack);
+    r.check(
+        "w^x",
+        !text_w && data_w && stack_w,
+        format_args!("text writable {text_w}, data writable {data_w}, stack writable {stack_w}"),
+    );
+    let device = console.map(|c| kcore::mm::translate(c) == Some(c));
+    r.check(
+        "mmio-mapped",
+        device == Some(true),
+        format_args!("console registers translate: {device:?}"),
+    );
+
+    // Page 0 is never RAM or a claimed device on QEMU virt (flash) and is not claimed on GS101.
+    let va = 0x1000;
+    EXPECTED_FAULT.store(va, Ordering::Relaxed);
+    let probe = kcore::mm::probe_unmapped(va);
+    let missed = EXPECTED_FAULT.swap(0, Ordering::Relaxed) != 0;
+    let esr = Esr(FAULT_ESR.load(Ordering::Relaxed));
+    let dfsc = esr.iss() & 0x3f;
+    // DFSC 0b0001LL = translation fault at level LL.
+    let translation_fault = (0x04..=0x07).contains(&dfsc);
+    r.check(
+        "unmapped-fault",
+        probe.is_ok() && !missed && translation_fault,
+        format_args!(
+            "load from {va:#x}: {probe:?}, DFSC {dfsc:#04x} (translation fault, level {})",
+            dfsc & 3
+        ),
+    );
+}
+
+fn frame_test(r: &mut Results, info: Option<&BootInfo>) {
+    const N: usize = 10_000;
+    let (free_before, total) = kcore::mm::frame_stats();
+    let mut frames = Vec::with_capacity(N);
+    for _ in 0..N {
+        match kcore::mm::alloc_frames(1, 1) {
+            Some(f) => frames.push(f),
+            None => break,
+        }
+    }
+    // Fill each frame with a pattern derived from its address, then verify all of them:
+    // aliasing between frames, or with memory the kernel uses, would corrupt the patterns.
+    for f in &mut frames {
+        let tag = f.phys();
+        for (i, chunk) in f
+            .as_bytes_mut()
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            *chunk = (tag ^ i as u64).to_le_bytes();
+        }
+    }
+    let intact = frames.iter().all(|f| {
+        let words = f.as_bytes().as_chunks::<8>().0;
+        words
+            .iter()
+            .enumerate()
+            .all(|(i, c)| u64::from_le_bytes(*c) == f.phys() ^ i as u64)
+    });
+    let kernel_owned = |pa: u64| {
+        info.is_some_and(|b| {
+            (b.load_base..b.load_base + b.image_size).contains(&pa)
+                || (b.dtb_phys..b.dtb_phys + 0x10_0000).contains(&pa)
+        })
+    };
+    let no_kernel_overlap = frames.iter().all(|f| !kernel_owned(f.phys()));
+    let mut addrs: Vec<u64> = frames.iter().map(|f| f.phys()).collect();
+    addrs.sort_unstable();
+    addrs.dedup();
+    let unique = addrs.len() == frames.len();
+    let got = frames.len();
+    drop(frames);
+    let (free_after, _) = kcore::mm::frame_stats();
+    r.check(
+        "frames",
+        got == N && intact && no_kernel_overlap && unique && free_after == free_before,
+        format_args!(
+            "{got} frames written+verified {intact}, unique {unique}, clear of image/DTB {no_kernel_overlap}; free {free_before} -> {free_after} of {total}"
+        ),
+    );
+
+    let big = kcore::mm::alloc_frames(64, 64);
+    let aligned = big.as_ref().map(|f| f.phys() % (64 * 4096) == 0);
+    r.check(
+        "frames-contiguous",
+        aligned == Some(true),
+        format_args!(
+            "64 pages aligned to 256 KiB: {:x?}",
+            big.as_ref().map(|f| f.phys())
+        ),
+    );
+}
+
+fn heap_test(r: &mut Results) {
+    let (free_before, size) = kcore::mm::heap_stats();
+    let ok = {
+        let mut v: Vec<u64> = Vec::new();
+        for i in 0..50_000u64 {
+            v.push(i * 3);
+        }
+        let mut map = BTreeMap::new();
+        for i in 0..5_000u32 {
+            map.insert(i.wrapping_mul(2_654_435_761), i);
+        }
+        let boxed: Box<[u8; 4096]> = Box::new([0xa5; 4096]);
+        v.iter().enumerate().all(|(i, &x)| x == i as u64 * 3)
+            && map.len() == 5_000
+            && map.values().map(|&x| u64::from(x)).sum::<u64>() == 4_999 * 5_000 / 2
+            && boxed.iter().all(|&b| b == 0xa5)
+    };
+    let (free_after, _) = kcore::mm::heap_stats();
+    r.check(
+        "heap",
+        ok && free_after == free_before,
+        format_args!(
+            "Vec 50k, BTreeMap 5k, Box 4 KiB; free {free_before} -> {free_after} of {size} bytes"
+        ),
+    );
+}
+
+fn devgraph_test(r: &mut Results) {
+    let Some((s, fault)) = crate::devices::summary() else {
+        r.check("devgraph", false, format_args!("graph did not run"));
+        return;
+    };
+    // With fault injection the injected node and its dependents are expected casualties;
+    // what must still hold is: no cycles, no real failures, and the rest bound.
+    let ok = s.cycle == 0 && s.failed == 0 && s.bound > 0 && (fault.is_some() || s.healthy());
+    r.check(
+        "devgraph",
+        ok,
+        format_args!(
+            "{} nodes, {} waves, {} bound, {} absent, {} timed out, {} skipped{}",
+            s.nodes,
+            s.waves,
+            s.bound,
+            s.absent,
+            s.timed_out,
+            s.skipped,
+            if fault.is_some() {
+                " (fault injection on)"
+            } else {
+                ""
+            }
+        ),
+    );
+}
+
+fn rtc_tests(r: &mut Results, slow: bool) {
+    let Some(now) = crate::rtc::now() else {
+        r.skip("rtc", "no RTC bound");
+        return;
+    };
+    // QEMU seeds the PL031 from the host clock: anything before 2020 means a bad read.
+    r.check(
+        "rtc",
+        now > 1_577_836_800,
+        format_args!("{}", pl031::DateTime::from_unix(u64::from(now))),
+    );
+    if !slow {
+        r.skip("rtc-alarm-irq", "needs selftest.slow (waits ~2 s)");
+        return;
+    }
+    // End-to-end SPI path: PL031 match interrupt (an SPI) → GIC distributor routing → handler.
+    let before = crate::rtc::alarms();
+    let freq = kcore::timer::frequency();
+    let start = kcore::timer::counter();
+    let target = crate::rtc::alarm_in(2);
+    while crate::rtc::alarms() == before && kcore::timer::counter() - start < 5 * freq {
+        kcore::cpu::wait_for_interrupt();
+    }
+    let waited = kcore::timer::ticks_to_us(kcore::timer::counter() - start, freq);
+    let fired = crate::rtc::alarms() > before;
+    r.check(
+        "rtc-alarm-irq",
+        fired && (900_000..=3_500_000).contains(&waited),
+        format_args!("alarm for {target:?} fired {fired} after {waited} us (expected 1-2 s)"),
+    );
+}
+
+/// Checks run on each CPU in its own context; returns a bitmask of failures.
+fn percpu_checks() -> u64 {
+    let mut fail = 0;
+    let me = kcore::cpu::id();
+    if crate::smp::cpus().get(me).map(|d| d.affinity) != Some(kcore::cpu::affinity()) {
+        fail |= 1 << 0; // TPIDR_EL1 id does not match this CPU's MPIDR
+    }
+    if !kcore::mm::is_enabled() {
+        fail |= 1 << 1;
+    }
+    let text = percpu_checks as fn() -> u64 as usize as u64;
+    if kcore::mm::translate(text) != Some(text) || kcore::mm::is_writable(text) {
+        fail |= 1 << 2; // identity map / W^X as seen by this CPU's MMU
+    }
+    let before = BRK_HITS.load(Ordering::Relaxed);
+    kcore::cpu::selftest_breakpoint();
+    if BRK_HITS.load(Ordering::Relaxed) != before + 1 {
+        fail |= 1 << 3;
+    }
+    let freq = kcore::timer::frequency();
+    let (t, start) = (crate::tick::ticks(), kcore::timer::counter());
+    while crate::tick::ticks() < t + 3 && kcore::timer::counter() - start < freq / 5 {
+        kcore::cpu::wait_for_interrupt();
+    }
+    if crate::tick::ticks() < t + 3 {
+        fail |= 1 << 4; // this CPU's banked timer PPI is not ticking
+    }
+    let v: Vec<u64> = (0..1000).collect();
+    if v.iter().sum::<u64>() != 499_500 {
+        fail |= 1 << 5;
+    }
+    fail
+}
+
+static CONTENDED: kcore::sync::IrqCell<u64> = kcore::sync::IrqCell::new(0);
+const LOCK_ROUNDS: u64 = 20_000;
+
+fn contend() -> u64 {
+    for _ in 0..LOCK_ROUNDS {
+        CONTENDED.with(|c| *c += 1);
+    }
+    0
+}
+
+static RACY: AtomicU64 = AtomicU64::new(0);
+
+/// Unsynchronised read-modify-write (separate load and store): lost updates are the
+/// observable proof that CPUs really ran at the same time, which is what gives the
+/// spinlock test its meaning.
+fn race() -> u64 {
+    for _ in 0..LOCK_ROUNDS {
+        let v = RACY.load(Ordering::Relaxed);
+        RACY.store(v + 1, Ordering::Relaxed);
+    }
+    0
+}
+
+fn heap_stress() -> u64 {
+    let me = kcore::cpu::id() as u64;
+    let mut fail = 0;
+    for i in 0..300u64 {
+        let n = 1 + (i * 7) % 64;
+        let v: Vec<u64> = (0..n).map(|x| x ^ (me << 32)).collect();
+        let b = Box::new([me as u8; 64]);
+        if v.iter()
+            .enumerate()
+            .any(|(x, &y)| y != x as u64 ^ (me << 32))
+            || b.iter().any(|&x| x != me as u8)
+        {
+            fail += 1;
+        }
+    }
+    fail
+}
+
+/// Runs `f` on every ready CPU at once (secondaries through the mailbox, then here) and
+/// returns the summed results, or `None` if a CPU did not finish in time.
+fn on_all_cpus(f: fn() -> u64, timeout_ms: u64) -> Option<u64> {
+    let tickets: Vec<(usize, u64)> = (1..crate::smp::cpus().len())
+        .filter_map(|c| crate::smp::call_async(c, f).map(|t| (c, t)))
+        .collect();
+    let mut total = f();
+    for (cpu, ticket) in tickets {
+        total += crate::smp::wait(cpu, ticket, timeout_ms)?;
+    }
+    Some(total)
+}
+
+fn smp_tests(r: &mut Results) {
+    let n = crate::smp::cpus().len();
+    if n < 2 {
+        r.skip("smp", "one CPU");
+        return;
+    }
+    let ready = crate::smp::ready_count();
+    r.check(
+        "smp-online",
+        ready == n,
+        format_args!("{ready}/{n} CPUs ready"),
+    );
+
+    let mut failures = Vec::new();
+    for cpu in 0..n {
+        let result = if cpu == 0 {
+            Some(percpu_checks())
+        } else {
+            crate::smp::call(cpu, percpu_checks, 1000)
+        };
+        if result != Some(0) {
+            failures.push((cpu, result));
+        }
+    }
+    r.check(
+        "smp-percpu",
+        failures.is_empty(),
+        format_args!("MMU/W^X/exception/local timer/heap on each of {n} CPUs; failures (cpu, mask): {failures:?}"),
+    );
+
+    let freq = kcore::timer::frequency();
+    let ns = |t: u64| t * 1_000_000_000 / freq;
+    let mut worst = 0;
+    let mut medians = Vec::new();
+    let mut ok = true;
+    for cpu in 1..n {
+        match crate::smp::ping(cpu, 200) {
+            Some(mut s) => {
+                s.sort_unstable();
+                medians.push(ns(s[s.len() / 2]));
+                worst = worst.max(ns(s[s.len() - 1]));
+            }
+            None => ok = false,
+        }
+    }
+    r.check(
+        "smp-ipi",
+        ok,
+        format_args!("200 round trips per CPU; median ns per CPU {medians:?}, worst {worst} ns"),
+    );
+
+    CONTENDED.with(|c| *c = 0);
+    let t0 = kcore::timer::counter();
+    let done = on_all_cpus(contend, 10_000);
+    let elapsed = kcore::timer::counter() - t0;
+    let total = CONTENDED.with(|c| *c);
+    let expected = LOCK_ROUNDS * n as u64;
+    r.check(
+        "smp-spinlock",
+        done.is_some() && total == expected,
+        format_args!(
+            "{n} CPUs x {LOCK_ROUNDS} increments = {total} (expected {expected}); {} ns per contended lock/unlock",
+            ns(elapsed) / expected.max(1)
+        ),
+    );
+
+    RACY.store(0, Ordering::Relaxed);
+    if on_all_cpus(race, 10_000).is_some() {
+        let got = RACY.load(Ordering::Relaxed);
+        kprintln!(
+            "INFO smp-race: {} of {expected} unsynchronised increments lost ({})",
+            expected - got,
+            if got < expected {
+                "CPUs ran concurrently"
+            } else {
+                "no overlap observed"
+            }
+        );
+    }
+
+    let (free_before, _) = kcore::mm::heap_stats();
+    let bad = on_all_cpus(heap_stress, 10_000);
+    let (free_after, _) = kcore::mm::heap_stats();
+    r.check(
+        "smp-heap",
+        bad == Some(0) && free_after == free_before,
+        format_args!(
+            "{n} CPUs x 300 alloc/verify/free; corrupt {bad:?}; free {free_before} -> {free_after}"
+        ),
+    );
+}

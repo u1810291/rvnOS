@@ -1,0 +1,29 @@
+[package]
+name = "kernel"
+description = "Boot orchestration and kernel services (safe Rust on top of kcore)"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "kernel"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+kcore.workspace = true
+mmio.workspace = true
+mm.workspace = true
+fdt.workspace = true
+hal.workspace = true
+pl011.workspace = true
+samsung-uart.workspace = true
+gic-v3.workspace = true
+devgraph.workspace = true
+pl031.workspace = true
+pl061.workspace = true
+virtio-mmio.workspace = true
+
+[lints]
+workspace = true

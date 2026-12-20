@@ -1,0 +1,216 @@
+//! Interrupt controller binding, per-CPU bring-up, IPIs and IRQ dispatch.
+//!
+//! One distributor (shared; its read-modify-write updates take `DIST_LOCK`) and one
+//! redistributor frame per CPU (each CPU touches only its own). SGIs and PPIs are banked per
+//! CPU, so every SGI/PPI registered on the boot CPU is recorded in `LOCAL` and enabled again
+//! by each secondary in [`init_secondary`].
+
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+use devgraph::ProbeError;
+use fdt::Node;
+use gic_v3::{CpuInterface, Distributor, Redistributor, Trigger};
+use kcore::exception::TrapFrame;
+use kcore::smp::MAX_CPUS;
+use kcore::sync::{BootCell, IrqCell, SpinLock};
+use mmio::{MmioRegion, MmioView};
+
+use crate::devices::Probe;
+
+/// Adapter from the driver's trait to kcore's system-register accessors.
+struct SysregCpuInterface;
+
+impl CpuInterface for SysregCpuInterface {
+    fn enable_system_registers(&self) -> bool {
+        kcore::gic_cpu::enable_system_registers()
+    }
+    fn set_priority_mask(&self, mask: u8) {
+        kcore::gic_cpu::set_priority_mask(mask)
+    }
+    fn set_binary_point(&self, value: u8) {
+        kcore::gic_cpu::set_binary_point(value)
+    }
+    fn enable_group1(&self, enable: bool) {
+        kcore::gic_cpu::enable_group1(enable)
+    }
+    fn acknowledge(&self) -> u32 {
+        kcore::gic_cpu::acknowledge()
+    }
+    fn end_of_interrupt(&self, intid: u32) {
+        kcore::gic_cpu::end_of_interrupt(intid)
+    }
+}
+
+struct Gic {
+    dist: Distributor<MmioRegion>,
+    /// The whole redistributor region; each CPU uses its own frame inside it.
+    gicr: MmioRegion,
+    stride: Option<usize>,
+    /// Identifies the GIC in `interrupt-parent` references without a DT search.
+    phandle: u32,
+    cells: usize,
+}
+
+static GIC: BootCell<Gic> = BootCell::new();
+static DIST_LOCK: SpinLock = SpinLock::new();
+/// Offset of each CPU's redistributor frame in `gicr` (usize::MAX = not set up).
+static FRAMES: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(usize::MAX) }; MAX_CPUS];
+/// SGIs/PPIs (INTID < 32) enabled on the boot CPU, to repeat on each secondary.
+static LOCAL: IrqCell<[Option<Trigger>; 32]> = IrqCell::new([None; 32]);
+
+const MAX_INTID: usize = gic_v3::FIRST_SPECIAL_INTID as usize;
+type HandlerTable = [Option<fn()>; MAX_INTID];
+static HANDLERS: IrqCell<HandlerTable> = IrqCell::new([None; MAX_INTID]);
+static UNHANDLED: IrqCell<u64> = IrqCell::new(0);
+
+fn gic_error(e: gic_v3::Error) -> ProbeError {
+    match e {
+        gic_v3::Error::Timeout(_) => ProbeError::TimedOut,
+        other => ProbeError::Failed(other.as_str()),
+    }
+}
+
+fn local_frame(gic: &Gic) -> Option<Redistributor<MmioView<'_>>> {
+    let offset = FRAMES[kcore::cpu::id()].load(Ordering::Acquire);
+    (offset != usize::MAX)
+        .then(|| Redistributor::new(gic.gicr.view(offset, gic_v3::REDIST_FRAME_SIZE)))
+}
+
+/// Finds, wakes and resets this CPU's redistributor and enables its CPU interface.
+fn init_this_cpu(gic: &Gic) -> Result<usize, gic_v3::Error> {
+    let affinity = kcore::cpu::affinity();
+    let offset = gic_v3::find_redistributor(&gic.gicr, affinity, gic.stride).ok_or(
+        gic_v3::Error::Timeout("no redistributor matches this CPU's affinity"),
+    )?;
+    let redist = Redistributor::new(gic.gicr.view(offset, gic_v3::REDIST_FRAME_SIZE));
+    redist.init()?;
+    gic_v3::init_cpu_interface(&SysregCpuInterface)?;
+    FRAMES[kcore::cpu::id()].store(offset, Ordering::Release);
+    Ok(offset)
+}
+
+pub fn probe(p: &Probe) -> Result<(), ProbeError> {
+    let node = p.node;
+    if node.prop_u32("#redistributor-regions").unwrap_or(1) != 1 {
+        return Err(ProbeError::Failed(
+            "more than one redistributor region (not supported yet)",
+        ));
+    }
+    let dist = Distributor::new(p.claim(0)?);
+    let gicr = p.claim(1)?;
+    dist.init().map_err(gic_error)?;
+    let phandle = node
+        .prop_u32("phandle")
+        .ok_or(ProbeError::Failed("GIC node has no phandle"))?;
+    let gic = GIC.set(Gic {
+        dist,
+        gicr,
+        stride: node.prop_u64("redistributor-stride").map(|s| s as usize),
+        phandle,
+        cells: node.prop_u32("#interrupt-cells").unwrap_or(3) as usize,
+    });
+    let offset = init_this_cpu(gic).map_err(gic_error)?;
+    kprintln!(
+        "  gic        : GICv3, {} INTIDs, boot CPU frame {:#x} (affinity {:#x})",
+        gic.dist.lines(),
+        gic.gicr.base() + offset,
+        kcore::cpu::affinity()
+    );
+    kcore::exception::set_irq_handler(dispatch);
+    Ok(())
+}
+
+pub fn is_ready() -> bool {
+    GIC.get().is_some()
+}
+
+/// On a secondary CPU: bring up its redistributor and CPU interface and enable every SGI/PPI
+/// the boot CPU registered.
+pub fn init_secondary() -> Result<(), &'static str> {
+    let gic = GIC.get().ok_or("interrupt controller not initialised")?;
+    init_this_cpu(gic).map_err(|e| e.as_str())?;
+    let redist = local_frame(gic).ok_or("no redistributor frame")?;
+    let local = LOCAL.with(|l| *l);
+    for (intid, trigger) in local
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| t.map(|t| (i as u32, t)))
+    {
+        let r = if intid < 16 {
+            redist.enable_sgi(intid)
+        } else {
+            redist.enable_ppi(intid, trigger)
+        };
+        r.map_err(|e| e.as_str())?;
+    }
+    Ok(())
+}
+
+/// Decodes interrupt `index` of `node` and installs `handler` for it. Returns the INTID.
+pub fn register_irq(node: Node<'static>, index: usize, handler: fn()) -> Result<u32, ProbeError> {
+    let gic = GIC
+        .get()
+        .ok_or(ProbeError::Failed("interrupt controller not ready"))?;
+    if node.interrupt_parent_phandle() != Some(gic.phandle) {
+        return Err(ProbeError::Failed("interrupt parent is not the GIC"));
+    }
+    let spec = node
+        .interrupts_with_cells(gic.cells)
+        .and_then(|mut i| i.nth(index))
+        .ok_or(ProbeError::Failed("interrupt specifier missing"))?;
+    let (intid, trigger) = gic_v3::decode_specifier(spec.cells())
+        .ok_or(ProbeError::Failed("unsupported interrupt specifier"))?;
+    register(intid, trigger, handler).map_err(ProbeError::Failed)?;
+    Ok(intid)
+}
+
+/// Installs `handler` for `intid` and enables it: SGIs/PPIs on this CPU (and, through
+/// `LOCAL`, on every secondary started later), SPIs routed to this CPU.
+pub fn register(intid: u32, trigger: Trigger, handler: fn()) -> Result<(), &'static str> {
+    let gic = GIC.get().ok_or("interrupt controller not initialised")?;
+    let slot = intid as usize;
+    if slot >= MAX_INTID {
+        return Err("INTID out of range");
+    }
+    HANDLERS.with(|h| h[slot] = Some(handler));
+    let result = if intid < 32 {
+        let redist = local_frame(gic).ok_or("no redistributor frame for this CPU")?;
+        LOCAL.with(|l| l[slot] = Some(trigger));
+        if intid < 16 {
+            redist.enable_sgi(intid)
+        } else {
+            redist.enable_ppi(intid, trigger)
+        }
+    } else {
+        let route = gic_v3::irouter_value(kcore::cpu::affinity());
+        DIST_LOCK.with(|| gic.dist.enable_spi(intid, trigger, route))
+    };
+    result.map_err(|e| e.as_str())
+}
+
+/// Sends SGI `intid` to the CPU with packed affinity `affinity`.
+pub fn send_sgi(intid: u32, affinity: u32) {
+    if let Some(value) = gic_v3::sgi1r_value(intid, affinity) {
+        kcore::gic_cpu::send_sgi1(value);
+    }
+}
+
+pub fn unhandled_count() -> u64 {
+    UNHANDLED.with(|n| *n)
+}
+
+fn dispatch(_frame: &mut TrapFrame) {
+    let cpu = SysregCpuInterface;
+    loop {
+        let intid = cpu.acknowledge();
+        if intid >= gic_v3::FIRST_SPECIAL_INTID {
+            break;
+        }
+        // Copy the handler out so it may itself use HANDLERS (e.g. register another IRQ).
+        match HANDLERS.with(|h| h[intid as usize]) {
+            Some(handler) => handler(),
+            None => UNHANDLED.with(|n| *n += 1),
+        }
+        cpu.end_of_interrupt(intid);
+    }
+}

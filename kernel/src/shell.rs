@@ -1,0 +1,80 @@
+//! Minimal debug shell on the boot console (polled after each timer tick).
+
+use fdt::Fdt;
+
+pub fn run(fdt: &Fdt) -> ! {
+    kprintln!("shell: type 'help'");
+    let mut line = [0u8; 64];
+    let mut len = 0;
+    kprint!("> ");
+    loop {
+        if crate::tick::running() {
+            kcore::cpu::wait_for_interrupt();
+        } else {
+            core::hint::spin_loop(); // no timer to wake us: poll the console
+        }
+        while let Some(byte) = crate::console::read_byte() {
+            match byte {
+                b'\r' | b'\n' => {
+                    kprintln!();
+                    execute(core::str::from_utf8(&line[..len]).unwrap_or(""), fdt);
+                    len = 0;
+                    kprint!("> ");
+                }
+                0x08 | 0x7f if len > 0 => {
+                    len -= 1;
+                    kprint!("\x08 \x08");
+                }
+                0x20..=0x7e if len < line.len() => {
+                    line[len] = byte;
+                    len += 1;
+                    kprint!("{}", byte as char);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn execute(command: &str, fdt: &Fdt) {
+    match command.trim() {
+        "" => {}
+        "help" => kprintln!(
+            "commands: uptime, timeline, mem, devices, dt, date, selftest, poweroff, reboot"
+        ),
+        "devices" => crate::devices::print(),
+        "date" => match crate::rtc::now() {
+            Some(t) => kprintln!("{}", pl031::DateTime::from_unix(u64::from(t))),
+            None => kprintln!("no RTC"),
+        },
+        "mem" => {
+            let (free, total) = kcore::mm::frame_stats();
+            let (heap_free, heap_total) = kcore::mm::heap_stats();
+            kprintln!(
+                "frames {free}/{total} free ({} MiB free); heap {heap_free}/{heap_total} bytes free",
+                free >> 8
+            );
+        }
+        "uptime" => {
+            let ticks = crate::tick::ticks();
+            kprintln!(
+                "{} ticks ({} s), {} late",
+                ticks,
+                ticks / crate::tick::HZ,
+                crate::tick::late_ticks()
+            );
+        }
+        "timeline" => crate::timeline::print(),
+        "dt" => {
+            for node in fdt.nodes().filter(|n| n.depth() <= 2) {
+                kprintln!("{}", node.path());
+            }
+        }
+        "selftest" => {
+            crate::selftest::run(fdt, None, true);
+        }
+        "poweroff" => crate::power::off(),
+        "reboot" => crate::power::reset(),
+        other => kprintln!("unknown command: {other}"),
+    }
+}
