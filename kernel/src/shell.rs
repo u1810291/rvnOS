@@ -40,8 +40,27 @@ fn execute(command: &str, fdt: &Fdt) {
     match command.trim() {
         "" => {}
         "help" => kprintln!(
-            "commands: uptime, timeline, mem, devices, dt, date, selftest, poweroff, reboot"
+            "commands: uptime, cpus, threads, timeline, mem, devices, dt, date, selftest, poweroff, reboot"
         ),
+        "cpus" => {
+            for (cpu, d) in crate::smp::cpus().iter().enumerate() {
+                kprintln!(
+                    "cpu{cpu}: MPIDR {:#x} {} {}, {} ticks",
+                    d.mpidr,
+                    d.core,
+                    if crate::smp::is_ready(cpu) { "ready" } else { "offline" },
+                    crate::tick::ticks_on(cpu)
+                );
+            }
+        }
+        "threads" => {
+            for t in crate::sched::threads() {
+                kprintln!(
+                    "{:>3} {:<10} cpu{} prio {} {:?}, runtime {} ticks, {} switches",
+                    t.tid, t.name, t.cpu, t.priority, t.state, t.runtime, t.switches
+                );
+            }
+        }
         "devices" => crate::devices::print(),
         "date" => match crate::rtc::now() {
             Some(t) => kprintln!("{}", pl031::DateTime::from_unix(u64::from(t))),

@@ -213,4 +213,7 @@ fn dispatch(_frame: &mut TrapFrame) {
         }
         cpu.end_of_interrupt(intid);
     }
+    // All interrupts acknowledged and ended: a context switch requested by a handler
+    // (timer slice, wake-up) happens here.
+    crate::sched::preempt_point();
 }

@@ -1,0 +1,263 @@
+//! Kernel threads: the glue between the `sched` policy and `kcore::thread` switching.
+//!
+//! * Threads are pinned to a CPU. Each CPU has an idle thread: the adopted secondary-CPU
+//!   context on secondaries, a created thread on the boot CPU (whose boot context becomes
+//!   the "boot" thread that runs the shell).
+//! * Preemption happens only at the end of interrupt dispatch, after EOI ([`preempt_point`]),
+//!   when the tick or a wake-up asked for it. Every spinlock masks IRQs while held, so a
+//!   thread is never preempted while holding a lock.
+//! * [`park`]/[`unpark`] block and wake without lost wake-ups (see `sched` crate); a wake-up
+//!   for another CPU is delivered with an IPI.
+
+use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use gic_v3::Trigger;
+use kcore::smp::MAX_CPUS;
+use kcore::sync::IrqCell;
+use kcore::thread::Thread;
+use sched::{Scheduler, State, Tid};
+
+pub use sched::PRIORITIES;
+
+pub const IPI_RESCHED: u32 = 2;
+/// Two ticks (20 ms at 100 Hz).
+const SLICE_TICKS: u32 = 2;
+/// 32 KiB kernel stacks.
+const STACK_PAGES: usize = 8;
+pub const PRIO_HIGH: u8 = 0;
+pub const PRIO_NORMAL: u8 = 1;
+pub const PRIO_LOW: u8 = 2;
+const PRIO_IDLE: u8 = 3;
+
+static SCHED: IrqCell<Option<Scheduler>> = IrqCell::new(None);
+static CONTEXTS: IrqCell<BTreeMap<Tid, Arc<Thread>>> = IrqCell::new(BTreeMap::new());
+static START: IrqCell<BTreeMap<Tid, (fn(usize), usize)>> = IrqCell::new(BTreeMap::new());
+static NAMES: IrqCell<BTreeMap<Tid, &'static str>> = IrqCell::new(BTreeMap::new());
+static NEED_RESCHED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+
+pub fn is_running() -> bool {
+    SCHED.with(|s| s.is_some())
+}
+
+/// On the boot CPU, after the heap and interrupt controller are up and before secondaries
+/// start: adopts the boot context as thread "boot" and creates CPU 0's idle thread.
+pub fn init() -> Result<(), &'static str> {
+    crate::interrupts::register(IPI_RESCHED, Trigger::Edge, on_resched_ipi)?;
+    let boot = SCHED.with(|s| {
+        let mut sched = Scheduler::new(MAX_CPUS, SLICE_TICKS);
+        let tid = sched.add(0, PRIO_NORMAL, false, true).map_err(|_| "cannot add boot thread")?;
+        *s = Some(sched);
+        Ok::<_, &'static str>(tid)
+    })?;
+    let ctx = kcore::thread::adopt_current(boot).ok_or("boot CPU already has a thread")?;
+    CONTEXTS.with(|c| c.insert(boot, ctx));
+    NAMES.with(|n| n.insert(boot, "boot"));
+    spawn_inner(0, PRIO_IDLE, true, "idle0", idle_main, 0).ok_or("cannot create idle thread")?;
+    Ok(())
+}
+
+/// On a secondary CPU: its current context becomes the CPU's idle thread.
+pub fn init_secondary(cpu: usize) -> Result<(), &'static str> {
+    let tid = SCHED
+        .with(|s| s.as_mut().map(|s| s.add(cpu, PRIO_IDLE, true, true)))
+        .ok_or("scheduler not initialised")?
+        .map_err(|_| "cannot adopt secondary context")?;
+    let ctx = kcore::thread::adopt_current(tid).ok_or("CPU already has a thread")?;
+    CONTEXTS.with(|c| c.insert(tid, ctx));
+    NAMES.with(|n| n.insert(tid, "idle"));
+    Ok(())
+}
+
+fn idle_main(_: usize) {
+    loop {
+        kcore::cpu::wait_for_interrupt();
+    }
+}
+
+fn thread_main(tid: usize) -> ! {
+    reap_exited();
+    if let Some((f, arg)) = START.with(|s| s.remove(&tid)) {
+        f(arg);
+    }
+    exit()
+}
+
+fn spawn_inner(cpu: usize, priority: u8, idle: bool, name: &'static str, f: fn(usize), arg: usize) -> Option<Tid> {
+    SCHED.with(|s| {
+        let s = s.as_mut()?;
+        // Create the context before the thread becomes runnable, under the scheduler lock,
+        // so no CPU can pick it up half-built.
+        let tid = s.next_tid();
+        let ctx = kcore::thread::create(tid, thread_main, tid, STACK_PAGES)?;
+        let added = s.add(cpu, priority, idle, false).ok()?;
+        if added != tid {
+            return None;
+        }
+        START.with(|m| m.insert(tid, (f, arg)));
+        NAMES.with(|n| n.insert(tid, name));
+        CONTEXTS.with(|c| c.insert(tid, ctx));
+        Some(tid)
+    })
+}
+
+/// Starts `f(arg)` in a new kernel thread on `cpu` at `priority` (0 = highest).
+pub fn spawn(cpu: usize, priority: u8, name: &'static str, f: fn(usize), arg: usize) -> Option<Tid> {
+    if usize::from(priority) >= PRIORITIES - 1 || cpu >= MAX_CPUS {
+        return None;
+    }
+    let tid = spawn_inner(cpu, priority, false, name, f, arg)?;
+    poke(cpu);
+    Some(tid)
+}
+
+/// Asks `cpu` to reschedule if a queued thread should run now.
+fn poke(cpu: usize) {
+    let me = kcore::cpu::id();
+    if cpu == me {
+        if SCHED.with(|s| s.as_ref().is_some_and(|s| s.should_preempt(cpu))) {
+            NEED_RESCHED[cpu].store(true, Ordering::Release);
+        }
+    } else if let Some(desc) = crate::smp::cpus().get(cpu) {
+        crate::interrupts::send_sgi(IPI_RESCHED, desc.affinity);
+    }
+}
+
+fn on_resched_ipi() {
+    let cpu = kcore::cpu::id();
+    if SCHED.with(|s| s.as_ref().is_some_and(|s| s.should_preempt(cpu))) {
+        NEED_RESCHED[cpu].store(true, Ordering::Release);
+    }
+}
+
+/// From the timer tick (IRQ context).
+pub fn on_tick(cpu: usize, now: u64) {
+    if SCHED.with(|s| s.as_mut().is_some_and(|s| s.tick(cpu, now))) {
+        NEED_RESCHED[cpu].store(true, Ordering::Release);
+    }
+}
+
+/// End of interrupt dispatch (after EOI, IRQs masked): switch if asked to.
+pub fn preempt_point() {
+    let cpu = kcore::cpu::id();
+    if NEED_RESCHED[cpu].swap(false, Ordering::AcqRel) {
+        reschedule();
+    }
+}
+
+/// Picks the next thread and switches to it. Call with IRQs masked.
+fn reschedule() {
+    let cpu = kcore::cpu::id();
+    let Some(switch) = SCHED.with(|s| s.as_mut().and_then(|s| s.schedule(cpu))) else { return };
+    let Some(next) = CONTEXTS.with(|c| c.get(&switch.next).cloned()) else {
+        panic!("sched: thread {} has no context", switch.next);
+    };
+    if let Err(e) = kcore::thread::switch_to(next) {
+        panic!("sched: switch to thread {} failed: {e:?}", switch.next);
+    }
+    reap_exited();
+}
+
+/// Frees exited threads that no CPU is running.
+fn reap_exited() {
+    let dead: Vec<Tid> = SCHED.with(|s| {
+        let Some(s) = s.as_mut() else { return Vec::new() };
+        let exited: Vec<Tid> = s.threads().filter(|(_, t)| t.state == State::Exited).map(|(t, _)| t).collect();
+        exited.into_iter().filter(|&t| s.reap(t)).collect()
+    });
+    for tid in dead {
+        // A context still marked running is being switched away from on another path;
+        // keep it until the next reap.
+        let ctx = CONTEXTS.with(|c| c.remove(&tid));
+        if let Some(ctx) = ctx
+            && ctx.is_running()
+        {
+            CONTEXTS.with(|c| c.insert(tid, ctx));
+            continue;
+        }
+        NAMES.with(|n| n.remove(&tid));
+    }
+}
+
+pub fn current() -> Option<Tid> {
+    let cpu = kcore::cpu::id();
+    SCHED.with(|s| s.as_ref().and_then(|s| s.current(cpu)))
+}
+
+/// Gives the CPU to another runnable thread of the same or higher priority, if any.
+pub fn yield_now() {
+    kcore::irq::without_interrupts(reschedule);
+}
+
+/// Blocks the calling thread until [`unpark`] (returns at once if an unpark already came).
+pub fn park() {
+    let cpu = kcore::cpu::id();
+    kcore::irq::without_interrupts(|| {
+        if SCHED.with(|s| s.as_mut().map(|s| s.block_current(cpu))) == Some(Ok(true)) {
+            reschedule();
+        }
+    });
+}
+
+pub fn unpark(tid: Tid) {
+    if let Some(Ok(Some(cpu))) = SCHED.with(|s| s.as_mut().map(|s| s.wake(tid))) {
+        poke(cpu);
+    }
+}
+
+/// Sleeps the calling thread for at least `ms` milliseconds (rounded up to ticks).
+pub fn sleep_ms(ms: u64) {
+    let cpu = kcore::cpu::id();
+    let ticks = (ms * crate::tick::HZ).div_ceil(1000).max(1);
+    let until = crate::tick::ticks_on(cpu) + ticks;
+    kcore::irq::without_interrupts(|| {
+        if SCHED.with(|s| s.as_mut().map(|s| s.sleep_current(cpu, until))) == Some(Ok(())) {
+            reschedule();
+        }
+    });
+}
+
+/// Ends the calling thread.
+pub fn exit() -> ! {
+    let cpu = kcore::cpu::id();
+    kcore::irq::disable();
+    let _ = SCHED.with(|s| s.as_mut().map(|s| s.exit_current(cpu)));
+    reschedule();
+    panic!("sched: exited thread was scheduled again");
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ThreadInfo {
+    pub tid: Tid,
+    pub name: &'static str,
+    pub cpu: usize,
+    pub priority: u8,
+    pub state: State,
+    pub runtime: u64,
+    pub switches: u64,
+}
+
+pub fn threads() -> Vec<ThreadInfo> {
+    let names = NAMES.with(|n| n.clone());
+    SCHED.with(|s| {
+        s.as_ref().map_or(Vec::new(), |s| {
+            s.threads()
+                .map(|(tid, t)| ThreadInfo {
+                    tid,
+                    name: names.get(&tid).copied().unwrap_or("?"),
+                    cpu: t.cpu,
+                    priority: t.priority,
+                    state: t.state,
+                    runtime: t.runtime,
+                    switches: t.switches,
+                })
+                .collect()
+        })
+    })
+}
+
+pub fn thread(tid: Tid) -> Option<ThreadInfo> {
+    threads().into_iter().find(|t| t.tid == tid)
+}

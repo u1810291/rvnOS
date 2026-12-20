@@ -135,6 +135,11 @@ pub fn secondary_main(cpu: usize) -> ! {
         kcore::cpu::halt();
     }
     crate::tick::start_secondary();
+    if crate::sched::is_running()
+        && let Err(e) = crate::sched::init_secondary(cpu)
+    {
+        kprintln!("smp: cpu{cpu}: scheduler: {e}");
+    }
     READY[cpu].store(true, Ordering::Release);
     kcore::irq::enable();
     loop {

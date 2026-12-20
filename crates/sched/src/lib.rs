@@ -94,6 +94,11 @@ impl Scheduler {
         self.threads.iter().enumerate().filter_map(|(i, t)| t.as_ref().map(|t| (i, t)))
     }
 
+    /// The ID the next [`Self::add`] will return (IDs are never reused).
+    pub fn next_tid(&self) -> Tid {
+        self.threads.len()
+    }
+
     pub fn current(&self, cpu: usize) -> Option<Tid> {
         self.cpus.get(cpu)?.current
     }
@@ -385,6 +390,19 @@ mod tests {
         assert!(s.reap(t));
         assert!(s.thread(t).is_none());
         assert_eq!(s.wake(t), Err(Error::BadTid));
+    }
+
+    #[test]
+    fn next_tid_predicts_add_and_ids_are_not_reused() {
+        let mut s = one_cpu(1);
+        let predicted = s.next_tid();
+        let t = s.add(0, 1, false, false).unwrap();
+        assert_eq!(t, predicted);
+        s.schedule(0);
+        s.exit_current(0).unwrap();
+        s.schedule(0);
+        assert!(s.reap(t));
+        assert_eq!(s.next_tid(), t + 1);
     }
 
     #[test]

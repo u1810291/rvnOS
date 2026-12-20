@@ -77,6 +77,8 @@ fn on_tick() {
         // Writing a future compare value de-asserts the level-triggered interrupt before EOI.
         kcore::timer::set_virtual_deadline(next);
     });
+    let cpu = kcore::cpu::id();
+    crate::sched::on_tick(cpu, ticks_on(cpu));
 }
 
 /// Ticks on the calling CPU.

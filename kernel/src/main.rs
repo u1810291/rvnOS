@@ -5,7 +5,8 @@
 //! 1. DTB → console (stdout-path) → banner
 //! 2. memory plan → page tables → MMU + caches on → frames → heap
 //! 3. device graph from the DT (GIC, timer, RTC, GPIO, keys, virtio, ...), each probe after
-//!    its suppliers → IRQs on → secondary CPUs (PSCI CPU_ON) → `ready`
+//!    its suppliers → IRQs on → scheduler (boot context becomes a thread) → secondary
+//!    CPUs (PSCI CPU_ON, each adopting its context as its idle thread) → `ready`
 //! 4. optional self-test (`selftest` on the command line), then the debug shell.
 //!
 //! No hard-coded board addresses: the same binary discovers QEMU `virt` and the Pixel 6 Pro
@@ -34,6 +35,7 @@ mod interrupts;
 mod memory;
 mod power;
 mod rtc;
+mod sched;
 mod selftest;
 mod shell;
 mod smp;
@@ -94,6 +96,12 @@ fn boot(info: &'static BootInfo) -> ! {
     }
     if !devices.healthy() {
         kprintln!("boot: continuing with a degraded device set");
+    }
+    if interrupts::is_ready() {
+        match sched::init() {
+            Ok(()) => timeline::mark("sched"),
+            Err(e) => kprintln!("boot: scheduler not started: {e}"),
+        }
     }
     if interrupts::is_ready() && !cmdline.has("nosmp") {
         smp::start(&fdt);

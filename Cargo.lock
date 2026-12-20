@@ -54,6 +54,7 @@ dependencies = [
  "pl031",
  "pl061",
  "samsung-uart",
+ "sched",
  "virtio-mmio",
 ]
 
