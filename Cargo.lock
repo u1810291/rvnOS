@@ -73,3 +73,10 @@ dependencies = [
  "hal",
  "mmio",
 ]
+
+[[package]]
+name = "virtio-mmio"
+version = "0.1.0"
+dependencies = [
+ "mmio",
+]

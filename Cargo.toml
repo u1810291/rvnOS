@@ -9,6 +9,7 @@ members = [
     "crates/drivers/pl011",
     "crates/drivers/samsung-uart",
     "crates/drivers/gic-v3",
+    "crates/drivers/virtio-mmio",
     "crates/drivers/pl061",
     "crates/drivers/pl031",
     "crates/drivers/amba",
@@ -24,6 +25,7 @@ default-members = [
     "crates/drivers/pl011",
     "crates/drivers/samsung-uart",
     "crates/drivers/gic-v3",
+    "crates/drivers/virtio-mmio",
     "crates/drivers/pl061",
     "crates/drivers/pl031",
     "crates/drivers/amba",
@@ -43,6 +45,7 @@ devgraph = { path = "crates/devgraph" }
 pl011 = { path = "crates/drivers/pl011" }
 samsung-uart = { path = "crates/drivers/samsung-uart" }
 gic-v3 = { path = "crates/drivers/gic-v3" }
+virtio-mmio = { path = "crates/drivers/virtio-mmio" }
 pl061 = { path = "crates/drivers/pl061" }
 pl031 = { path = "crates/drivers/pl031" }
 amba = { path = "crates/drivers/amba" }

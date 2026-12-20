@@ -1,0 +1,15 @@
+[package]
+name = "virtio-mmio"
+description = "virtio-mmio transport: device identification"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+mmio.workspace = true
+
+[dev-dependencies]
+mmio = { workspace = true, features = ["mock"] }
+
+[lints]
+workspace = true
