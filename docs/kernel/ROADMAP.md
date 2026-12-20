@@ -1,0 +1,299 @@
+# Roadmap: QEMU → Pixel 6 Pro
+
+K-milestones are kernel work. V-milestones and E-experiments are the Track 2 device milestones
+(`docs/reports/Трек 2 …`, §11). A milestone counts as done only when its acceptance command
+passes; numbers are recorded, never estimated.
+
+## Done
+
+### K0 — Boots in QEMU, reproducible baseline ✅
+- **Delivered:**
+  - Image header and PIE self-relocation;
+  - EL2→EL1 drop;
+  - DT parser (no hard-coded addresses);
+  - PL011 console and banner;
+  - boot timeline;
+  - PSCI power-off;
+  - pinned toolchain (Rust 1.100.1).
+- **Acceptance (met):** `scripts/build.sh` passes `tools/check-image.py`. The header is valid,
+  `image_size` matches `__image_end`, and the only relocation type is `R_AARCH64_RELATIVE`.
+
+### K1 — Exceptions, interrupt controller, timer ✅
+- **Delivered:**
+  - vectors and `TrapFrame`;
+  - unhandled-exception report (vector, EC, ISS, ELR, FAR, SPSR);
+  - GICv3 distributor, redistributor and CPU interface;
+  - 100 Hz virtual-timer tick;
+  - MMIO claim registry;
+  - self-tests;
+  - debug shell.
+- **Acceptance (met 2026-12-20), `scripts/test-qemu.sh`:**
+  - 5/5 boots in each of {EL1, EL2} × {Cortex-A55, Cortex-A76} print `SELFTEST: PASS`
+    (`dt-memory`, `mmio-exclusive`, `mmio-not-ram`, `exception-brk`, `timer-irq`).
+  - `timer-irq`: 20 ticks measure 198–200 ms against 200 ms expected, with 0 late ticks.
+  - The crash path prints a register dump and powers off.
+  - The shell path reaches its prompt.
+  - `cargo test`: 35 host tests pass, including the raven-DT fixtures and the DTB fuzz test.
+- **QEMU baseline** (TCG, this Mac, medians of 5; regression reference only):
+  - console ready ≈ 4.2 ms;
+  - GIC done ≈ 11.6 ms;
+  - `ready` ≈ 13.3 ms after kernel entry.
+
+  Most of the GIC time is distributor initialisation under TCG with the MMU off. K2 must show
+  whether caches change this.
+
+### K2: physical memory, MMU, heap ✅
+- **Delivered:**
+  - **Memory plan from the DT.** RAM minus `no-map` reservations is mapped. Mapped RAM minus
+    every reservation, the image and the DTB is allocatable.
+  - **Identity map with W^X.** Kernel text is RX, rodata is R, and data, BSS, stack and the
+    rest of RAM are RW+XN. SCTLR_EL1.WXN is set as a backstop.
+  - **Device mappings.** Claimed MMIO is Device-nGnRE, including claims made after the MMU is
+    on. Everything else is unmapped.
+  - **D-cache handling.** Lines written with caches off are invalidated before the cache is
+    enabled.
+  - **Frame allocator.** One bitmap zone per DT memory range. Zones are 2 MiB-aligned, so
+    alignment up to 2 MiB is physical alignment.
+  - **`OwnedFrames`.** An exclusively owned, contiguous allocation, freed on drop.
+  - **4 MiB kernel heap.** A bitmap of 16-byte granules with no in-band metadata. It rejects
+    double and wrong-size frees. `alloc` (`Vec`, `BTreeMap`, `Box`) now works.
+  - **Safe vs. unsafe split.** All logic (range sets, plan, bitmap, heap, page tables, zone
+    layout) is in the safe `mm` crate. `kcore::mm` is the unsafe glue.
+- **Acceptance (met 2026-12-20), `scripts/test-qemu.sh`:**
+  - 20/20 boots pass 12 self-tests, including 7 new ones:
+    - `mmu-identity`: hardware AT translation of text and stack;
+    - `w^x`: AT S1E1W refuses kernel text and allows data and stack;
+    - `mmio-mapped`;
+    - `unmapped-fault`: a load from 0x1000 takes a level-2 translation fault, is caught and
+      skipped;
+    - `frames`: 10,000 frames written with address-derived patterns, all verified, unique,
+      clear of image and DTB, with exact free-count restoration;
+    - `frames-contiguous`: 64 pages aligned to 256 KiB;
+    - `heap`: exact free-byte restoration.
+  - Also passing:
+    - 2 GiB RAM, which uses a 1 GiB block;
+    - two NUMA nodes (adjacent, merged);
+    - the crash path and the shell path.
+  - `cargo test`: 57 host tests. They include `mm::zones` with two discontiguous banks (every
+    frame allocated and checked), and the raven DT plan with all 9 `no-map` regions verified
+    absent from the map.
+- **QEMU baseline** (TCG, medians of 5, varies about ±0.5 ms between runs on this Mac):
+  - MMU on ≈ 7.5–8.0 ms;
+  - GIC ≈ 11.7–12.2 ms;
+  - `ready` ≈ 12.9–13.6 ms (K1: 13.3–13.7 ms).
+  - The GIC phase fell from about 8 ms to about 1.4 ms once the MMU was on, but QEMU TCG does
+    not model caches. This shows how TCG handles MMU-off accesses, not what silicon will do.
+    The cache-enable path (invalidate, then enable) is **only verifiable on hardware**.
+- **Not done (deferred):**
+  - high-half kernel (with K6);
+  - unmapping or changing live mappings (needs break-before-make plus TLBI, with K4);
+  - an O(1) or slab heap front end (only if K5 measurements justify it);
+  - O(n²) phandle lookups in the DT parser (index them once allocation is available).
+
+### K3: device dependency graph ✅
+- **Delivered:**
+  - **`devgraph` crate (safe, `alloc`).**
+    - Builds the graph from the DT. Edges come from interrupt parents, `clocks`, `resets`,
+      `power-domains`, `iommus`, `dmas`, `phys`, `mboxes`, `interrupts-extended`,
+      `gpios`/`*-gpios`, `*-supply`, `pinctrl-N`, the Samsung vendor phandles, and the
+      parent bus.
+    - Lookups use a phandle index.
+    - Probes run in (wave, DT) order, each timed against a 50 ms budget.
+    - A failed, timed-out or absent supplier marks its dependents `SKIPPED` (blocked by X). Boot
+      continues with a degraded set.
+    - Cycles are detected and reported.
+    - **Optional edges.** Each driver declares the supplier properties it can do without.
+      Those edges are relaxed only when they lie on a cycle.
+    - Suppliers with no driver are reported once as "left as firmware configured it".
+  - **Kernel driver table** (`kernel/src/devices.rs`). The GIC and timer now probe through the
+    graph. Early nodes (console, PSCI) satisfy dependents without being probed.
+  - **New safe driver crates, MockIo-tested:** `amba` (PrimeCell ID check), `pl031` (RTC,
+    alarm), `pl061` (GPIO, edge interrupts), `virtio-mmio` (slot identification).
+  - **Kernel drivers:** RTC with wall-clock time, PL061, `gpio-keys` (power button → PSCI
+    off), virtio slot probing.
+  - **Fault injection:** `devgraph.fail=<compatible>`.
+  - **Shell commands:** `devices`, `date`.
+- **Acceptance (met 2026-12-20), `scripts/test-qemu.sh`:**
+  - **Boot matrix.** All boots pass 14 self-tests (new: `devgraph`, `rtc`). QEMU builds the
+    graph as 39 nodes in 3 waves: GIC → {timer, RTC, GPIO} → gpio-keys. The console and PSCI
+    are early; 32 empty virtio slots are absent.
+  - **Fault isolation.** With the PL061 probe made to time out, `gpio-keys` (and only it) is
+    `SKIPPED (blocked by /pl061@9030000)`, and the self-tests still pass.
+  - **virtio identification.** `-device virtio-rng-device` is identified as an entropy device
+    (ID 4).
+  - **SPI interrupt path end to end.** The PL031 alarm goes through GIC distributor routing to
+    its handler (`selftest.slow`).
+  - **Power button.** QEMU `system_powerdown` pulses PL061 GPIO 3, the `gpio-keys` IRQ fires,
+    and the kernel does an orderly PSCI power-off.
+  - **Host tests (79 pass):**
+    - the graph engine: order, waves, failure propagation, absent, cycles, optional-edge
+      relaxation, budgets;
+    - QEMU and raven graphs from the real DTs;
+    - supplier extraction on both DTs.
+- **Finding: the mainline GS101 DT has CMU ⇄ sysreg cycles.**
+  - Every peripheral CMU names its sysreg (`samsung,sysreg`), while that sysreg takes its clock
+    from the same CMU.
+  - With all edges required, the whole CMU → pinctrl → USI → UART chain is stuck behind the
+    cycle (host test `raven_has_a_cmu_sysreg_cycle`).
+  - Declaring `samsung,sysreg` optional for CMUs breaks it. With that, the derived order
+    matches Track 2 §4.2: sysreg → USI → UART, with the UART also depending on its CMU,
+    pinctrl and GIC.
+  - The future GS101 CMU driver must actually cope without its sysreg at probe time. This is a
+    design obligation, not yet verified.
+- **Measurements.** Medians of 3; this Mac's numbers vary by up to ×2 under memory pressure.
+
+  | Configuration | `ready` | Notes |
+  |---|---|---|
+  | TCG | ≈ 19.8 ms (K2: ≈ 12.6 ms) | Graph construction 3.0 ms; probes 4.4 ms for more devices than K2 probed |
+  | HVF (real M1 cores and caches) | 4.6–5.5 ms isolated; ≈ 8 ms inside the suite | Graph construction 53 µs; probes ≈ 1.1 ms; printing ≈ 1.0 ms; uncached page-table build ≈ 1.7 ms |
+
+  - Natively on the host, graph construction takes 43 µs for QEMU's DT and 135 µs for
+    raven's. TCG runs this code about 70× slower.
+  - **Use HVF for CPU-bound timing and TCG for EL2 coverage.** Neither models GS101 MMIO
+    latency: under HVF every MMIO access is a VM exit.
+- **Boot-time changes made from these measurements:**
+  - **Quiet device table by default.** Only the summary and non-OK nodes are printed;
+    `devgraph.verbose` prints all. Printing cost 2.2 ms of a 6.1 ms HVF boot, and on the Pixel
+    each console byte is about 3 µs at 3 Mbaud.
+  - **Faster DT property lookup.** A byte-compare fast path cut construction from 3.5 to 3.0 ms
+    under TCG.
+  - **No phandle search in IRQ registration.**
+- **Deferred:**
+  - Probes cannot be preempted on one CPU. The budget is checked when a probe returns
+    (`OVER BUDGET`); real timeouts need kernel threads (K5).
+  - Waves are computed, but probes in one wave run sequentially until SMP (K4). Whether to
+    parallelise is decided per node from the recorded times.
+- **Candidate optimisation (measured, not done):** enable the MMU earlier, with a minimal map
+  built in `entry.s`. Under HVF, the 1.7 ms page-table build runs with caches off; on real
+  silicon, uncached execution is the dominant cost of that phase.
+
+### K4: SMP ✅
+- **Delivered:**
+  - **Secondary bring-up** through PSCI `CPU_ON`, in `entry.s` + `kcore::smp`:
+    1. The CPU drops from EL2 using the same code as the boot CPU.
+    2. It turns on the MMU with the boot CPU's identity map, from a record cleaned to the
+       point of coherency, because it reads that record with caches off.
+    3. It sets its own stack (64 KiB) and its logical ID in `TPIDR_EL1`.
+  - **CPUs from `/cpus`:**
+    - the boot CPU is matched by MPIDR, the others are numbered in DT order;
+    - QEMU numbers CPUs in Aff0, GS101 in Aff1; both are handled and host-tested on the real
+      raven DT (A55 ×4, A76 ×2, X1 ×2).
+  - **Locks.** `IrqCell` is a ticket spinlock with IRQ masking and same-CPU re-entry
+    detection once atomics are legal (after the MMU is on). Before that it is still the
+    plain-store single-CPU version.
+    - The console output lock is re-entrant, so a panic while printing still gets its
+      message out.
+    - `BootCell::set` refuses to run once secondaries have started.
+  - **GIC:**
+    - per-CPU redistributor frames (`MmioRegion::view`);
+    - SGIs and PPIs recorded on the boot CPU are re-enabled on each secondary;
+    - distributor read-modify-writes are serialised;
+    - SGIs are sent through `ICC_SGI1R_EL1` (encoding host-tested for both affinity layouts).
+  - **Kernel:**
+    - per-CPU timer ticks (the banked PPI);
+    - a cross-CPU call mailbox: the call runs in the target's idle loop with IRQs on, so it
+      may wait for its own interrupts;
+    - an IPI ping used for round-trip measurement;
+    - the `cpus` shell command and the `nosmp` boot flag.
+- **Acceptance (met 2026-12-20), `scripts/test-qemu.sh`, with all boots at `-smp 4`:**
+  - **Boot matrix.** All 4 CPUs are ready and 19 self-tests pass in every configuration
+    (TCG EL1/EL2 × A55/A76, plus HVF). New tests:
+    - `smp-online`;
+    - `smp-percpu`: on each CPU, in its own context: identity/MPIDR, MMU, W^X through AT,
+      BRK exception entry and return, its own timer ticking, heap use;
+    - `smp-ipi`;
+    - `smp-spinlock`: 4 × 20,000 contended increments, none lost;
+    - `smp-heap`: concurrent alloc/verify/free with exact free-byte restoration.
+  - **Proof of real parallelism.** The same increments without the lock lose updates, e.g.
+    47,642 of 80,000 lost under HVF. This is what makes the spinlock result meaningful.
+  - **Other paths.** The uniprocessor (`-smp 1`) and `nosmp` boots still pass. Host tests:
+    82 pass.
+- **Measurements** (QEMU; none of them is a GS101 number):
+
+  | Metric | TCG | HVF (real M1 cores) |
+  |---|---|---|
+  | Bring-up per secondary | 70–650 µs | about 90 µs |
+  | Whole SMP phase | 1.8 ms | 1.0 ms |
+  | Contended lock/unlock | 80 ns | about 50 ns |
+  | IPI round trip, median | 8–10 µs | 7–10 µs |
+
+  The IPI figure is QEMU's userspace GIC emulation: every SGI is a VM exit.
+- **Deferred, with reasons:**
+  - **Parallel probing of graph waves.** Wave 1 on QEMU is three devices whose probes total
+    under 1 ms, mostly MMIO VM exits, so the dispatch overhead would not pay off. Revisit when
+    GS101 drivers bring slow I²C/SPI probes (Track 2 T2-B02).
+  - **Per-CPU idle states, CPU hotplug, stopping other CPUs on panic.**
+- **Pixel risks this milestone creates:**
+  - Track 1 Q6-22 records a "Non compliant PSCI firmware" report for GS101; whether
+    `CPU_ON` works as specified is unknown (G).
+  - Which EL the secondaries enter at is unknown (both are handled).
+  - Big-core MIDRs and their errata are not looked at yet.
+
+## Next, in QEMU
+
+| # | Milestone | Acceptance criteria |
+|---|---|---|
+| K5 | **Scheduler.** Kernel threads, preemptive timer-driven round robin per CPU, sleep/wake, then priorities. | Context-switch cost measured; fairness test with N CPU-bound threads; no lost wake-ups across 10⁶ iterations. |
+| K6 | **User space.** EL0, TTBR0 address spaces, syscall ABI (SVC), ELF loader, init process. | A user ELF prints via a syscall; a user fault kills only that process. |
+| K7 | **QEMU devices.** virtio-blk, virtio-gpu, virtio-input (driver crates, safe, MockIo-tested). | First frame on virtio-gpu; input events reach user space; timeline adds `first-frame`. Metrics M2–M4 measured in QEMU (regressions only, never compared with the Pixel). |
+
+## Pixel 6 Pro track
+
+Each step starts only when its prerequisite experiment has passed. All device work uses
+`fastboot stage vendor_boot.img` + `fastboot boot boot.img` (RAM boot, nothing flashed)
+until V6.
+
+| # | Requires | Delivers | Accept when | Fallback |
+|---|---|---|---|---|
+| **E3 / V3** | Unlocked bootloader (**wipes the device**, Track 2 R2: use a spare phone or back up), recent bootloader (`slider-16.4-14330915` or newer), USB-C SBU UART adapter at 1.8 V | `scripts/pixel-bootimg.sh` (written, **not yet run**, see below) packages this exact kernel | The banner appears on the UART: entry EL, MIDR (A55 expected: boot CPU), whether ABL inserted `/memory`, T0. From K2 on, also the `mm` lines and `TEST mmu-*`/`frames` results; this is the first real check of the cache-enable path and of keeping the 9 `no-map` regions unmapped. | Silent: check the adapter on stock first (ABL prints on the same UART at 3000000n8, Track 1). Image refused: try uncompressed `Image`, then a non-empty vendor ramdisk. |
+| E4 | V3 | Read-only dump of S2MPU (`0x14480000`, from the DT) and SysMMU registers over the UART | The state at handoff is known: permissive or deny-all | Stay DMA-free (PIO, ramdisk inside boot.img) |
+| E5 / V4 | V3 | Colour fill of `cont_splash_mem` (`0xfac00000`, 1440×3120 a8r8g8b8, from the DT) | Visible change on the panel | DECON trigger workaround (Track 1), else UART/USB only |
+| V5 | V3 + K3 | CMU, pinctrl, USI, HSI2C/SPI drivers (from mainline GPL code as reference, subject to the license decision below) | Read a PMIC or touch ID register (E6) | Rely on bootloader-left configuration |
+| V6 | E4 + K2 | UFS read-only, USB gadget console | Read a partition table; console over USB | ramdisk in boot.img |
+| V7 | E6 + V5 | `sec_ts` touch (SPI11 at 10 MHz; set the AP/AoC bus mux GPP26[1] to AP) | Touch events in the shell | Physical buttons |
+| V8 | SysMMU v8 + K8 | DECON/DSIM + S6E3HC3 panel driver | vsync-paced frames | Stay on simplefb |
+| V9 | ACPM IPC client | cpufreq, thermal, suspend | suspend/resume loop; M7 with an external power monitor | Fixed frequencies |
+| V10 | E7 + legal review | One camera sensor, RAW frames via CSIS DMA | A frame in memory | Drop camera |
+
+### How the QEMU work transfers
+
+- **Unchanged.** The entry path, relocation, EL handling, DT discovery, exception handling,
+  GIC, timer and PSCI code are the same binary on both platforms. Only the UART driver differs,
+  selected by `compatible`.
+- **Already Pixel-specific in QEMU's blind spots:**
+  - no atomics before the MMU (QEMU would tolerate them);
+  - 32-bit-only UART accesses;
+  - 4-cell GIC specifiers;
+  - `soc@0` address translation;
+  - EL2 entry.
+- **Cannot be learned in QEMU:**
+  - ABL's acceptance rules and handoff EL;
+  - the IOMMU state;
+  - DECON behaviour;
+  - firmware quirks.
+
+  Each of these maps to one experiment above. Experiments come before drivers.
+
+### Boot-time measurement on the device (Track 2 §9)
+
+- **Stock baseline (owner, read-only):**
+  - `adb shell getprop ro.boot.boottime`;
+  - `getprop | grep boottime`;
+  - a ≥120 fps video of 20 cold boots.
+- **Ours:**
+  - T0 and the `TIMELINE` lines over the UART, plus video.
+  - Comparison is only over the segments we control (kernel entry → first frame →
+    interactive), and is labelled "unequal functionality" until the service sets match.
+  - The ~10 s ORANGE unlocked-boot screen (AOSP reference flow) is ABL's and is reported
+    separately.
+
+## Decisions needed from you
+
+1. **Kernel license (R9).** The current code is original and written from public specs, so any
+   license works today. V5–V8 will lean on GPL-2.0 sources (mainline GS101 drivers, Google's
+   `panel-samsung-s6e3hc3.c`, `sec_ts.c`). Choose before V5:
+   - GPL-2.0 for the kernel: translate freely, the Kestrel approach;
+   - a permissive license: spec-from-GPL-code clean-room, with legal review.
+2. **Which phone and when.** E3 requires unlocking, which wipes the device. A spare Pixel 6 Pro
+   is strongly preferred.
+3. **UART adapter.** E3 is blind without one (Track 1 §3.5: USB-Cereal-type adapter, 1.8 V).

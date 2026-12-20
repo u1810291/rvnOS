@@ -1,0 +1,202 @@
+# Kernel architecture
+
+Status: milestones K0–K4 implemented and passing in QEMU, TCG and HVF (2026-12-20). Everything described as
+"planned" is design, not code. Hardware facts cite the Track 1/Track 2 reports
+(`docs/reports/`); evidence classes A–H as there.
+
+## 1. Shape: a framekernel
+
+One address space, one privilege level for the kernel (EL1), but **`unsafe` is confined to two
+small crates**. Track 2 §7.2 recommended this over a microkernel: without SysMMU v8 / S2MPU
+control, a driver with DMA is in the trusted computing base no matter which address space it
+runs in. So the first job is to keep the unsafe surface small and auditable. Driver interfaces
+stay narrow, so a driver can move into its own address space once the IOMMUs are programmed
+(K8).
+
+```
+            ┌──────────────────────────────────────────────────────────────┐
+  safe Rust │ kernel  (deny(unsafe_code); one allow: the kernel_main symbol)│
+            │   boot phases · console · devices (DT binding) · interrupts  │
+            │   tick · timeline · selftest · shell · power                 │
+            ├──────────────────────────────────────────────────────────────┤
+  safe Rust │ drivers (forbid(unsafe_code)): pl011 · samsung-uart · gic-v3 │
+            │   · amba · pl031 · pl061 · virtio-mmio                       │
+            │ fdt · hal · mm (plan, allocators, page tables) · devgraph    │
+            ├──────────────────────────────────────────────────────────────┤
+  unsafe    │ kcore: entry.s, vectors.s, sysregs, exceptions, PSCI, timer, │
+  (audited) │        GIC CPU iface, BootCell/IrqCell, MMIO claim registry, │
+            │        mm glue (tables, MMU on, D-cache, frames, allocator)  │
+            │ mmio:  Io trait, MmioRegion (ldr/str asm), MockIo (host)     │
+            └──────────────────────────────────────────────────────────────┘
+```
+
+The rules are enforced by the compiler, not by convention. `forbid(unsafe_code)` cannot be
+overridden inside a crate, and `clippy::undocumented_unsafe_blocks = deny` applies to the whole
+workspace.
+
+## 2. Boot path (implemented)
+
+| Step | Where | What |
+|---|---|---|
+| Image header | `kcore/src/entry.s` | Linux arm64 `Image` header (booting.rst): `text_offset 0`, `flags 0xa` (LE, 4K, any 2 MiB base), `image_size` = full footprint incl. BSS and stack. QEMU `-kernel` and Pixel ABL both load this format. |
+| T0 | entry.s, 1st insn after `isb` | `CNTVCT_EL0` captured before anything else. On QEMU the counter starts at VM start. On the Pixel, whether it starts at SoC reset is G; if it does, T0 measures the whole pre-kernel chain (M1) for free. |
+| EL handling | entry.s | Entry EL is recorded. At **EL2**: HCR_EL2.RW, counter/timer access for EL1, CNTVOFF=0, no FP traps, ICC_SRE_EL2.{SRE,Enable}, then eret to EL1. At **EL1**: continue. Anything else: park. The Pixel's handoff EL is unknown (Track 2 §12), so both paths are tested in QEMU (`--el2`). |
+| SCTLR_EL1 | entry.s | MMU and D-cache off, **I-cache on** (the only cache usable before the MMU; free speed), SP alignment check on. |
+| Stack, BSS | entry.s | 64 KiB boot stack (NOLOAD, not zeroed); BSS zeroed with 16-byte stores. |
+| Self-relocation | entry.s | Linked at 0 as a PIE. Applies `R_AARCH64_RELATIVE` entries; **any other relocation type parks the CPU** rather than running a mis-linked image. `tools/check-image.py` rejects such builds at build time. |
+| Vectors | entry.s → `vectors.s` | VBAR_EL1 set; 16 entries → `exception_common` → 288-byte `TrapFrame` → `kcore_exception_entry`. |
+| Hand-off | `kcore/src/boot.rs` | DTB validated (8-byte aligned, magic, ≤ 2 MiB, not overlapping the image), `BootInfo` built once, `kernel_main(&'static BootInfo)`. |
+| Phases | `kernel/src/main.rs` | DT → RAM ranges registered → console from `/chosen/stdout-path` → banner → PSCI → GIC → timer → IRQs on → `ready`. Each boundary is timestamped (`timeline`). |
+
+**No board addresses in the code.** The same binary takes its console, GIC, timer, PSCI conduit
+and RAM from the device tree. This is verified against the real Pixel 6 Pro mainline DT in host
+tests (`crates/fdt/tests/fixtures.rs`):
+
+- UART `0x10a00000`, reached through `soc@0` `ranges`;
+- GIC `0x10400000` / `0x10440000`, with 4-cell interrupt specifiers;
+- virtual timer INTID 27;
+- PSCI over SMC;
+- `bootargs = ""`;
+- no `/memory` node, which ABL must inject.
+
+## 3. Memory management (K2, implemented)
+
+**Plan** (`mm::plan`, computed by `kernel/src/memory.rs` from the DT):
+
+| Set | Contents | Why |
+|---|---|---|
+| `ram` | every `/memory` range, page-aligned inward | Frame zones, one per range |
+| `map` | `ram` minus `/reserved-memory` regions marked `no-map` | Firmware and secure memory must not appear in the tables at all. Speculative accesses could reach it. On raven: GSA, TPU firmware, AoC, ABL, the splash framebuffer and bootloader logs (9 regions, host-tested). |
+| `usable` | `map` minus every other reservation, `/memreserve/`, the kernel image and the DTB | What the frame allocator may hand out |
+
+**Address space.** TTBR0 holds an identity map (VA = PA). The configuration is a 4 KiB
+granule, 48-bit VA, and IPS from ID_AA64MMFR0_EL1.PARange (40 bits on A55/A76). MAIR has
+Attr0 = Normal WB RA/WA and Attr1 = Device-nGnRE.
+
+| Region | Attributes |
+|---|---|
+| kernel text | RX |
+| rodata, incl. relocation tables | R, XN |
+| data, BSS, boot stack | RW, XN |
+| rest of `map` | RW, XN (1 GiB / 2 MiB blocks where aligned) |
+| claimed MMIO | Device-nGnRE, RW, XN |
+| anything else | unmapped: faults |
+
+W^X is enforced three ways: by the mapping API (an RWX request is an error), by the
+descriptors, and by SCTLR_EL1.WXN. The self-test verifies it with the hardware's own AT
+instruction, not with our bookkeeping.
+
+**Enable sequence** (`kcore::mm::enable`, once, IRQs masked):
+1. Build the tables from a 64-page early pool. No allocator exists yet, and the identity map
+   for QEMU's 128 MiB uses 6 tables.
+2. Map every MMIO claim made so far.
+3. `DC IVAC` over everything written with caches off (image and table pool).
+4. Program MAIR, TCR and TTBR0, then `TLBI VMALLE1`.
+5. Set SCTLR_EL1.{M, C, I, WXN}.
+6. Build the frame zones with caches on, so the bitmap stores are fast.
+7. Carve the 4 MiB heap and install the global allocator.
+
+**Allocators.** Both use `mm::bitmap`: one bit per unit and no metadata inside the managed
+memory, so an overrun cannot corrupt allocator state and a free can never fail for lack of
+space.
+- Frames: 4 KiB units, one zone per RAM range. Zone bitmaps are carved before anything is
+  released, so a bitmap can never be handed out as a frame (`mm::zones`, host-tested with
+  discontiguous banks).
+- Heap: 16-byte units, next-fit search. It detects double and wrong-size frees. A
+  slab/size-class front end comes only if K5 measurements demand it.
+
+**Ownership of physical memory.** `kcore::mm::OwnedFrames` is the only safe way to touch RAM
+by physical address. It is exclusive, contiguous and freed on drop. Future DMA buffers build
+on it plus IOMMU mappings (K8).
+
+**Synchronisation.**
+- Before `enable`, all data accesses are Device memory. The code uses no exclusive or LSE
+  atomics there, because their behaviour on Device memory is IMPLEMENTATION DEFINED. QEMU
+  tolerates them, which would hide the bug.
+- `BootCell` is set once while IRQs are masked, then read-only. `IrqCell` is mutable state
+  behind IRQ masking, with a re-entrancy check.
+- **After the MMU is on (K4),** `IrqCell` and `SpinLock` are FIFO ticket locks:
+  - they mask IRQs while held;
+  - re-acquiring a lock on the CPU that holds it panics instead of deadlocking;
+  - the console lock alone is re-entrant, so panics still print.
+- `BootCell::set` refuses to run once secondaries have started.
+- Self-tests check the locks with 4 CPUs × 20,000 contended increments (none lost) against an
+  unlocked control that does lose updates.
+
+**Planned.**
+- High-half kernel in TTBR1, user space in TTBR0 (K6). The PIE link already allows
+  re-relocating the image to a high virtual base.
+- Changing or removing live mappings (break-before-make, TLBI broadcast) with K4.
+
+## 4. Hardware abstraction and drivers
+
+- **`mmio::Io`.** Bounds- and alignment-checked 32/64-bit register access. A bad offset
+  panics with the offset instead of writing to a neighbouring device.
+  - `MmioRegion` uses single `ldr`/`str` instructions. LLVM's `read_volatile` may emit
+    writeback forms, which a hypervisor cannot emulate (ESR.ISV = 0).
+- **Capability issuance.** `kcore::resources::claim_mmio` is the only way to obtain an
+  `MmioRegion`. It refuses ranges that overlap RAM or an earlier claim, and both refusals are
+  self-tests (`mmio-exclusive`, `mmio-not-ram`). Sub-windows (for example, one CPU's GICR
+  frame) are carved out by consuming the parent region.
+- **Driver pattern.**
+  - Each driver is a crate generic over `I: Io`, with `forbid(unsafe_code)`.
+  - It is unit-tested on the host against `mmio::mock::MockIo`, which provides scripted
+    reads, write hooks that model hardware side effects, and an exact access log.
+  - Polling loops are bounded. A wedged UART drops output, and a GIC that never wakes returns
+    `Error::Timeout` instead of hanging boot.
+- **Binding: the device graph (K3).**
+  - **Early binding.** Only the boot console (from `stdout-path`) and PSCI are bound before
+    the graph, because they are needed to report anything at all.
+  - **Building the graph.** `devgraph::dt::build` binds every available node whose most
+    specific `compatible` is in the driver table. It adds an edge per supplier reference and
+    one to the nearest bound ancestor (the parent bus).
+  - **Optional edges.** A driver may declare supplier properties optional. Those edges order
+    probes when possible and are relaxed only to break a cycle. The mainline GS101 DT needs
+    this for its CMU ⇄ sysreg pairs.
+  - **Probing.** Probes run once each, in (wave, DT) order. There are no retries: a failed,
+    timed-out or absent supplier marks its dependents skipped. Linux's deferred-probe
+    fragility on GS101 (`deferred_probe_timeout=60`, Q6-19) cannot occur by construction.
+  - **Timing.** Each probe is timed; a 50 ms budget flags slow drivers.
+  - **Unmanaged suppliers.** Suppliers with no driver (fixed clocks now; CMUs, pinctrl and
+    regulators on GS101 until V5) are listed as "left as firmware configured it". That makes
+    the inherit-from-bootloader policy visible instead of implicit.
+  - **Waves.** Nodes in one wave have no path between them. Parallel probing (K4) is a
+    per-node decision based on the recorded times, because Track 2 warns that async probe is
+    not free.
+- **Interrupts.** GICv3 with affinity routing, all interrupts Non-secure Group 1.
+  - Handlers are `fn()` stored in an `IrqCell` table.
+  - The dispatcher acknowledges, copies the handler out, calls it, then sends EOI.
+- **Timer.** EL1 virtual timer, 100 Hz, absolute-compare deadlines (no drift), with
+  late-tick accounting.
+- **DMA (planned, K8).** The design follows Track 2 §7.1:
+  - DMA buffers are owned objects tied to a bound device.
+  - The IOMMU is programmed before any device gets a bus address.
+  - A leak is never allowed to release a mapping still in use. Rust-for-Linux documents its
+    `mem::forget` hole; ours closes it by keeping mappings in a core-owned table that is torn
+    down on device unbind, not in the buffer's `Drop`.
+
+## 5. Planned subsystems (order and rationale in ROADMAP.md)
+
+Physical memory and frame allocator (DT memory minus `/memreserve/`, `/reserved-memory`,
+image, DTB) → heap → MMU → SMP via PSCI CPU_ON → scheduler (per-CPU run queues, preemptive,
+timer-driven) → EL0 processes and a syscall ABI → user-space services (init, display,
+input) → compositor.
+
+Mobile UI comes after a framebuffer path exists on the device. On Pixel that is simplefb,
+which is blocked by the DECON trigger (Track 1); the proper fix is a DPU driver (V8).
+
+## 6. What runs where
+
+| Component | QEMU `virt` now | Needs the Pixel |
+|---|---|---|
+| Entry, EL2→EL1, relocation, vectors | ✅ tested (EL1 and EL2, A55 and A76) | Which EL ABL uses; does ABL accept the image (E3) |
+| DT discovery | ✅ QEMU DT live; ✅ raven DT in host tests | The DT ABL actually passes (memory node, patched nodes) |
+| Console | ✅ PL011 | GS101 UART driver (register model only), USB-C SBU adapter at 1.8 V |
+| GICv3, timer, PSCI | ✅ | GIC security config (DS bit), PSCI quirks ("Non compliant PSCI firmware", Q6-22) |
+| MMU, frames, heap | ✅ tested (incl. 2 GiB, adjacent NUMA nodes; discontiguous banks in host tests); cache-enable path ✅ on real cores under HVF (Apple M1, not Cortex) | The real memory map ABL passes; Cortex-A55 cache behaviour |
+| Device graph | ✅ QEMU graph live (fault isolation, SPI path, power key); raven graph host-tested incl. the CMU ⇄ sysreg cycle | Drivers for CMU, pinctrl, USI (V5) to replace "left as firmware configured it" |
+| SMP (PSCI CPU_ON, per-CPU GIC frames, SGIs, spinlocks) | ✅ 4 CPUs, EL1 and EL2 entry, TCG and HVF; Aff1-numbered (GS101) SGI encoding host-tested | GS101 PSCI behaviour ("non compliant" report, Q6-22); 8 heterogeneous cores |
+| Scheduler, syscalls, user space | QEMU first (K5–K6) | Cache/TLB behaviour only; mostly portable |
+| Block, display, input | virtio-blk/gpu/input in QEMU (K7) | UFS (+ S2MPU state, E4), DECON/DSIM/S6E3HC3 panel, `sec_ts` touch over SPI11 with the AoC bus mux (E6) |
+| Power, thermal | — | ACPM IPC client (closed firmware) |
+| Camera | — | Separate track: sensor I²C init sequences are in the closed Lyric HAL (Track 2 §5.1) |
