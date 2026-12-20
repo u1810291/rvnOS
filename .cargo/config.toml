@@ -1,0 +1,17 @@
+# Kernel target: no FP/SIMD (no FP state to save on exceptions), strict alignment
+# (required while the MMU is off and all data accesses are Device memory).
+[target.aarch64-unknown-none-softfloat]
+rustflags = [
+    # Position-independent image: the bootloader picks the load address (QEMU: RAM base;
+    # Pixel ABL: unknown). entry.s applies R_AARCH64_RELATIVE relocations before Rust runs.
+    "-C", "relocation-model=pie",
+    "-C", "link-arg=-pie",
+    "-C", "link-arg=--no-dynamic-linker",
+    "-C", "link-arg=-z",
+    "-C", "link-arg=notext",
+    "-C", "force-frame-pointers=yes",
+]
+
+[alias]
+kbuild = "build -p kernel --release --target aarch64-unknown-none-softfloat"
+kclippy = "clippy -p kernel -p kcore --release --target aarch64-unknown-none-softfloat"

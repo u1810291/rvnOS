@@ -1,0 +1,6 @@
+[toolchain]
+# Exact version pinned for reproducible builds (installed 2026-12-20).
+channel = "1.100.1"
+profile = "minimal"
+components = ["llvm-tools", "clippy", "rustfmt"]
+targets = ["aarch64-unknown-none-softfloat"]

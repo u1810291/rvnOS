@@ -1,0 +1,33 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/mmio",
+]
+# Crates that build and unit-test on the development host (`cargo test`).
+# `kernel` and `kcore` only build for the bare-metal target (see scripts/build.sh).
+default-members = [
+    "crates/mmio",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+mmio = { path = "crates/mmio" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1
+debug = true

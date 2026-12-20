@@ -1,0 +1,13 @@
+[package]
+name = "mmio"
+description = "Typed MMIO register access: the one unsafe primitive drivers build on, plus a host-side mock"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+# Host-only recording/scripting backend for driver unit tests. Pulls in std.
+mock = []
+
+[lints]
+workspace = true
