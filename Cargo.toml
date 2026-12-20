@@ -3,12 +3,14 @@ resolver = "3"
 members = [
     "crates/mmio",
     "crates/fdt",
+    "crates/hal",
 ]
 # Crates that build and unit-test on the development host (`cargo test`).
 # `kernel` and `kcore` only build for the bare-metal target (see scripts/build.sh).
 default-members = [
     "crates/mmio",
     "crates/fdt",
+    "crates/hal",
 ]
 
 [workspace.package]
@@ -19,6 +21,7 @@ publish = false
 [workspace.dependencies]
 mmio = { path = "crates/mmio" }
 fdt = { path = "crates/fdt" }
+hal = { path = "crates/hal" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
