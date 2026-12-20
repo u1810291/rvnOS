@@ -1,0 +1,189 @@
+use devgraph::{Graph, Outcome, ProbeError};
+use std::cell::Cell;
+
+fn clock() -> impl Fn() -> u64 {
+    let t = Cell::new(0);
+    move || {
+        t.set(t.get() + 10);
+        t.get()
+    }
+}
+
+#[test]
+fn diamond_probes_in_dependency_order_with_waves() {
+    // gic <- {timer, gpio} <- keys
+    let mut g = Graph::new();
+    let [keys, gpio, timer, gic] = ["keys", "gpio", "timer", "gic"].map(|n| g.add(n));
+    g.depend(keys, gpio);
+    g.depend(keys, timer);
+    g.depend(gpio, gic);
+    g.depend(timer, gic);
+    let mut order = Vec::new();
+    let s = g.run(1000, clock(), |_, name, _| {
+        order.push(*name);
+        Ok(())
+    });
+    assert_eq!(order, ["gic", "gpio", "timer", "keys"]);
+    assert_eq!(s.waves, 3);
+    assert_eq!(g.entries()[keys].wave, Some(2));
+    assert!(s.healthy() && s.bound == 4);
+}
+
+#[test]
+fn failure_skips_only_dependents() {
+    let mut g = Graph::new();
+    let gic = g.add("gic");
+    let gpio = g.add("gpio");
+    let keys = g.add("keys");
+    let rtc = g.add("rtc");
+    g.depend(gpio, gic);
+    g.depend(keys, gpio);
+    g.depend(rtc, gic);
+    let s = g.run(1000, clock(), |_, name, _| {
+        if *name == "gpio" {
+            Err(ProbeError::TimedOut)
+        } else {
+            Ok(())
+        }
+    });
+    assert_eq!(g.entries()[gpio].outcome, Outcome::TimedOut);
+    assert_eq!(
+        g.entries()[keys].outcome,
+        Outcome::Skipped { blocked_by: gpio }
+    );
+    assert_eq!(
+        g.entries()[rtc].outcome,
+        Outcome::Bound,
+        "independent branch unaffected"
+    );
+    assert_eq!((s.timed_out, s.skipped, s.bound), (1, 1, 2));
+    assert!(!s.healthy());
+}
+
+#[test]
+fn absent_devices_block_dependents_but_are_healthy() {
+    let mut g = Graph::new();
+    let slot = g.add("virtio");
+    let user = g.add("user");
+    g.depend(user, slot);
+    let s = g.run(1000, clock(), |_, n, _| {
+        if *n == "virtio" {
+            Err(ProbeError::Absent)
+        } else {
+            Ok(())
+        }
+    });
+    assert_eq!(
+        g.entries()[user].outcome,
+        Outcome::Skipped { blocked_by: slot }
+    );
+    assert_eq!(s.absent, 1);
+}
+
+#[test]
+fn cycles_are_reported_not_probed() {
+    let mut g = Graph::new();
+    let a = g.add("a");
+    let b = g.add("b");
+    let c = g.add("c");
+    let free = g.add("free");
+    g.depend(a, b);
+    g.depend(b, a);
+    g.depend(c, a);
+    let mut probed = Vec::new();
+    let s = g.run(1000, clock(), |_, n, _| {
+        probed.push(*n);
+        Ok(())
+    });
+    assert_eq!(probed, ["free"]);
+    assert_eq!(
+        [a, b, c].map(|i| g.entries()[i].outcome),
+        [Outcome::Cycle; 3]
+    );
+    assert_eq!(g.entries()[free].outcome, Outcome::Bound);
+    assert_eq!(s.cycle, 3);
+}
+
+#[test]
+fn early_nodes_satisfy_dependents_and_are_not_probed() {
+    let mut g = Graph::new();
+    let console = g.add("console");
+    let user = g.add("user");
+    g.depend(user, console);
+    g.mark_early(console);
+    let mut probed = Vec::new();
+    g.run(1000, clock(), |_, n, _| {
+        probed.push(*n);
+        Ok(())
+    });
+    assert_eq!(probed, ["user"]);
+}
+
+#[test]
+fn budget_overrun_is_recorded() {
+    let mut g = Graph::new();
+    let slow = g.add("slow");
+    let t = Cell::new(0u64);
+    let s = g.run(
+        50,
+        || t.get(),
+        |_, _, deadline| {
+            assert_eq!(deadline, 50);
+            t.set(80); // the probe took 80 > 50 ticks
+            Ok(())
+        },
+    );
+    assert!(g.entries()[slow].over_budget);
+    assert_eq!(s.over_budget, 1);
+}
+
+#[test]
+fn self_and_duplicate_edges_are_ignored() {
+    let mut g = Graph::new();
+    let a = g.add(());
+    let b = g.add(());
+    g.depend(a, a);
+    g.depend(a, b);
+    g.depend(a, b);
+    assert_eq!(g.entries()[a].deps, [b]);
+}
+
+#[test]
+fn optional_edge_on_a_cycle_is_relaxed() {
+    // cmu -(optional)-> sysreg -> cmu, and usi -> {cmu, sysreg}
+    let mut g = Graph::new();
+    let cmu = g.add("cmu");
+    let sysreg = g.add("sysreg");
+    let usi = g.add("usi");
+    g.depend_optional(cmu, sysreg);
+    g.depend(sysreg, cmu);
+    g.depend(usi, cmu);
+    g.depend(usi, sysreg);
+    let mut order = Vec::new();
+    let s = g.run(1000, clock(), |_, n, _| {
+        order.push(*n);
+        Ok(())
+    });
+    assert_eq!(order, ["cmu", "sysreg", "usi"]);
+    assert_eq!(g.entries()[cmu].relaxed, [sysreg]);
+    assert_eq!((s.cycle, s.relaxed), (0, 1));
+}
+
+#[test]
+fn optional_edges_order_but_never_block() {
+    let mut g = Graph::new();
+    let a = g.add("a");
+    let b = g.add("b");
+    g.depend_optional(b, a);
+    let mut order = Vec::new();
+    g.run(1000, clock(), |_, n, _| {
+        order.push(*n);
+        if *n == "a" {
+            Err(ProbeError::Failed("x"))
+        } else {
+            Ok(())
+        }
+    });
+    assert_eq!(order, ["a", "b"]);
+    assert_eq!(g.entries()[b].outcome, Outcome::Bound);
+}
