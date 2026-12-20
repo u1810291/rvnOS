@@ -640,7 +640,7 @@ impl AddressSpace {
             .checked_mul(PAGE_SIZE)
             .ok_or("mapping too large")?;
         if !attrs.user
-            || va % PAGE_SIZE != 0
+            || !va.is_multiple_of(PAGE_SIZE)
             || va < USER_BASE
             || va.checked_add(len).is_none_or(|e| e > USER_TOP)
         {
@@ -650,23 +650,24 @@ impl AddressSpace {
             let page = alloc_pages_raw(1, 1).ok_or("out of memory for user pages")?;
             zero_frame(page);
             let mut new_tables = alloc::vec::Vec::new();
-            let mut tables = PhysTables {
-                alloc: || {
-                    let t = alloc_pages_raw(1, 1)?;
-                    new_tables.push(t);
-                    Some(t)
-                },
-                allocated: 0,
+            let result = {
+                let mut tables = PhysTables {
+                    alloc: || {
+                        let t = alloc_pages_raw(1, 1)?;
+                        new_tables.push(t);
+                        Some(t)
+                    },
+                    allocated: 0,
+                };
+                paging::map(
+                    &mut tables,
+                    self.root,
+                    va + i * PAGE_SIZE,
+                    page,
+                    PAGE_SIZE,
+                    attrs,
+                )
             };
-            let result = paging::map(
-                &mut tables,
-                self.root,
-                va + i * PAGE_SIZE,
-                page,
-                PAGE_SIZE,
-                attrs,
-            );
-            drop(tables);
             self.frames.with(|f| {
                 f.tables.extend_from_slice(&new_tables);
                 if result.is_ok() {
