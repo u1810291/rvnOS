@@ -9,6 +9,7 @@ members = [
     "crates/drivers/pl011",
     "crates/drivers/samsung-uart",
     "crates/drivers/gic-v3",
+    "crates/drivers/pl031",
     "crates/drivers/amba",
 ]
 # Crates that build and unit-test on the development host (`cargo test`).
@@ -22,6 +23,7 @@ default-members = [
     "crates/drivers/pl011",
     "crates/drivers/samsung-uart",
     "crates/drivers/gic-v3",
+    "crates/drivers/pl031",
     "crates/drivers/amba",
 ]
 
@@ -39,6 +41,7 @@ devgraph = { path = "crates/devgraph" }
 pl011 = { path = "crates/drivers/pl011" }
 samsung-uart = { path = "crates/drivers/samsung-uart" }
 gic-v3 = { path = "crates/drivers/gic-v3" }
+pl031 = { path = "crates/drivers/pl031" }
 amba = { path = "crates/drivers/amba" }
 
 [workspace.lints.rust]

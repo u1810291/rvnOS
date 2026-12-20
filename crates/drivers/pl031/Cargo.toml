@@ -1,0 +1,17 @@
+[package]
+name = "pl031"
+description = "ARM PrimeCell RTC (PL031)"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+mmio.workspace = true
+amba.workspace = true
+
+[dev-dependencies]
+amba = { workspace = true, features = ["mock"] }
+mmio = { workspace = true, features = ["mock"] }
+
+[lints]
+workspace = true
