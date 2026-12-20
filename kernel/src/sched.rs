@@ -48,7 +48,9 @@ pub fn init() -> Result<(), &'static str> {
     crate::interrupts::register(IPI_RESCHED, Trigger::Edge, on_resched_ipi)?;
     let boot = SCHED.with(|s| {
         let mut sched = Scheduler::new(MAX_CPUS, SLICE_TICKS);
-        let tid = sched.add(0, PRIO_NORMAL, false, true).map_err(|_| "cannot add boot thread")?;
+        let tid = sched
+            .add(0, PRIO_NORMAL, false, true)
+            .map_err(|_| "cannot add boot thread")?;
         *s = Some(sched);
         Ok::<_, &'static str>(tid)
     })?;
@@ -85,7 +87,14 @@ fn thread_main(tid: usize) -> ! {
     exit()
 }
 
-fn spawn_inner(cpu: usize, priority: u8, idle: bool, name: &'static str, f: fn(usize), arg: usize) -> Option<Tid> {
+fn spawn_inner(
+    cpu: usize,
+    priority: u8,
+    idle: bool,
+    name: &'static str,
+    f: fn(usize),
+    arg: usize,
+) -> Option<Tid> {
     SCHED.with(|s| {
         let s = s.as_mut()?;
         // Create the context before the thread becomes runnable, under the scheduler lock,
@@ -104,13 +113,31 @@ fn spawn_inner(cpu: usize, priority: u8, idle: bool, name: &'static str, f: fn(u
 }
 
 /// Starts `f(arg)` in a new kernel thread on `cpu` at `priority` (0 = highest).
-pub fn spawn(cpu: usize, priority: u8, name: &'static str, f: fn(usize), arg: usize) -> Option<Tid> {
+pub fn spawn(
+    cpu: usize,
+    priority: u8,
+    name: &'static str,
+    f: fn(usize),
+    arg: usize,
+) -> Option<Tid> {
     if usize::from(priority) >= PRIORITIES - 1 || cpu >= MAX_CPUS {
         return None;
     }
     let tid = spawn_inner(cpu, priority, false, name, f, arg)?;
     poke(cpu);
+    preempt_now_if_needed(cpu);
     Some(tid)
+}
+
+/// After making a thread runnable on this CPU from thread context: switch now if it should
+/// run before the caller (from IRQ context the switch happens at the end of dispatch).
+fn preempt_now_if_needed(cpu: usize) {
+    if cpu == kcore::cpu::id()
+        && !kcore::irq::are_masked()
+        && NEED_RESCHED[cpu].swap(false, Ordering::AcqRel)
+    {
+        yield_now();
+    }
 }
 
 /// Asks `cpu` to reschedule if a queued thread should run now.
@@ -150,7 +177,9 @@ pub fn preempt_point() {
 /// Picks the next thread and switches to it. Call with IRQs masked.
 fn reschedule() {
     let cpu = kcore::cpu::id();
-    let Some(switch) = SCHED.with(|s| s.as_mut().and_then(|s| s.schedule(cpu))) else { return };
+    let Some(switch) = SCHED.with(|s| s.as_mut().and_then(|s| s.schedule(cpu))) else {
+        return;
+    };
     let Some(next) = CONTEXTS.with(|c| c.get(&switch.next).cloned()) else {
         panic!("sched: thread {} has no context", switch.next);
     };
@@ -163,8 +192,14 @@ fn reschedule() {
 /// Frees exited threads that no CPU is running.
 fn reap_exited() {
     let dead: Vec<Tid> = SCHED.with(|s| {
-        let Some(s) = s.as_mut() else { return Vec::new() };
-        let exited: Vec<Tid> = s.threads().filter(|(_, t)| t.state == State::Exited).map(|(t, _)| t).collect();
+        let Some(s) = s.as_mut() else {
+            return Vec::new();
+        };
+        let exited: Vec<Tid> = s
+            .threads()
+            .filter(|(_, t)| t.state == State::Exited)
+            .map(|(t, _)| t)
+            .collect();
         exited.into_iter().filter(|&t| s.reap(t)).collect()
     });
     for tid in dead {
@@ -179,11 +214,6 @@ fn reap_exited() {
         }
         NAMES.with(|n| n.remove(&tid));
     }
-}
-
-pub fn current() -> Option<Tid> {
-    let cpu = kcore::cpu::id();
-    SCHED.with(|s| s.as_ref().and_then(|s| s.current(cpu)))
 }
 
 /// Gives the CPU to another runnable thread of the same or higher priority, if any.
@@ -204,14 +234,16 @@ pub fn park() {
 pub fn unpark(tid: Tid) {
     if let Some(Ok(Some(cpu))) = SCHED.with(|s| s.as_mut().map(|s| s.wake(tid))) {
         poke(cpu);
+        preempt_now_if_needed(cpu);
     }
 }
 
-/// Sleeps the calling thread for at least `ms` milliseconds (rounded up to ticks).
+/// Sleeps the calling thread for at least `ms` milliseconds. The current tick is already
+/// partly over, so one extra tick is added: the wake-up lands within one tick after `ms`.
 pub fn sleep_ms(ms: u64) {
     let cpu = kcore::cpu::id();
     let ticks = (ms * crate::tick::HZ).div_ceil(1000).max(1);
-    let until = crate::tick::ticks_on(cpu) + ticks;
+    let until = crate::tick::ticks_on(cpu) + ticks + 1;
     kcore::irq::without_interrupts(|| {
         if SCHED.with(|s| s.as_mut().map(|s| s.sleep_current(cpu, until))) == Some(Ok(())) {
             reschedule();
