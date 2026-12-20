@@ -1,0 +1,448 @@
+//! AArch64 stage 1 translation tables, 4 KiB granule, 48-bit VA, 4 levels (L0–L3).
+//! Descriptor formats: Arm ARM, "VMSAv8-64 translation table format descriptors" (D8.3).
+//!
+//! The builder never edits memory directly: it goes through [`TableMemory`], which kcore
+//! implements with physical pointers and tests implement with a map. Mapping is additive only:
+//! it fills invalid entries and accepts identical re-mappings, and reports a conflict instead of
+//! replacing a live entry (which would need break-before-make and TLB maintenance).
+
+use crate::PAGE_SIZE;
+
+pub const ENTRIES: usize = 512;
+pub const VA_BITS: u32 = 48;
+
+/// MAIR_EL1 value the descriptors assume: Attr0 = Normal, Inner/Outer Write-Back
+/// Read/Write-Allocate (0xff); Attr1 = Device-nGnRE (0x04).
+pub const MAIR_VALUE: u64 = 0x04_ff;
+const ATTR_INDEX_NORMAL: u64 = 0 << 2;
+const ATTR_INDEX_DEVICE: u64 = 1 << 2;
+const ATTR_INDEX_MASK: u64 = 7 << 2;
+
+const VALID: u64 = 1 << 0;
+/// Bit 1: "table" at L0–L2, "page" at L3; clear = block (L1/L2).
+const TABLE_OR_PAGE: u64 = 1 << 1;
+const AP_READ_ONLY: u64 = 1 << 7;
+const SH_INNER: u64 = 3 << 8;
+const AF: u64 = 1 << 10;
+const PXN: u64 = 1 << 53;
+const UXN: u64 = 1 << 54;
+const ADDR_MASK: u64 = 0x0000_ffff_ffff_f000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryType {
+    Normal,
+    Device,
+}
+
+/// Kernel (EL1) mapping attributes. EL0 never gets access through these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Attributes {
+    pub memory: MemoryType,
+    pub writable: bool,
+    pub executable: bool,
+}
+
+impl Attributes {
+    pub const KERNEL_TEXT: Self = Self {
+        memory: MemoryType::Normal,
+        writable: false,
+        executable: true,
+    };
+    pub const KERNEL_RODATA: Self = Self {
+        memory: MemoryType::Normal,
+        writable: false,
+        executable: false,
+    };
+    pub const KERNEL_DATA: Self = Self {
+        memory: MemoryType::Normal,
+        writable: true,
+        executable: false,
+    };
+    pub const DEVICE: Self = Self {
+        memory: MemoryType::Device,
+        writable: true,
+        executable: false,
+    };
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MapError {
+    Unaligned,
+    OutOfRange,
+    /// W^X: a mapping may be writable or executable, never both.
+    WritableAndExecutable,
+    ExecutableDevice,
+    OutOfTables,
+    /// `va` is already mapped differently.
+    Conflict {
+        va: u64,
+    },
+}
+
+/// Access to translation-table memory by physical address.
+pub trait TableMemory {
+    /// A new, zeroed table; returns its physical address (4 KiB aligned).
+    fn alloc_table(&mut self) -> Option<u64>;
+    fn read(&self, table: u64, index: usize) -> u64;
+    fn write(&mut self, table: u64, index: usize, value: u64);
+}
+
+const fn shift(level: usize) -> u32 {
+    39 - 9 * level as u32
+}
+
+/// Bytes mapped by one entry at `level` (L1: 1 GiB, L2: 2 MiB, L3: 4 KiB).
+pub const fn entry_size(level: usize) -> u64 {
+    1 << shift(level)
+}
+
+fn index(va: u64, level: usize) -> usize {
+    ((va >> shift(level)) & (ENTRIES as u64 - 1)) as usize
+}
+
+/// Leaf (block or page) descriptor.
+pub fn leaf_descriptor(pa: u64, attrs: Attributes, level: usize) -> u64 {
+    let mut d = (pa & ADDR_MASK) | VALID | AF | UXN;
+    if level == 3 {
+        d |= TABLE_OR_PAGE;
+    }
+    d |= match attrs.memory {
+        MemoryType::Normal => ATTR_INDEX_NORMAL | SH_INNER,
+        MemoryType::Device => ATTR_INDEX_DEVICE,
+    };
+    if !attrs.writable {
+        d |= AP_READ_ONLY;
+    }
+    if !attrs.executable {
+        d |= PXN;
+    }
+    d
+}
+
+/// Inverse of [`leaf_descriptor`] for descriptors this module creates.
+pub fn decode_leaf(d: u64) -> Attributes {
+    Attributes {
+        memory: if d & ATTR_INDEX_MASK == ATTR_INDEX_DEVICE {
+            MemoryType::Device
+        } else {
+            MemoryType::Normal
+        },
+        writable: d & AP_READ_ONLY == 0,
+        executable: d & PXN == 0,
+    }
+}
+
+fn is_leaf(d: u64, level: usize) -> bool {
+    d & VALID != 0 && (level == 3 || d & TABLE_OR_PAGE == 0)
+}
+
+pub fn new_root<M: TableMemory>(mem: &mut M) -> Result<u64, MapError> {
+    mem.alloc_table().ok_or(MapError::OutOfTables)
+}
+
+/// Maps `va..va + size` to `pa..`, using 1 GiB / 2 MiB blocks where both addresses are aligned
+/// and the remaining size allows. Returns the number of leaf entries written.
+pub fn map<M: TableMemory>(
+    mem: &mut M,
+    root: u64,
+    va: u64,
+    pa: u64,
+    size: u64,
+    attrs: Attributes,
+) -> Result<usize, MapError> {
+    if !(va | pa | size).is_multiple_of(PAGE_SIZE) {
+        return Err(MapError::Unaligned);
+    }
+    let end = va.checked_add(size).ok_or(MapError::OutOfRange)?;
+    if end > 1 << VA_BITS
+        || pa
+            .checked_add(size)
+            .is_none_or(|e| e > ADDR_MASK + PAGE_SIZE)
+    {
+        return Err(MapError::OutOfRange);
+    }
+    if attrs.writable && attrs.executable {
+        return Err(MapError::WritableAndExecutable);
+    }
+    if attrs.executable && attrs.memory == MemoryType::Device {
+        return Err(MapError::ExecutableDevice);
+    }
+    let mut written = 0;
+    let mut offset = 0;
+    while offset < size {
+        let (v, p, left) = (va + offset, pa + offset, size - offset);
+        let level = (1..=3)
+            .find(|&l| (v | p) % entry_size(l) == 0 && left >= entry_size(l))
+            .unwrap_or(3);
+        if map_one(mem, root, v, p, level, attrs)? {
+            written += 1;
+        }
+        offset += entry_size(level);
+    }
+    Ok(written)
+}
+
+/// Returns whether a new entry was written (false: identical mapping already present).
+fn map_one<M: TableMemory>(
+    mem: &mut M,
+    root: u64,
+    va: u64,
+    pa: u64,
+    target: usize,
+    attrs: Attributes,
+) -> Result<bool, MapError> {
+    let mut table = root;
+    for level in 0..target {
+        let i = index(va, level);
+        let e = mem.read(table, i);
+        if e & VALID == 0 {
+            let next = mem.alloc_table().ok_or(MapError::OutOfTables)?;
+            mem.write(table, i, next | TABLE_OR_PAGE | VALID);
+            table = next;
+        } else if !is_leaf(e, level) {
+            table = e & ADDR_MASK;
+        } else {
+            // A larger block already covers `va`: fine only if it maps it the same way.
+            let block_pa = (e & ADDR_MASK) & !(entry_size(level) - 1);
+            let same = block_pa + (va & (entry_size(level) - 1)) == pa && decode_leaf(e) == attrs;
+            return if same && level > 0 {
+                Ok(false)
+            } else {
+                Err(MapError::Conflict { va })
+            };
+        }
+    }
+    let i = index(va, target);
+    let new = leaf_descriptor(pa, attrs, target);
+    match mem.read(table, i) {
+        0 => {
+            mem.write(table, i, new);
+            Ok(true)
+        }
+        e if e == new => Ok(false),
+        _ => Err(MapError::Conflict { va }),
+    }
+}
+
+/// Software walk: physical address and attributes of `va`, or `None` if unmapped.
+pub fn translate<M: TableMemory>(mem: &M, root: u64, va: u64) -> Option<(u64, Attributes)> {
+    if va >= 1 << VA_BITS {
+        return None;
+    }
+    let mut table = root;
+    for level in 0..=3 {
+        let e = mem.read(table, index(va, level));
+        if e & VALID == 0 {
+            return None;
+        }
+        if is_leaf(e, level) {
+            if level == 0 {
+                return None; // L0 blocks do not exist with a 4 KiB granule
+            }
+            let base = (e & ADDR_MASK) & !(entry_size(level) - 1);
+            return Some((base + (va & (entry_size(level) - 1)), decode_leaf(e)));
+        }
+        table = e & ADDR_MASK;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[derive(Default)]
+    struct FakeMemory {
+        tables: HashMap<u64, [u64; ENTRIES]>,
+        next: u64,
+        limit: usize,
+    }
+
+    impl FakeMemory {
+        fn new(limit: usize) -> Self {
+            Self {
+                tables: HashMap::new(),
+                next: 0x8000_0000,
+                limit,
+            }
+        }
+    }
+
+    impl TableMemory for FakeMemory {
+        fn alloc_table(&mut self) -> Option<u64> {
+            if self.tables.len() == self.limit {
+                return None;
+            }
+            let pa = self.next;
+            self.next += PAGE_SIZE;
+            self.tables.insert(pa, [0; ENTRIES]);
+            Some(pa)
+        }
+        fn read(&self, table: u64, index: usize) -> u64 {
+            self.tables[&table][index]
+        }
+        fn write(&mut self, table: u64, index: usize, value: u64) {
+            self.tables.get_mut(&table).unwrap()[index] = value;
+        }
+    }
+
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn descriptor_encoding() {
+        // Normal, RW, XN page: VALID|PAGE (0b11), SH=11, AF, PXN, UXN.
+        assert_eq!(
+            leaf_descriptor(0x4000_0000, Attributes::KERNEL_DATA, 3),
+            0x0060_0000_4000_0703
+        );
+        // Kernel text block at L2: no PXN, read-only, block (bit 1 clear).
+        assert_eq!(
+            leaf_descriptor(0x4020_0000, Attributes::KERNEL_TEXT, 2),
+            0x0040_0000_4020_0781
+        );
+        // Device page: AttrIndx 1, no shareability bits, never executable.
+        assert_eq!(
+            leaf_descriptor(0x0900_0000, Attributes::DEVICE, 3),
+            0x0060_0000_0900_0407
+        );
+    }
+
+    #[test]
+    fn identity_map_uses_blocks_and_pages() {
+        let mut m = FakeMemory::new(64);
+        let root = new_root(&mut m).unwrap();
+        // 128 MiB at 1 GiB (QEMU virt RAM): 64 × 2 MiB blocks, no L3 tables.
+        let n = map(&mut m, root, GIB, GIB, 128 * MIB, Attributes::KERNEL_DATA).unwrap();
+        assert_eq!(n, 64);
+        assert_eq!(m.tables.len(), 3, "L0, L1, L2");
+        // A 4 KiB device page needs its own L2 + L3.
+        map(
+            &mut m,
+            root,
+            0x0900_0000,
+            0x0900_0000,
+            PAGE_SIZE,
+            Attributes::DEVICE,
+        )
+        .unwrap();
+        assert_eq!(
+            translate(&m, root, 0x0900_0123),
+            Some((0x0900_0123, Attributes::DEVICE))
+        );
+        assert_eq!(translate(&m, root, 0x0900_1000), None);
+        assert_eq!(
+            translate(&m, root, GIB + 0x12_3456),
+            Some((GIB + 0x12_3456, Attributes::KERNEL_DATA))
+        );
+        assert_eq!(translate(&m, root, GIB + 128 * MIB), None);
+    }
+
+    #[test]
+    fn one_gib_block_when_aligned() {
+        let mut m = FakeMemory::new(8);
+        let root = new_root(&mut m).unwrap();
+        assert_eq!(
+            map(&mut m, root, 2 * GIB, 2 * GIB, GIB, Attributes::KERNEL_DATA),
+            Ok(1)
+        );
+        assert_eq!(m.tables.len(), 2, "L0 + L1 only");
+    }
+
+    #[test]
+    fn w_xor_x_and_device_rules() {
+        let mut m = FakeMemory::new(8);
+        let root = new_root(&mut m).unwrap();
+        let rwx = Attributes {
+            memory: MemoryType::Normal,
+            writable: true,
+            executable: true,
+        };
+        assert_eq!(
+            map(&mut m, root, 0, 0, PAGE_SIZE, rwx),
+            Err(MapError::WritableAndExecutable)
+        );
+        let xdev = Attributes {
+            memory: MemoryType::Device,
+            writable: false,
+            executable: true,
+        };
+        assert_eq!(
+            map(&mut m, root, 0, 0, PAGE_SIZE, xdev),
+            Err(MapError::ExecutableDevice)
+        );
+        assert_eq!(
+            map(&mut m, root, 1, 0, PAGE_SIZE, Attributes::DEVICE),
+            Err(MapError::Unaligned)
+        );
+        assert_eq!(
+            map(&mut m, root, 1 << 48, 0, PAGE_SIZE, Attributes::DEVICE),
+            Err(MapError::OutOfRange)
+        );
+    }
+
+    #[test]
+    fn remapping_identically_is_allowed_differently_is_a_conflict() {
+        let mut m = FakeMemory::new(16);
+        let root = new_root(&mut m).unwrap();
+        map(&mut m, root, GIB, GIB, 2 * MIB, Attributes::KERNEL_DATA).unwrap();
+        // Same page inside the existing block, same attributes: OK, nothing written.
+        assert_eq!(
+            map(
+                &mut m,
+                root,
+                GIB + PAGE_SIZE,
+                GIB + PAGE_SIZE,
+                PAGE_SIZE,
+                Attributes::KERNEL_DATA
+            ),
+            Ok(0)
+        );
+        assert_eq!(
+            map(&mut m, root, GIB, GIB, PAGE_SIZE, Attributes::KERNEL_TEXT),
+            Err(MapError::Conflict { va: GIB })
+        );
+        map(
+            &mut m,
+            root,
+            0x900_0000,
+            0x900_0000,
+            PAGE_SIZE,
+            Attributes::DEVICE,
+        )
+        .unwrap();
+        assert_eq!(
+            map(
+                &mut m,
+                root,
+                0x900_0000,
+                0x900_0000,
+                PAGE_SIZE,
+                Attributes::DEVICE
+            ),
+            Ok(0)
+        );
+        assert_eq!(
+            map(
+                &mut m,
+                root,
+                0x900_0000,
+                0x100_0000,
+                PAGE_SIZE,
+                Attributes::DEVICE
+            ),
+            Err(MapError::Conflict { va: 0x900_0000 })
+        );
+    }
+
+    #[test]
+    fn reports_table_exhaustion() {
+        let mut m = FakeMemory::new(2);
+        let root = new_root(&mut m).unwrap();
+        assert_eq!(
+            map(&mut m, root, 0, 0, PAGE_SIZE, Attributes::DEVICE),
+            Err(MapError::OutOfTables)
+        );
+    }
+}

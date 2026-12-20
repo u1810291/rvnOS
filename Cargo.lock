@@ -11,5 +11,12 @@ name = "hal"
 version = "0.1.0"
 
 [[package]]
+name = "mm"
+version = "0.1.0"
+dependencies = [
+ "fdt",
+]
+
+[[package]]
 name = "mmio"
 version = "0.1.0"

@@ -1,0 +1,12 @@
+[package]
+name = "mm"
+description = "Memory-management logic: physical range sets, memory plan, bitmap allocator, heap, AArch64 page tables. Safe and host-testable; kcore supplies the unsafe glue."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dev-dependencies]
+fdt.workspace = true
+
+[lints]
+workspace = true
