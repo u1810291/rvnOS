@@ -26,6 +26,9 @@ elf.workspace = true
 pl031.workspace = true
 pl061.workspace = true
 virtio-mmio.workspace = true
+virtio-blk.workspace = true
+virtio-gpu.workspace = true
+virtio-input.workspace = true
 
 [lints]
 workspace = true

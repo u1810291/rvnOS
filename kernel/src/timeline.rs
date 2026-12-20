@@ -32,6 +32,11 @@ fn snapshot() -> ([(&'static str, u64); MAX], usize) {
     TIMELINE.with(|t| (t.entries, t.len))
 }
 
+/// Counter value at kernel entry (0 before it is recorded).
+pub fn entry_counter() -> u64 {
+    TIMELINE.with(|t| if t.len > 0 { t.entries[0].1 } else { 0 })
+}
+
 /// Microseconds from kernel entry to the first entry labelled `label` (0 if absent).
 pub fn since_entry_us(label: &str) -> u64 {
     let (entries, len) = snapshot();

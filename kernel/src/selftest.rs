@@ -107,6 +107,7 @@ pub fn run(fdt: &Fdt, info: Option<&BootInfo>, slow: bool) -> bool {
     smp_tests(&mut r);
     sched_tests(&mut r, slow);
     user_tests(&mut r);
+    device_tests(&mut r);
 
     kprintln!("selftest: {}/{} passed", r.passed, r.total);
     r.passed == r.total
@@ -867,6 +868,109 @@ fn user_tests(r: &mut Results) {
         back && orphans == 0,
         format_args!(
             "free frames {frames_before} -> {frames_after} after 9 processes; {orphans} orphaned thread contexts"
+        ),
+    );
+}
+
+/// Byte `j` of sector `sector` on the disk tools/make-test-disk.py writes.
+fn disk_pattern(sector: u64, j: usize) -> u8 {
+    (sector as usize * 7 + j) as u8
+}
+
+/// What `virtio-blk-write` stores in the last sector (scripts/test-qemu.sh checks the image).
+pub const DISK_WRITE_TAG: &[u8] = b"K7 virtio-blk write test";
+
+fn device_tests(r: &mut Results) {
+    match crate::block::capacity() {
+        Some(capacity) if capacity >= 2 => block_tests(r, capacity),
+        Some(_) => r.check(
+            "virtio-blk",
+            false,
+            format_args!("disk smaller than 2 sectors"),
+        ),
+        None => r.skip("virtio-blk", "no virtio disk"),
+    }
+    match crate::display::size() {
+        Some((w, h)) => display_test(r, w, h),
+        None => r.skip("virtio-gpu", "no virtio GPU"),
+    }
+    match crate::input::stats() {
+        Some((posted, _, dropped)) => r.check(
+            "virtio-input",
+            posted > 0 && dropped == 0,
+            format_args!("{posted} event buffers posted, {dropped} events dropped"),
+        ),
+        None => r.skip("virtio-input", "no virtio input device"),
+    }
+}
+
+fn block_tests(r: &mut Results, capacity: u64) {
+    use crate::block::{self, SECTOR_SIZE};
+    // 256 sectors: two requests (the driver carries at most 128 per request).
+    let sectors = 256.min(capacity - 1);
+    let mut buf = alloc::vec![0u8; sectors as usize * SECTOR_SIZE];
+    let freq = kcore::timer::frequency();
+    let start = kcore::timer::counter();
+    let read = block::read(0, &mut buf);
+    let us = kcore::timer::ticks_to_us(kcore::timer::counter() - start, freq);
+    let mismatch = buf.chunks(SECTOR_SIZE).enumerate().find_map(|(i, sector)| {
+        let i = i as u64;
+        sector
+            .iter()
+            .enumerate()
+            .position(|(j, &b)| b != disk_pattern(i, j))
+            .map(|j| (i, j))
+    });
+    r.check(
+        "virtio-blk-read",
+        read.is_ok() && mismatch.is_none(),
+        format_args!(
+            "{sectors} sectors ({} KiB) in {us} us, result {read:?}, first mismatch (sector, byte) {mismatch:?}",
+            sectors as usize * SECTOR_SIZE / 1024
+        ),
+    );
+
+    let last = capacity - 1;
+    let mut data = [0u8; SECTOR_SIZE];
+    for (j, b) in data.iter_mut().enumerate() {
+        *b = j as u8 ^ 0xa5;
+    }
+    data[..DISK_WRITE_TAG.len()].copy_from_slice(DISK_WRITE_TAG);
+    let written = block::write(last, &data).and_then(|()| block::flush());
+    let mut back = [0u8; SECTOR_SIZE];
+    let reread = block::read(last, &mut back);
+    r.check(
+        "virtio-blk-write",
+        written.is_ok() && reread.is_ok() && back == data,
+        format_args!(
+            "sector {last}: write+flush {written:?}, read back {reread:?}, equal {}",
+            back == data
+        ),
+    );
+
+    let beyond = block::read(capacity, &mut back);
+    let partial = block::read(0, &mut back[..100]);
+    r.check(
+        "virtio-blk-refusals",
+        beyond.is_err() && partial.is_err(),
+        format_args!("read past the end -> {beyond:?}; partial sector -> {partial:?}"),
+    );
+}
+
+fn display_test(r: &mut Results, w: u32, h: u32) {
+    const PROBE: u32 = 0x0012_3456;
+    let first_frame = crate::timeline::since_entry_us("first-frame");
+    let rect = crate::display::Rect::new(0, h - 8, 8, 8);
+    let freq = kcore::timer::frequency();
+    let start = kcore::timer::counter();
+    let filled = crate::display::fill(rect, PROBE);
+    let us = kcore::timer::ticks_to_us(kcore::timer::counter() - start, freq);
+    let pixel = crate::display::pixel(7, h - 1);
+    r.check(
+        "virtio-gpu-frame",
+        first_frame > 0 && filled.is_ok() && pixel == Some(PROBE),
+        format_args!(
+            "{w}x{h}, first frame at {first_frame} us; 8x8 fill+flush {filled:?} in {us} us, pixel {pixel:x?}"
         ),
     );
 }
