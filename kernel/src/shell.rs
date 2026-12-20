@@ -48,7 +48,11 @@ fn execute(command: &str, fdt: &Fdt) {
                     "cpu{cpu}: MPIDR {:#x} {} {}, {} ticks",
                     d.mpidr,
                     d.core,
-                    if crate::smp::is_ready(cpu) { "ready" } else { "offline" },
+                    if crate::smp::is_ready(cpu) {
+                        "ready"
+                    } else {
+                        "offline"
+                    },
                     crate::tick::ticks_on(cpu)
                 );
             }
@@ -57,7 +61,13 @@ fn execute(command: &str, fdt: &Fdt) {
             for t in crate::sched::threads() {
                 kprintln!(
                     "{:>3} {:<10} cpu{} prio {} {:?}, runtime {} ticks, {} switches",
-                    t.tid, t.name, t.cpu, t.priority, t.state, t.runtime, t.switches
+                    t.tid,
+                    t.name,
+                    t.cpu,
+                    t.priority,
+                    t.state,
+                    t.runtime,
+                    t.switches
                 );
             }
         }

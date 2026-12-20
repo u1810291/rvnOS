@@ -64,13 +64,19 @@ unsafe extern "C" {
 static CURRENT: [IrqCell<Option<Arc<Thread>>>; MAX_CPUS] = [const { IrqCell::new(None) }; MAX_CPUS];
 static LAST: [IrqCell<Option<Arc<Thread>>>; MAX_CPUS] = [const { IrqCell::new(None) }; MAX_CPUS];
 /// Entry functions by address, so the trampoline gets a typed `fn` back without transmute.
-static ENTRIES: IrqCell<alloc::vec::Vec<(usize, fn(usize) -> !)>> = IrqCell::new(alloc::vec::Vec::new());
+static ENTRIES: IrqCell<alloc::vec::Vec<(usize, fn(usize) -> !)>> =
+    IrqCell::new(alloc::vec::Vec::new());
 
 /// Makes the context already executing on this CPU a thread (boot code, secondary idle
 /// loop). Fails if this CPU already has a current thread.
 pub fn adopt_current(id: usize) -> Option<Arc<Thread>> {
     let cpu = crate::cpu::id();
-    let t = Arc::new(Thread { ctx: UnsafeCell::new(Context::default()), running: AtomicBool::new(true), _stack: None, id });
+    let t = Arc::new(Thread {
+        ctx: UnsafeCell::new(Context::default()),
+        running: AtomicBool::new(true),
+        _stack: None,
+        id,
+    });
     CURRENT[cpu].with(|c| {
         if c.is_some() {
             return None;
@@ -82,7 +88,12 @@ pub fn adopt_current(id: usize) -> Option<Arc<Thread>> {
 
 /// A new, not yet running thread that will call `entry(arg)` with IRQs enabled on its own
 /// stack of `stack_pages` pages. `entry` must never return.
-pub fn create(id: usize, entry: fn(usize) -> !, arg: usize, stack_pages: usize) -> Option<Arc<Thread>> {
+pub fn create(
+    id: usize,
+    entry: fn(usize) -> !,
+    arg: usize,
+    stack_pages: usize,
+) -> Option<Arc<Thread>> {
     let addr = entry as usize;
     ENTRIES.with(|e| {
         if !e.iter().any(|&(a, _)| a == addr) {
@@ -95,7 +106,12 @@ pub fn create(id: usize, entry: fn(usize) -> !, arg: usize, stack_pages: usize) 
     ctx.x19_x30[1] = arg as u64; // x20
     ctx.x19_x30[11] = kcore_thread_trampoline as *const () as usize as u64; // x30 (return address)
     ctx.sp = stack.phys() + (stack_pages as u64) * mm::PAGE_SIZE;
-    Some(Arc::new(Thread { ctx: UnsafeCell::new(ctx), running: AtomicBool::new(false), _stack: Some(stack), id }))
+    Some(Arc::new(Thread {
+        ctx: UnsafeCell::new(ctx),
+        running: AtomicBool::new(false),
+        _stack: Some(stack),
+        id,
+    }))
 }
 
 pub fn current() -> Option<Arc<Thread>> {
@@ -117,11 +133,17 @@ pub fn switch_to(next: Arc<Thread>) -> Result<(), SwitchError> {
         return Err(SwitchError::InterruptsEnabled);
     }
     let cpu = crate::cpu::id();
-    let prev = CURRENT[cpu].with(|c| c.clone()).ok_or(SwitchError::NoCurrentThread)?;
+    let prev = CURRENT[cpu]
+        .with(|c| c.clone())
+        .ok_or(SwitchError::NoCurrentThread)?;
     if Arc::ptr_eq(&prev, &next) {
         return Ok(());
     }
-    if next.running.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+    if next
+        .running
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
         return Err(SwitchError::AlreadyRunning);
     }
     let prev_ctx = prev.ctx.get();
