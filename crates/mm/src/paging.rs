@@ -21,9 +21,13 @@ const ATTR_INDEX_MASK: u64 = 7 << 2;
 const VALID: u64 = 1 << 0;
 /// Bit 1: "table" at L0–L2, "page" at L3; clear = block (L1/L2).
 const TABLE_OR_PAGE: u64 = 1 << 1;
+/// AP[1]: EL0 may access (with AP[2] giving read-only for both ELs).
+const AP_EL0: u64 = 1 << 6;
 const AP_READ_ONLY: u64 = 1 << 7;
 const SH_INNER: u64 = 3 << 8;
 const AF: u64 = 1 << 10;
+/// Not global: the TLB entry is tagged with the current ASID (user mappings).
+const NG: u64 = 1 << 11;
 const PXN: u64 = 1 << 53;
 const UXN: u64 = 1 << 54;
 const ADDR_MASK: u64 = 0x0000_ffff_ffff_f000;
@@ -34,35 +38,35 @@ pub enum MemoryType {
     Device,
 }
 
-/// Kernel (EL1) mapping attributes. EL0 never gets access through these.
+/// Mapping attributes. Kernel mappings (`user: false`) are EL1-only, global, never
+/// executable at EL0. User mappings (`user: true`) are EL0-accessible, tagged with the ASID
+/// (not global), and never executable at EL1 (PXN), so the kernel cannot be tricked into
+/// running user code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Attributes {
     pub memory: MemoryType,
     pub writable: bool,
     pub executable: bool,
+    pub user: bool,
 }
 
 impl Attributes {
-    pub const KERNEL_TEXT: Self = Self {
-        memory: MemoryType::Normal,
-        writable: false,
-        executable: true,
-    };
-    pub const KERNEL_RODATA: Self = Self {
-        memory: MemoryType::Normal,
-        writable: false,
-        executable: false,
-    };
-    pub const KERNEL_DATA: Self = Self {
-        memory: MemoryType::Normal,
-        writable: true,
-        executable: false,
-    };
-    pub const DEVICE: Self = Self {
-        memory: MemoryType::Device,
-        writable: true,
-        executable: false,
-    };
+    const fn new(memory: MemoryType, writable: bool, executable: bool, user: bool) -> Self {
+        Self {
+            memory,
+            writable,
+            executable,
+            user,
+        }
+    }
+
+    pub const KERNEL_TEXT: Self = Self::new(MemoryType::Normal, false, true, false);
+    pub const KERNEL_RODATA: Self = Self::new(MemoryType::Normal, false, false, false);
+    pub const KERNEL_DATA: Self = Self::new(MemoryType::Normal, true, false, false);
+    pub const DEVICE: Self = Self::new(MemoryType::Device, true, false, false);
+    pub const USER_TEXT: Self = Self::new(MemoryType::Normal, false, true, true);
+    pub const USER_RODATA: Self = Self::new(MemoryType::Normal, false, false, true);
+    pub const USER_DATA: Self = Self::new(MemoryType::Normal, true, false, true);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +76,8 @@ pub enum MapError {
     /// W^X: a mapping may be writable or executable, never both.
     WritableAndExecutable,
     ExecutableDevice,
+    /// Device memory is never mapped into user space directly.
+    UserDevice,
     OutOfTables,
     /// `va` is already mapped differently.
     Conflict {
@@ -102,7 +108,7 @@ fn index(va: u64, level: usize) -> usize {
 
 /// Leaf (block or page) descriptor.
 pub fn leaf_descriptor(pa: u64, attrs: Attributes, level: usize) -> u64 {
-    let mut d = (pa & ADDR_MASK) | VALID | AF | UXN;
+    let mut d = (pa & ADDR_MASK) | VALID | AF;
     if level == 3 {
         d |= TABLE_OR_PAGE;
     }
@@ -113,14 +119,24 @@ pub fn leaf_descriptor(pa: u64, attrs: Attributes, level: usize) -> u64 {
     if !attrs.writable {
         d |= AP_READ_ONLY;
     }
-    if !attrs.executable {
-        d |= PXN;
+    if attrs.user {
+        // EL0 code: executable only at EL0 (if at all), never at EL1.
+        d |= AP_EL0 | NG | PXN;
+        if !attrs.executable {
+            d |= UXN;
+        }
+    } else {
+        d |= UXN;
+        if !attrs.executable {
+            d |= PXN;
+        }
     }
     d
 }
 
 /// Inverse of [`leaf_descriptor`] for descriptors this module creates.
 pub fn decode_leaf(d: u64) -> Attributes {
+    let user = d & AP_EL0 != 0;
     Attributes {
         memory: if d & ATTR_INDEX_MASK == ATTR_INDEX_DEVICE {
             MemoryType::Device
@@ -128,7 +144,8 @@ pub fn decode_leaf(d: u64) -> Attributes {
             MemoryType::Normal
         },
         writable: d & AP_READ_ONLY == 0,
-        executable: d & PXN == 0,
+        executable: if user { d & UXN == 0 } else { d & PXN == 0 },
+        user,
     }
 }
 
@@ -166,6 +183,9 @@ pub fn map<M: TableMemory>(
     }
     if attrs.executable && attrs.memory == MemoryType::Device {
         return Err(MapError::ExecutableDevice);
+    }
+    if attrs.user && attrs.memory == MemoryType::Device {
+        return Err(MapError::UserDevice);
     }
     let mut written = 0;
     let mut offset = 0;
@@ -310,6 +330,47 @@ mod tests {
     }
 
     #[test]
+    fn user_descriptor_encoding() {
+        // User text: AP[1] (EL0), nG, PXN (never at EL1), UXN clear (EL0 may execute).
+        assert_eq!(
+            leaf_descriptor(0x4100_0000, Attributes::USER_TEXT, 3),
+            0x0020_0000_4100_0fc3
+        );
+        // User data: also UXN, writable.
+        assert_eq!(
+            leaf_descriptor(0x4100_0000, Attributes::USER_DATA, 3),
+            0x0060_0000_4100_0f43
+        );
+        for a in [
+            Attributes::USER_TEXT,
+            Attributes::USER_RODATA,
+            Attributes::USER_DATA,
+            Attributes::KERNEL_TEXT,
+            Attributes::DEVICE,
+        ] {
+            assert_eq!(decode_leaf(leaf_descriptor(0x1000, a, 3)), a);
+        }
+        let mut m = FakeMemory::new(8);
+        let root = new_root(&mut m).unwrap();
+        let udev = Attributes {
+            user: true,
+            ..Attributes::DEVICE
+        };
+        assert_eq!(
+            map(&mut m, root, 0, 0, PAGE_SIZE, udev),
+            Err(MapError::UserDevice)
+        );
+        let urwx = Attributes {
+            writable: true,
+            ..Attributes::USER_TEXT
+        };
+        assert_eq!(
+            map(&mut m, root, 0, 0, PAGE_SIZE, urwx),
+            Err(MapError::WritableAndExecutable)
+        );
+    }
+
+    #[test]
     fn identity_map_uses_blocks_and_pages() {
         let mut m = FakeMemory::new(64);
         let root = new_root(&mut m).unwrap();
@@ -358,6 +419,7 @@ mod tests {
             memory: MemoryType::Normal,
             writable: true,
             executable: true,
+            user: false,
         };
         assert_eq!(
             map(&mut m, root, 0, 0, PAGE_SIZE, rwx),
@@ -367,6 +429,7 @@ mod tests {
             memory: MemoryType::Device,
             writable: false,
             executable: true,
+            user: false,
         };
         assert_eq!(
             map(&mut m, root, 0, 0, PAGE_SIZE, xdev),

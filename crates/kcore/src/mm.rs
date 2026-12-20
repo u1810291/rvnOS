@@ -119,6 +119,7 @@ fn map_identity<M: TableMemory>(
         MapError::OutOfRange => "page map: address beyond 48 bits",
         MapError::WritableAndExecutable => "page map: W^X violation",
         MapError::ExecutableDevice => "page map: executable device memory",
+        MapError::UserDevice => "page map: device memory in user space",
         MapError::OutOfTables => "page map: out of page-table frames",
         MapError::Conflict { .. } => "page map: conflicting mapping",
     })
