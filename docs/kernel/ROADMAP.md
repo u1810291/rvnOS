@@ -229,11 +229,62 @@ passes; numbers are recorded, never estimated.
   - Which EL the secondaries enter at is unknown (both are handled).
   - Big-core MIDRs and their errata are not looked at yet.
 
+### K5: scheduler ✅
+- **Delivered:**
+  - **`sched` crate (safe, host-tested policy):**
+    - per-CPU run queues for 4 priorities: round robin within a level, preemption on
+      slice expiry (2 ticks = 20 ms) or on a higher-priority arrival;
+    - idle threads;
+    - sleep until a tick;
+    - block/wake without lost wake-ups: a wake that precedes the block is remembered;
+    - exit and reaping.
+  - **`kcore::thread`:**
+    - a callee-saved register switch in assembly;
+    - `Arc`-counted contexts with their own stacks;
+    - a running flag taken by compare-and-swap, so a thread never runs on two CPUs;
+    - the previous thread is released only after its registers are saved;
+    - new threads start through a trampoline that enables IRQs.
+    - `switch_to` is a safe function.
+  - **Kernel (`kernel/src/sched.rs`):**
+    - The boot context becomes the `boot` thread (it runs the shell). CPU 0 gets an idle
+      thread; each secondary adopts its own context as its idle thread.
+    - Preemption only at the end of IRQ dispatch, after EOI. Spinlocks mask IRQs, so a
+      thread is never preempted while holding one.
+    - `spawn`, `yield_now`, `park`/`unpark` (cross-CPU via SGI 2), `sleep_ms`, `exit`.
+    - The `threads` shell command.
+- **Acceptance (met 2026-12-20).** 25 self-tests (26 with `selftest.slow`) on 4 CPUs under
+  TCG EL1/EL2 and HVF; host tests: 93. New tests:
+
+  | Test | What it checks | Result |
+  |---|---|---|
+  | `sched-switch` | yield ping-pong cost, scheduler + switch | 52–234 ns on real M1 cores (HVF; varies with host load); 717–976 ns under TCG |
+  | `sched-preempt` | 4 threads that never yield share one CPU for 1 s by timer slices alone | 24–26 ticks each of ~100, 12–13 switch-ins each |
+  | `sched-sleep` | `sleep_ms(50)` lasts at least 50 ms | 58–60 ms |
+  | `sched-priority` | latency of a high-priority thread spawned onto a CPU busy with a low-priority spinner | 20 µs (HVF), 106 µs (TCG) |
+  | `sched-wakeup` | cross-CPU park/unpark hand-offs | **1,000,000 with none lost** under HVF (34–41k/s) and TCG EL2/A55 (58–61k/s); 10,000 in the default run |
+  | `sched-reap` | every test thread reaped, every stack frame returned | pass |
+- **Bug found and fixed** (`fix(sched)` commit, with a regression test that fails without
+  the fix):
+  1. A thread blocks itself.
+  2. Before its CPU reschedules, another CPU wakes it, putting it back in its own queue.
+  3. `schedule()` then picks it as "next", returns "no switch", but leaves it marked Runnable
+     while it is current.
+  4. At its next switch it was dropped from every queue: a lost thread.
+- **Tooling fix.** The QEMU watchdog's `sleep` held piped output open, so
+  `qemu.sh … | grep` waited the full timeout after the guest had powered off.
+- **Deferred:**
+  - **Thread migration and load balancing.** Threads are pinned to the CPU they are spawned
+    on.
+  - **Preemptive driver-probe timeouts.** Probes run before the scheduler starts, and
+    `BootCell::set` requires the single-CPU boot phase; moving probes into threads needs
+    those cells to become locks first.
+  - **Priority inheritance and real-time classes.**
+  - **Per-thread CPU time from the counter** rather than whole ticks.
+
 ## Next, in QEMU
 
 | # | Milestone | Acceptance criteria |
 |---|---|---|
-| K5 | **Scheduler.** Kernel threads, preemptive timer-driven round robin per CPU, sleep/wake, then priorities. | Context-switch cost measured; fairness test with N CPU-bound threads; no lost wake-ups across 10⁶ iterations. |
 | K6 | **User space.** EL0, TTBR0 address spaces, syscall ABI (SVC), ELF loader, init process. | A user ELF prints via a syscall; a user fault kills only that process. |
 | K7 | **QEMU devices.** virtio-blk, virtio-gpu, virtio-input (driver crates, safe, MockIo-tested). | First frame on virtio-gpu; input events reach user space; timeline adds `first-frame`. Metrics M2–M4 measured in QEMU (regressions only, never compared with the Pixel). |
 

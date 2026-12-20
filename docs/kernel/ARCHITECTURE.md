@@ -1,6 +1,6 @@
 # Kernel architecture
 
-Status: milestones K0–K4 implemented and passing in QEMU, TCG and HVF (2026-12-20). Everything described as
+Status: milestones K0–K5 implemented and passing in QEMU, TCG and HVF (2026-12-20). Everything described as
 "planned" is design, not code. Hardware facts cite the Track 1/Track 2 reports
 (`docs/reports/`); evidence classes A–H as there.
 
@@ -22,10 +22,12 @@ stay narrow, so a driver can move into its own address space once the IOMMUs are
   safe Rust │ drivers (forbid(unsafe_code)): pl011 · samsung-uart · gic-v3 │
             │   · amba · pl031 · pl061 · virtio-mmio                       │
             │ fdt · hal · mm (plan, allocators, page tables) · devgraph    │
+            │ sched (scheduler policy)                                     │
             ├──────────────────────────────────────────────────────────────┤
   unsafe    │ kcore: entry.s, vectors.s, sysregs, exceptions, PSCI, timer, │
   (audited) │        GIC CPU iface, BootCell/IrqCell, MMIO claim registry, │
-            │        mm glue (tables, MMU on, D-cache, frames, allocator)  │
+            │        mm glue (tables, MMU on, D-cache, frames, allocator), │
+            │        SMP bring-up, thread contexts and context switch      │
             │ mmio:  Io trait, MmioRegion (ldr/str asm), MockIo (host)     │
             └──────────────────────────────────────────────────────────────┘
 ```
@@ -128,6 +130,26 @@ on it plus IOMMU mappings (K8).
   re-relocating the image to a high virtual base.
 - Changing or removing live mappings (break-before-make, TLBI broadcast) with K4.
 
+## 3b. Threads and scheduling (K5, implemented)
+
+- **Policy vs mechanism.**
+  - Policy lives in the safe `sched` crate: priorities, slices, sleep, wake-ups, reaping.
+  - The switch mechanism lives in `kcore::thread`. It saves AAPCS64 callee-saved registers
+    and SP; the kernel is soft-float, so there is no FP state to save.
+- **Safe switching.** Contexts are reference-counted, and a context is entered only after
+  winning its `running` flag by compare-and-swap. The previous context is released only
+  after its registers are saved, by the code that runs next on that CPU.
+- **Where switches happen:**
+  - voluntarily (`yield_now`, `park`, `sleep_ms`, `exit`);
+  - at the end of IRQ dispatch after EOI, when a tick or a wake-up asked for it.
+  - A preempted thread's interrupted state stays in the trap frame on its own stack. The
+    vector code restores ELR/SPSR from that frame, so another thread's exceptions cannot
+    clobber it.
+  - All locks mask IRQs, so a thread is never preempted while holding one.
+- **Pinning.** Threads are pinned to a CPU, and each CPU has an idle thread. A wake-up for
+  another CPU sends SGI 2, which preempts that CPU's current thread when the woken thread
+  should run first.
+
 ## 4. Hardware abstraction and drivers
 
 - **`mmio::Io`.** Bounds- and alignment-checked 32/64-bit register access. A bad offset
@@ -196,7 +218,8 @@ which is blocked by the DECON trigger (Track 1); the proper fix is a DPU driver 
 | MMU, frames, heap | ✅ tested (incl. 2 GiB, adjacent NUMA nodes; discontiguous banks in host tests); cache-enable path ✅ on real cores under HVF (Apple M1, not Cortex) | The real memory map ABL passes; Cortex-A55 cache behaviour |
 | Device graph | ✅ QEMU graph live (fault isolation, SPI path, power key); raven graph host-tested incl. the CMU ⇄ sysreg cycle | Drivers for CMU, pinctrl, USI (V5) to replace "left as firmware configured it" |
 | SMP (PSCI CPU_ON, per-CPU GIC frames, SGIs, spinlocks) | ✅ 4 CPUs, EL1 and EL2 entry, TCG and HVF; Aff1-numbered (GS101) SGI encoding host-tested | GS101 PSCI behaviour ("non compliant" report, Q6-22); 8 heterogeneous cores |
-| Scheduler, syscalls, user space | QEMU first (K5–K6) | Cache/TLB behaviour only; mostly portable |
+| Scheduler (preemptive kernel threads, sleep/wake) | ✅ 4 CPUs, TCG and HVF; 1,000,000 cross-CPU wake-ups, none lost | Timer and IPI latency on GS101; big.LITTLE placement policy |
+| Syscalls, user space | QEMU first (K6) | Cache/TLB behaviour only; mostly portable |
 | Block, display, input | virtio-blk/gpu/input in QEMU (K7) | UFS (+ S2MPU state, E4), DECON/DSIM/S6E3HC3 panel, `sec_ts` touch over SPI11 with the AoC bus mux (E6) |
 | Power, thermal | — | ACPM IPC client (closed firmware) |
 | Camera | — | Separate track: sensor I²C init sequences are in the closed Lyric HAL (Track 2 §5.1) |

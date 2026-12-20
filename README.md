@@ -14,12 +14,13 @@ kernel/                  boot orchestration + services (safe Rust; deny(unsafe_c
   link.ld                PIE link at 0, Image layout, NOLOAD BSS + boot stack
 crates/kcore/            trusted core: entry.s, vectors.s, sysregs, exceptions, PSCI,
                          timer, GIC CPU interface, BootCell/IrqCell, MMIO claim registry,
-                         MMU enable + frame/heap glue (mm.rs)
+                         MMU enable + frame/heap glue (mm.rs), SMP bring-up, thread switch
 crates/mmio/             Io trait, MmioRegion, MockIo (host tests)
 crates/fdt/              device tree parser (forbid(unsafe_code)), fixtures incl. Pixel 6 Pro DT
 crates/hal/              hardware abstraction traits
 crates/mm/               memory plan, bitmap allocator, heap, page tables, zones (safe; host-tested)
 crates/devgraph/         device dependency graph from the DT: waves, budgets, failure propagation
+crates/sched/            scheduler policy: priority run queues, slices, sleep/wake (safe; host-tested)
 crates/drivers/          pl011 · samsung-uart (GS101) · gic-v3 · amba · pl031 · pl061 · virtio-mmio
                          (all forbid(unsafe_code))
 scripts/                 build.sh · qemu.sh · test-qemu.sh · pixel-bootimg.sh
