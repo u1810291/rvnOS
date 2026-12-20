@@ -1,0 +1,197 @@
+//! Synchronisation primitives.
+//!
+//! Two phases:
+//! * **Before the MMU is on** every data access is Device memory, where exclusive loads and
+//!   stores and LSE atomics are not guaranteed to work (IMPLEMENTATION DEFINED; QEMU happens
+//!   to accept them, which would hide the bug until real silicon). Only one CPU runs, so locks
+//!   degrade to a re-entrancy flag written with plain stores.
+//! * **After `mm::enable`** RAM is Normal cacheable memory and atomics work; the locks become
+//!   ticket spinlocks, required once secondary CPUs run.
+//!
+//! [`BootCell`] is for values written once during single-CPU boot; [`IrqCell`] for shared
+//! mutable state; [`SpinLock`] is the bare lock (e.g. for the console).
+
+use core::cell::UnsafeCell;
+use core::mem::MaybeUninit;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+static ATOMICS: AtomicBool = AtomicBool::new(false);
+
+/// Called by `mm::enable` once RAM is mapped Normal cacheable.
+pub(crate) fn enable_atomics() {
+    ATOMICS.store(true, Ordering::Release);
+}
+
+pub fn atomics_enabled() -> bool {
+    ATOMICS.load(Ordering::Acquire)
+}
+
+/// A value written once during boot (interrupts masked, one CPU), then read-only.
+pub struct BootCell<T> {
+    ready: AtomicBool,
+    value: UnsafeCell<MaybeUninit<T>>,
+}
+
+// SAFETY: the value is written once before it is published by a release store, then only
+// shared immutably; `set` is restricted to the masked, single-CPU boot phase.
+unsafe impl<T: Send + Sync> Sync for BootCell<T> {}
+
+impl<T> BootCell<T> {
+    pub const fn new() -> Self {
+        Self {
+            ready: AtomicBool::new(false),
+            value: UnsafeCell::new(MaybeUninit::uninit()),
+        }
+    }
+
+    /// Stores the value. Panics if already set, if IRQs are unmasked, or once secondary CPUs
+    /// have been started (another CPU could race the check-then-write).
+    #[track_caller]
+    pub fn set(&self, value: T) -> &T {
+        assert!(
+            crate::irq::are_masked(),
+            "BootCell::set with interrupts unmasked"
+        );
+        assert!(
+            !crate::smp::secondaries_started(),
+            "BootCell::set after secondary CPUs started"
+        );
+        assert!(!self.ready.load(Ordering::Acquire), "BootCell already set");
+        // SAFETY: not yet published, IRQs masked, one CPU: no other reference exists.
+        unsafe { (*self.value.get()).write(value) };
+        self.ready.store(true, Ordering::Release);
+        // SAFETY: just initialised and published.
+        unsafe { (*self.value.get()).assume_init_ref() }
+    }
+
+    pub fn get(&self) -> Option<&T> {
+        if self.ready.load(Ordering::Acquire) {
+            // SAFETY: `ready` is set only after the value was fully written, and it is never
+            // written again.
+            Some(unsafe { (*self.value.get()).assume_init_ref() })
+        } else {
+            None
+        }
+    }
+}
+
+impl<T> Default for BootCell<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Ticket spinlock that masks IRQs while held. Fair (FIFO) and detects a CPU re-acquiring a
+/// lock it already holds (which would otherwise deadlock silently).
+pub struct SpinLock {
+    next: AtomicU32,
+    serving: AtomicU32,
+    /// Holder's CPU id + 1; 0 = free. Before atomics are enabled: 1 = held.
+    owner: AtomicU32,
+}
+
+impl Default for SpinLock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SpinLock {
+    pub const fn new() -> Self {
+        Self {
+            next: AtomicU32::new(0),
+            serving: AtomicU32::new(0),
+            owner: AtomicU32::new(0),
+        }
+    }
+
+    fn me() -> u32 {
+        crate::cpu::id() as u32 + 1
+    }
+
+    pub fn held_by_this_cpu(&self) -> bool {
+        let owner = self.owner.load(Ordering::Relaxed);
+        if atomics_enabled() {
+            owner == Self::me()
+        } else {
+            owner != 0
+        }
+    }
+
+    /// Call with IRQs masked.
+    #[track_caller]
+    fn acquire(&self) {
+        assert!(
+            !self.held_by_this_cpu(),
+            "lock re-acquired by the CPU holding it"
+        );
+        if atomics_enabled() {
+            let ticket = self.next.fetch_add(1, Ordering::Relaxed);
+            while self.serving.load(Ordering::Acquire) != ticket {
+                core::hint::spin_loop();
+            }
+            self.owner.store(Self::me(), Ordering::Relaxed);
+        } else {
+            self.owner.store(1, Ordering::Relaxed);
+        }
+    }
+
+    fn release(&self) {
+        self.owner.store(0, Ordering::Relaxed);
+        if atomics_enabled() {
+            // Only the holder writes `serving`: a plain increment suffices.
+            let next = self.serving.load(Ordering::Relaxed).wrapping_add(1);
+            self.serving.store(next, Ordering::Release);
+        }
+    }
+
+    /// Runs `f` holding the lock with IRQs masked.
+    #[track_caller]
+    pub fn with<R>(&self, f: impl FnOnce() -> R) -> R {
+        crate::irq::without_interrupts(|| {
+            self.acquire();
+            let result = f();
+            self.release();
+            result
+        })
+    }
+
+    /// Like [`Self::with`], but if this CPU already holds the lock (e.g. a panic while
+    /// printing), runs `f` without taking it again. For output paths only.
+    pub fn with_reentrant<R>(&self, f: impl FnOnce() -> R) -> R {
+        crate::irq::without_interrupts(|| {
+            if self.held_by_this_cpu() {
+                return f();
+            }
+            self.acquire();
+            let result = f();
+            self.release();
+            result
+        })
+    }
+}
+
+/// Mutable state shared between CPUs and interrupt handlers: a value behind a [`SpinLock`].
+pub struct IrqCell<T> {
+    lock: SpinLock,
+    value: UnsafeCell<T>,
+}
+
+// SAFETY: all access goes through `with`, which holds the lock (IRQs masked, re-entry
+// rejected), so there is never more than one `&mut T`.
+unsafe impl<T: Send> Sync for IrqCell<T> {}
+
+impl<T> IrqCell<T> {
+    pub const fn new(value: T) -> Self {
+        Self {
+            lock: SpinLock::new(),
+            value: UnsafeCell::new(value),
+        }
+    }
+
+    #[track_caller]
+    pub fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        // SAFETY: the lock gives this closure exclusive access to the value.
+        self.lock.with(|| f(unsafe { &mut *self.value.get() }))
+    }
+}

@@ -32,6 +32,14 @@ name = "hal"
 version = "0.1.0"
 
 [[package]]
+name = "kcore"
+version = "0.1.0"
+dependencies = [
+ "mm",
+ "mmio",
+]
+
+[[package]]
 name = "mm"
 version = "0.1.0"
 dependencies = [
