@@ -1,0 +1,9 @@
+[package]
+name = "elf"
+description = "ELF64 AArch64 load plans for user programs: segments, entry, RELATIVE relocations; rejects unsafe layouts"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
