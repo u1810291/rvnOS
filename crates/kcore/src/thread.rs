@@ -17,7 +17,7 @@ use alloc::sync::Arc;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::mm::OwnedFrames;
+use crate::mm::{AddressSpace, OwnedFrames};
 use crate::smp::MAX_CPUS;
 use crate::sync::IrqCell;
 
@@ -35,6 +35,9 @@ pub struct Thread {
     running: AtomicBool,
     /// `None` for a context adopted from boot (it runs on the CPU's boot stack).
     _stack: Option<OwnedFrames>,
+    /// User address space (`None`: kernel thread, runs on the kernel's identity map).
+    /// Holding the `Arc` keeps the tables alive while the thread can still run.
+    aspace: Option<Arc<AddressSpace>>,
     id: usize,
 }
 
@@ -48,6 +51,10 @@ unsafe impl Send for Thread {}
 impl Thread {
     pub fn id(&self) -> usize {
         self.id
+    }
+
+    pub fn address_space(&self) -> Option<&Arc<AddressSpace>> {
+        self.aspace.as_ref()
     }
 
     pub fn is_running(&self) -> bool {
@@ -75,6 +82,7 @@ pub fn adopt_current(id: usize) -> Option<Arc<Thread>> {
         ctx: UnsafeCell::new(Context::default()),
         running: AtomicBool::new(true),
         _stack: None,
+        aspace: None,
         id,
     });
     CURRENT[cpu].with(|c| {
@@ -93,6 +101,7 @@ pub fn create(
     entry: fn(usize) -> !,
     arg: usize,
     stack_pages: usize,
+    aspace: Option<Arc<AddressSpace>>,
 ) -> Option<Arc<Thread>> {
     let addr = entry as usize;
     ENTRIES.with(|e| {
@@ -110,6 +119,7 @@ pub fn create(
         ctx: UnsafeCell::new(ctx),
         running: AtomicBool::new(false),
         _stack: Some(stack),
+        aspace,
         id,
     }))
 }
@@ -145,6 +155,16 @@ pub fn switch_to(next: Arc<Thread>) -> Result<(), SwitchError> {
         .is_err()
     {
         return Err(SwitchError::AlreadyRunning);
+    }
+    // Kernel mappings are identical in every address space, so TTBR0 can change here.
+    let ttbr0 = next
+        .aspace
+        .as_ref()
+        .map_or_else(crate::mm::kernel_ttbr0, |a| a.ttbr0());
+    if read_sysreg!("ttbr0_el1") != ttbr0 {
+        write_sysreg!("ttbr0_el1", ttbr0);
+        // SAFETY: barrier only.
+        unsafe { core::arch::asm!("isb", options(nostack, preserves_flags)) };
     }
     let prev_ctx = prev.ctx.get();
     let next_ctx = next.ctx.get().cast_const();

@@ -114,6 +114,10 @@ fn map_identity<M: TableMemory>(
     if r.is_empty() {
         return Ok(0);
     }
+    if r.end > USER_BASE {
+        // Every address space shares only level-0 entry 0 with the kernel.
+        return Err("kernel mapping above 512 GiB would collide with user space");
+    }
     paging::map(mem, root, r.start, r.start, r.len(), attrs).map_err(|e| match e {
         MapError::Unaligned => "page map: unaligned range",
         MapError::OutOfRange => "page map: address beyond 48 bits",
@@ -137,7 +141,7 @@ struct FrameState {
 static FRAMES: IrqCell<FrameState> = IrqCell::new(FrameState {
     zones: [const { None }; MAX_ZONES],
 });
-/// TTBR0 root once the MMU is on.
+/// TTBR0 root of the kernel identity map once the MMU is on.
 static ROOT: IrqCell<Option<u64>> = IrqCell::new(None);
 static HEAP: IrqCell<Option<Heap<'static>>> = IrqCell::new(None);
 
@@ -541,4 +545,201 @@ pub fn probe_unmapped(va: u64) -> Result<(), &'static str> {
     // synchronous exception path decides what happens next.
     unsafe { asm!("ldr {tmp}, [{va}]", va = in(reg) va, tmp = out(reg) _, options(nostack)) };
     Ok(())
+}
+
+// ---- User address spaces (K6) ----
+
+/// User mappings live in `USER_BASE..USER_TOP`: level-0 entry 1 (512 GiB). The kernel's
+/// identity map lives entirely in level-0 entry 0 (all RAM and MMIO below 512 GiB on QEMU
+/// virt and GS101), which every address space shares, EL1-only.
+pub const USER_BASE: u64 = 0x0000_0080_0000_0000;
+pub const USER_TOP: u64 = 0x0000_0100_0000_0000;
+
+/// TTBR0 value of the kernel-only address space (ASID 0).
+pub fn kernel_ttbr0() -> u64 {
+    ROOT.with(|r| r.unwrap_or(0))
+}
+
+/// ASIDs 1..=255 (8-bit ASIDs, TCR_EL1.AS = 0); 0 is the kernel's.
+static ASIDS: IrqCell<[u64; 4]> = IrqCell::new([1, 0, 0, 0]);
+
+fn alloc_asid() -> Option<u16> {
+    ASIDS.with(|bits| {
+        let i = (1..256).find(|&i| bits[i / 64] & (1 << (i % 64)) == 0)?;
+        bits[i / 64] |= 1 << (i % 64);
+        Some(i as u16)
+    })
+}
+
+fn free_asid(asid: u16) {
+    let i = usize::from(asid);
+    ASIDS.with(|bits| bits[i / 64] &= !(1 << (i % 64)));
+}
+
+struct UserFrames {
+    tables: alloc::vec::Vec<u64>,
+    pages: alloc::vec::Vec<u64>,
+}
+
+/// A user address space: a root table sharing the kernel's level-0 entry, plus private
+/// tables and zero-filled pages for `USER_BASE..USER_TOP`, all freed on drop.
+pub struct AddressSpace {
+    root: u64,
+    asid: u16,
+    frames: IrqCell<UserFrames>,
+}
+
+impl core::fmt::Debug for AddressSpace {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "AddressSpace(asid {}, root {:#x})", self.asid, self.root)
+    }
+}
+
+fn zero_frame(pa: u64) {
+    // SAFETY: `pa` is a frame just taken from the allocator, mapped RW and owned by the caller.
+    unsafe { core::ptr::write_bytes(pa as *mut u8, 0, PAGE_SIZE as usize) };
+}
+
+impl AddressSpace {
+    pub fn new() -> Option<alloc::sync::Arc<Self>> {
+        let kroot = ROOT.with(|r| *r)?;
+        let asid = alloc_asid()?;
+        let Some(root) = alloc_pages_raw(1, 1) else {
+            free_asid(asid);
+            return None;
+        };
+        zero_frame(root);
+        let mut tables = PhysTables {
+            alloc: || None,
+            allocated: 0,
+        };
+        let kernel_l0 = tables.read(kroot, 0);
+        tables.write(root, 0, kernel_l0);
+        Some(alloc::sync::Arc::new(Self {
+            root,
+            asid,
+            frames: IrqCell::new(UserFrames {
+                tables: alloc::vec::Vec::new(),
+                pages: alloc::vec::Vec::new(),
+            }),
+        }))
+    }
+
+    pub fn asid(&self) -> u16 {
+        self.asid
+    }
+
+    /// TTBR0_EL1 value: root table with the ASID in bits 63:48.
+    pub fn ttbr0(&self) -> u64 {
+        self.root | (u64::from(self.asid) << 48)
+    }
+
+    /// Maps `pages` fresh zero-filled pages at `va` with user attributes `attrs`.
+    pub fn map_zeroed(&self, va: u64, pages: usize, attrs: Attributes) -> Result<(), &'static str> {
+        let len = (pages as u64)
+            .checked_mul(PAGE_SIZE)
+            .ok_or("mapping too large")?;
+        if !attrs.user
+            || va % PAGE_SIZE != 0
+            || va < USER_BASE
+            || va.checked_add(len).is_none_or(|e| e > USER_TOP)
+        {
+            return Err("not a page-aligned user range with user attributes");
+        }
+        for i in 0..pages as u64 {
+            let page = alloc_pages_raw(1, 1).ok_or("out of memory for user pages")?;
+            zero_frame(page);
+            let mut new_tables = alloc::vec::Vec::new();
+            let mut tables = PhysTables {
+                alloc: || {
+                    let t = alloc_pages_raw(1, 1)?;
+                    new_tables.push(t);
+                    Some(t)
+                },
+                allocated: 0,
+            };
+            let result = paging::map(
+                &mut tables,
+                self.root,
+                va + i * PAGE_SIZE,
+                page,
+                PAGE_SIZE,
+                attrs,
+            );
+            drop(tables);
+            self.frames.with(|f| {
+                f.tables.extend_from_slice(&new_tables);
+                if result.is_ok() {
+                    f.pages.push(page);
+                }
+            });
+            if result.is_err() {
+                let _ = free_pages_raw(page, 1);
+                return Err("user mapping conflicts or out of page tables");
+            }
+        }
+        // New entries only: visible to the walker after a barrier, no TLB maintenance.
+        // SAFETY: barrier only.
+        unsafe { asm!("dsb ishst", options(nostack, preserves_flags)) };
+        Ok(())
+    }
+
+    /// Physical address and attributes of user address `va`, if mapped for EL0.
+    pub fn translate(&self, va: u64) -> Option<(u64, Attributes)> {
+        if !(USER_BASE..USER_TOP).contains(&va) {
+            return None;
+        }
+        let tables = PhysTables {
+            alloc: || None,
+            allocated: 0,
+        };
+        paging::translate(&tables, self.root, va).filter(|(_, a)| a.user)
+    }
+
+    /// Writes `bytes` at user address `va` through the kernel's view of the frames (for the
+    /// loader; works on read-only user pages too). Every page must be mapped for EL0.
+    pub fn write(&self, va: u64, bytes: &[u8]) -> Result<(), &'static str> {
+        let mut done = 0usize;
+        while done < bytes.len() {
+            let addr = va + done as u64;
+            let (pa, _) = self
+                .translate(addr)
+                .ok_or("write to an unmapped user address")?;
+            let in_page = (PAGE_SIZE - (addr % PAGE_SIZE)) as usize;
+            let n = in_page.min(bytes.len() - done);
+            // SAFETY: `pa..pa + n` lies in one user page owned by this address space and
+            // identity-mapped RW for the kernel; `bytes[done..done + n]` is in bounds.
+            unsafe { core::ptr::copy_nonoverlapping(bytes[done..].as_ptr(), pa as *mut u8, n) };
+            done += n;
+        }
+        Ok(())
+    }
+
+    /// Pages currently mapped (for tests and accounting).
+    pub fn mapped_pages(&self) -> usize {
+        self.frames.with(|f| f.pages.len())
+    }
+}
+
+impl Drop for AddressSpace {
+    fn drop(&mut self) {
+        // No CPU runs this address space any more (threads hold it by Arc). Remove its
+        // translations from every CPU's TLB before the ASID or frames are reused.
+        let operand = u64::from(self.asid) << 48;
+        // SAFETY: TLB maintenance and barriers only.
+        unsafe {
+            asm!("dsb ishst", "tlbi aside1is, {}", "dsb ish", "isb", in(reg) operand, options(nostack, preserves_flags))
+        };
+        let (tables, pages) = self.frames.with(|f| {
+            (
+                core::mem::take(&mut f.tables),
+                core::mem::take(&mut f.pages),
+            )
+        });
+        for pa in pages.into_iter().chain(tables) {
+            let _ = free_pages_raw(pa, 1);
+        }
+        let _ = free_pages_raw(self.root, 1);
+        free_asid(self.asid);
+    }
 }

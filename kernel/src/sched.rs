@@ -102,7 +102,7 @@ fn spawn_inner(
         // Create the context before the thread becomes runnable, under the scheduler lock,
         // so no CPU can pick it up half-built.
         let tid = s.next_tid();
-        let ctx = kcore::thread::create(tid, thread_main, tid, STACK_PAGES)?;
+        let ctx = kcore::thread::create(tid, thread_main, tid, STACK_PAGES, None)?;
         let added = s.add(cpu, priority, idle, false).ok()?;
         if added != tid {
             return None;
