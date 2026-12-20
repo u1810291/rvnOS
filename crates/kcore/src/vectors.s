@@ -3,7 +3,7 @@
 // TrapFrame (see exception.rs; layout must match) and calls kcore_exception_entry.
 // Comments in this file must not contain braces (global_asm! format string).
 
-.equ FRAME_SIZE, 288        // x0..x30, ELR, SPSR, ESR, FAR, padding: 36 * 8
+.equ FRAME_SIZE, 288        // x0..x30, ELR, SPSR, ESR, FAR, SP_EL0: 36 * 8
 
 .macro VECTOR kind
     .balign 0x80
@@ -55,7 +55,8 @@ exception_common:
     mrs     x2, esr_el1
     stp     x1, x2, [sp, #256]
     mrs     x1, far_el1
-    str     x1, [sp, #272]
+    mrs     x2, sp_el0              // user stack pointer: per thread, so it must travel
+    stp     x1, x2, [sp, #272]      // with the frame when a user thread is preempted
 
     mov     x1, sp
     bl      kcore_exception_entry
@@ -64,6 +65,8 @@ exception_common:
     msr     elr_el1, x1
     ldr     x1, [sp, #256]
     msr     spsr_el1, x1
+    ldr     x1, [sp, #280]
+    msr     sp_el0, x1
     ldp     x2, x3, [sp, #16]
     ldp     x4, x5, [sp, #32]
     ldp     x6, x7, [sp, #48]

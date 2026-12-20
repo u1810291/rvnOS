@@ -11,7 +11,8 @@ pub struct TrapFrame {
     pub spsr: u64,
     pub esr: u64,
     pub far: u64,
-    _reserved: u64,
+    /// EL0 stack pointer of the interrupted thread.
+    pub sp_el0: u64,
 }
 
 const _: () = assert!(core::mem::size_of::<TrapFrame>() == 288);
@@ -62,9 +63,30 @@ impl Esr {
 /// Returns `true` if it handled the synchronous exception (and adjusted `frame.elr`).
 pub type SyncHandler = fn(&mut TrapFrame) -> bool;
 pub type IrqHandler = fn(&mut TrapFrame);
+/// An SVC from EL0: read arguments from the frame, write the result to `frame.x[0]`.
+pub type SyscallHandler = fn(&mut TrapFrame);
+/// Any other synchronous exception from EL0. Must not return to the faulting code.
+pub type UserFaultHandler = fn(&mut TrapFrame) -> !;
+/// Runs just before every return to EL0 (e.g. to act on a pending kill).
+pub type UserReturnHook = fn(&mut TrapFrame);
 
 static SYNC_HANDLER: BootCell<SyncHandler> = BootCell::new();
 static IRQ_HANDLER: BootCell<IrqHandler> = BootCell::new();
+static SYSCALL_HANDLER: BootCell<SyscallHandler> = BootCell::new();
+static USER_FAULT_HANDLER: BootCell<UserFaultHandler> = BootCell::new();
+static USER_RETURN_HOOK: BootCell<UserReturnHook> = BootCell::new();
+
+pub fn set_syscall_handler(handler: SyscallHandler) {
+    SYSCALL_HANDLER.set(handler);
+}
+
+pub fn set_user_fault_handler(handler: UserFaultHandler) {
+    USER_FAULT_HANDLER.set(handler);
+}
+
+pub fn set_user_return_hook(hook: UserReturnHook) {
+    USER_RETURN_HOOK.set(hook);
+}
 
 pub fn set_sync_handler(handler: SyncHandler) {
     SYNC_HANDLER.set(handler);
@@ -97,6 +119,9 @@ const VECTOR_NAMES: [&str; 16] = [
 extern "C" fn kcore_exception_entry(kind: u64, frame: &mut TrapFrame) {
     match kind {
         4 => {
+            if crate::user::fixup_copy_fault(frame) {
+                return;
+            }
             if SYNC_HANDLER.get().is_some_and(|handler| handler(frame)) {
                 return;
             }
@@ -106,7 +131,33 @@ extern "C" fn kcore_exception_entry(kind: u64, frame: &mut TrapFrame) {
             Some(handler) => handler(frame),
             None => fatal(kind, frame),
         },
+        // From EL0 (AArch64).
+        8 => {
+            match (
+                Esr(frame.esr).class(),
+                SYSCALL_HANDLER.get(),
+                USER_FAULT_HANDLER.get(),
+            ) {
+                (EC_SVC64, Some(syscall), _) => syscall(frame),
+                (_, _, Some(fault)) => fault(frame),
+                _ => fatal(kind, frame),
+            }
+            before_user_return(frame);
+        }
+        9 => {
+            match IRQ_HANDLER.get() {
+                Some(handler) => handler(frame),
+                None => fatal(kind, frame),
+            }
+            before_user_return(frame);
+        }
         _ => fatal(kind, frame),
+    }
+}
+
+fn before_user_return(frame: &mut TrapFrame) {
+    if let Some(hook) = USER_RETURN_HOOK.get() {
+        hook(frame);
     }
 }
 

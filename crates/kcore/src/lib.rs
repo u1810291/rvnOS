@@ -51,7 +51,9 @@ pub mod smp;
 pub mod sync;
 pub mod thread;
 pub mod timer;
+pub mod user;
 
 core::arch::global_asm!(include_str!("entry.s"));
 core::arch::global_asm!(include_str!("vectors.s"));
 core::arch::global_asm!(include_str!("switch.s"));
+core::arch::global_asm!(include_str!("user.s"));
