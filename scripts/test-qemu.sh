@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# QEMU acceptance matrix and boot-time baseline (milestones K1-K5).
+# QEMU acceptance matrix and boot-time baseline (milestones K1-K6).
 #
 # For each configuration (entry EL x CPU model) boots REPEAT times with "selftest poweroff"
 # and requires: QEMU exits 0 (PSCI SYSTEM_OFF), "SELFTEST: PASS", no panic. Then checks the
@@ -128,8 +128,8 @@ fi
 # Interactive path: no flags -> shell prompt; QEMU is stopped by the timeout (exit 142).
 log="$OUT/shell.log"; status=0
 scripts/qemu.sh --timeout 5 </dev/null >"$log" 2>&1 || status=$?
-if [[ $status -eq 142 ]] && grep -q "shell: type 'help'" "$log"; then
-  echo "shell: PASS (prompt reached, kernel idle in WFI loop)" | tee -a "$summary"
+if [[ $status -eq 142 ]] && grep -q "shell: type 'help'" "$log" && grep -q "\[pid 1\] hello from user space (EL0)" "$log"; then
+  echo "shell: PASS (prompt reached; init ran at EL0 and printed via a syscall)" | tee -a "$summary"
 else
   echo "shell: FAIL ($log, exit $status)" | tee -a "$summary"; fail=1
 fi
