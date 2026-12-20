@@ -1,5 +1,7 @@
 [workspace]
 resolver = "3"
+# User programs are a separate workspace (built by kernel/build.rs).
+exclude = ["user"]
 members = [
     "kernel",
     "crates/kcore",

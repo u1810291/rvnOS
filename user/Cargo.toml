@@ -1,0 +1,20 @@
+# User-space programs: a separate workspace (different privilege level, built by kernel/build.rs
+# with its own target directory and embedded in the kernel image). Same target as the kernel
+# (aarch64-unknown-none-softfloat, position-independent, no FP state).
+[workspace]
+resolver = "3"
+members = ["ulib", "init"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1

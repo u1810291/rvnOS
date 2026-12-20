@@ -1,0 +1,6 @@
+[package]
+name = "ulib"
+description = "User runtime: syscall wrappers, console output, entry point and panic handler"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
