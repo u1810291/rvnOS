@@ -60,6 +60,9 @@ dependencies = [
  "pl061",
  "samsung-uart",
  "sched",
+ "virtio-blk",
+ "virtio-gpu",
+ "virtio-input",
  "virtio-mmio",
 ]
 
@@ -109,6 +112,30 @@ dependencies = [
 [[package]]
 name = "sched"
 version = "0.1.0"
+
+[[package]]
+name = "virtio-blk"
+version = "0.1.0"
+dependencies = [
+ "mmio",
+ "virtio-mmio",
+]
+
+[[package]]
+name = "virtio-gpu"
+version = "0.1.0"
+dependencies = [
+ "mmio",
+ "virtio-mmio",
+]
+
+[[package]]
+name = "virtio-input"
+version = "0.1.0"
+dependencies = [
+ "mmio",
+ "virtio-mmio",
+]
 
 [[package]]
 name = "virtio-mmio"

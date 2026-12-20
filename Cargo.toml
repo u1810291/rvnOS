@@ -16,6 +16,9 @@ members = [
     "crates/drivers/samsung-uart",
     "crates/drivers/gic-v3",
     "crates/drivers/virtio-mmio",
+    "crates/drivers/virtio-blk",
+    "crates/drivers/virtio-gpu",
+    "crates/drivers/virtio-input",
     "crates/drivers/pl061",
     "crates/drivers/pl031",
     "crates/drivers/amba",
@@ -34,6 +37,9 @@ default-members = [
     "crates/drivers/samsung-uart",
     "crates/drivers/gic-v3",
     "crates/drivers/virtio-mmio",
+    "crates/drivers/virtio-blk",
+    "crates/drivers/virtio-gpu",
+    "crates/drivers/virtio-input",
     "crates/drivers/pl061",
     "crates/drivers/pl031",
     "crates/drivers/amba",
@@ -57,6 +63,9 @@ pl011 = { path = "crates/drivers/pl011" }
 samsung-uart = { path = "crates/drivers/samsung-uart" }
 gic-v3 = { path = "crates/drivers/gic-v3" }
 virtio-mmio = { path = "crates/drivers/virtio-mmio" }
+virtio-blk = { path = "crates/drivers/virtio-blk" }
+virtio-gpu = { path = "crates/drivers/virtio-gpu" }
+virtio-input = { path = "crates/drivers/virtio-input" }
 pl061 = { path = "crates/drivers/pl061" }
 pl031 = { path = "crates/drivers/pl031" }
 amba = { path = "crates/drivers/amba" }
