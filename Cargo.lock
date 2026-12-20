@@ -27,3 +27,11 @@ dependencies = [
 [[package]]
 name = "mmio"
 version = "0.1.0"
+
+[[package]]
+name = "pl011"
+version = "0.1.0"
+dependencies = [
+ "hal",
+ "mmio",
+]

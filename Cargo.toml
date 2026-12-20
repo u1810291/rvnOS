@@ -6,6 +6,7 @@ members = [
     "crates/hal",
     "crates/mm",
     "crates/devgraph",
+    "crates/drivers/pl011",
 ]
 # Crates that build and unit-test on the development host (`cargo test`).
 # `kernel` and `kcore` only build for the bare-metal target (see scripts/build.sh).
@@ -15,6 +16,7 @@ default-members = [
     "crates/hal",
     "crates/mm",
     "crates/devgraph",
+    "crates/drivers/pl011",
 ]
 
 [workspace.package]
@@ -28,6 +30,7 @@ fdt = { path = "crates/fdt" }
 hal = { path = "crates/hal" }
 mm = { path = "crates/mm" }
 devgraph = { path = "crates/devgraph" }
+pl011 = { path = "crates/drivers/pl011" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

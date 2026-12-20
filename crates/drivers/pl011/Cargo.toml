@@ -1,0 +1,16 @@
+[package]
+name = "pl011"
+description = "ARM PrimeCell PL011 UART (QEMU virt console)"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+hal.workspace = true
+mmio.workspace = true
+
+[dev-dependencies]
+mmio = { workspace = true, features = ["mock"] }
+
+[lints]
+workspace = true
