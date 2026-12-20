@@ -64,8 +64,8 @@ unsafe extern "C" {
 static CURRENT: [IrqCell<Option<Arc<Thread>>>; MAX_CPUS] = [const { IrqCell::new(None) }; MAX_CPUS];
 static LAST: [IrqCell<Option<Arc<Thread>>>; MAX_CPUS] = [const { IrqCell::new(None) }; MAX_CPUS];
 /// Entry functions by address, so the trampoline gets a typed `fn` back without transmute.
-static ENTRIES: IrqCell<alloc::vec::Vec<(usize, fn(usize) -> !)>> =
-    IrqCell::new(alloc::vec::Vec::new());
+type EntryTable = alloc::vec::Vec<(usize, fn(usize) -> !)>;
+static ENTRIES: IrqCell<EntryTable> = IrqCell::new(alloc::vec::Vec::new());
 
 /// Makes the context already executing on this CPU a thread (boot code, secondary idle
 /// loop). Fails if this CPU already has a current thread.

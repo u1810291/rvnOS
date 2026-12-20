@@ -34,7 +34,9 @@ const PRIO_IDLE: u8 = 3;
 
 static SCHED: IrqCell<Option<Scheduler>> = IrqCell::new(None);
 static CONTEXTS: IrqCell<BTreeMap<Tid, Arc<Thread>>> = IrqCell::new(BTreeMap::new());
-static START: IrqCell<BTreeMap<Tid, (fn(usize), usize)>> = IrqCell::new(BTreeMap::new());
+/// Entry function and argument of threads that have not started yet.
+type StartTable = BTreeMap<Tid, (fn(usize), usize)>;
+static START: IrqCell<StartTable> = IrqCell::new(BTreeMap::new());
 static NAMES: IrqCell<BTreeMap<Tid, &'static str>> = IrqCell::new(BTreeMap::new());
 static NEED_RESCHED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 
