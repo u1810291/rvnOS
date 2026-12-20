@@ -15,8 +15,9 @@ kernel/                  boot orchestration + services (safe Rust; deny(unsafe_c
 crates/kcore/            trusted core: entry.s, vectors.s, sysregs, exceptions, PSCI,
                          timer, GIC CPU interface, BootCell/IrqCell, MMIO claim registry,
                          MMU enable + frame/heap glue (mm.rs), SMP bring-up, thread switch,
-                         user address spaces, EL0 entry, checked user copies
-crates/mmio/             Io trait, MmioRegion, MockIo (host tests)
+                         user address spaces, EL0 entry, checked user copies, DMA buffers
+crates/mmio/             Io trait, MmioRegion, MockIo; DmaMemory trait, DMA barriers,
+                         MockRam (host tests)
 crates/fdt/              device tree parser (forbid(unsafe_code)), fixtures incl. Pixel 6 Pro DT
 crates/hal/              hardware abstraction traits
 crates/mm/               memory plan, bitmap allocator, heap, page tables, zones (safe; host-tested)
@@ -24,10 +25,12 @@ crates/devgraph/         device dependency graph from the DT: waves, budgets, fa
 crates/sched/            scheduler policy: priority run queues, slices, sleep/wake (safe; host-tested)
 crates/elf/              ELF64 load plans for user programs (safe; host-tested, fuzzed)
 user/                    user-space workspace: ulib runtime + init (built and embedded by kernel/build.rs)
-crates/drivers/          pl011 · samsung-uart (GS101) · gic-v3 · amba · pl031 · pl061 · virtio-mmio
-                         (all forbid(unsafe_code))
+crates/drivers/          pl011 · samsung-uart (GS101) · gic-v3 · amba · pl031 · pl061
+                         · virtio-mmio (transport, split virtqueues, device model for tests)
+                         · virtio-blk · virtio-gpu · virtio-input (all forbid(unsafe_code))
 scripts/                 build.sh · qemu.sh · test-qemu.sh · pixel-bootimg.sh
-tools/                   check-image.py · fixtures/build-raven-dtb.sh
+tools/                   check-image.py · make-test-disk.py · check-qemu-output.py
+                         · fixtures/build-raven-dtb.sh
 ```
 
 ## Build and test
@@ -39,9 +42,12 @@ Requires rustup (the toolchain is pinned in `rust-toolchain.toml` and installs i
 . "$HOME/.cargo/env"           # if rustup was installed with --no-modify-path
 cargo test                     # host: fdt (incl. real QEMU + Pixel DTs), mmio, drivers
 scripts/build.sh               # → target/kernel/release/Image (+ Image.lz4), header-checked
-scripts/test-qemu.sh           # acceptance (4 CPUs): {EL1,EL2} × {A55,A76} + HVF, memory layouts,
-                               # device-graph fault isolation, virtio, RTC alarm IRQ, power key, UP, crash, shell
+scripts/test-qemu.sh           # acceptance (4 CPUs): {EL1,EL2} × {A55,A76} + HVF with virtio disk/GPU/keyboard,
+                               # memory layouts, device-graph fault isolation, virtio, RTC alarm IRQ, power key,
+                               # key-injection session with screenshot (M2-M4), UP, crash, shell
 scripts/qemu.sh                # interactive: shell on the console (Ctrl-A x to quit)
+scripts/qemu.sh --devices      # + virtio disk, GPU and keyboard; in the QEMU monitor (Ctrl-A c):
+                               # `sendkey a` types, `screendump out.ppm` captures the display
 scripts/qemu.sh --el2 --append "selftest"
 scripts/qemu.sh --hvf --smp 4 --append "selftest devgraph.verbose"   # real cores (Apple Silicon)
 ```

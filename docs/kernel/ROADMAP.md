@@ -342,11 +342,97 @@ passes; numbers are recorded, never estimated.
   - **No user FP/SIMD.** User code is built soft-float, like the kernel. Adding FP context
     switching is required before ordinary applications.
 
+### K7: QEMU devices ✅
+- **Delivered:**
+  - **DMA memory.**
+    - `mmio::dma::DmaMemory`: checked, volatile accesses at offsets plus a bus address, and
+      outer-shareable barriers (`dmb oshst`/`oshld`/`osh`, as Linux's arm64
+      `dma_wmb`/`dma_rmb`).
+    - `kcore::dma::DmaBuffer`: owned, zeroed, contiguous frames; `Send` but not `Sync`.
+    - `mmio::mock::MockRam`: fake physical memory that device models read by bus address.
+    - Only `dma-coherent` devices are driven, and bus address = physical address until K8.
+  - **`virtio-mmio` (safe):**
+    - version 2 transport, with feature negotiation as VIRTIO 1.2 §3.1.1 prescribes;
+    - split virtqueues whose bookkeeping never trusts device-writable memory;
+    - `MockDevice`, a device model that walks the driver's real rings.
+
+    Dropping a transport resets the device, and each driver keeps its transport as its first
+    field. The device is therefore stopped before its DMA buffers are freed, on failure and
+    after a timeout alike.
+  - **Drivers (safe, host-tested against device models):**
+    - **`virtio-blk`:** one request in flight, a 64 KiB bounce buffer, read/write/flush, and
+      range and length checks before anything reaches the device.
+    - **`virtio-gpu`:** 2D: display info, a B8G8R8X8 resource backed by a guest framebuffer,
+      scanout, then transfer and flush per rectangle. The caller supplies the waiting policy.
+    - **`virtio-input`:** a full event queue, recycled buffers, and malformed completions
+      dropped and counted.
+  - **Kernel:**
+    - `block`, `display`, `input` services and the `wait` module. A `SleepLock` lets a thread
+      sleep holding a driver; `Waiter` parks until the device interrupt. Interrupts are
+      acknowledged through the registers alone.
+    - The display probe draws the boot splash: timeline `first-frame` (M3).
+    - `first-user` marks the first process entering EL0 (M2).
+    - New system calls `read_input`, `display_info`, `fill_rect`.
+    - `init` now boots in a session mode: it draws a status bar and answers each key press
+      with a coloured square.
+    - `scripts/qemu.sh --devices` attaches a test disk, a GPU and a keyboard.
+- **Acceptance (met 2026-12-21).** Self-tests: 39 on 4 CPUs with the devices attached, TCG
+  EL1/EL2 × A55/A76 and HVF. Host tests: 138. New checks:
+
+  | Check | What it shows | Result |
+  |---|---|---|
+  | `virtio-blk-read` | 256 sectors in two requests match the pattern `tools/make-test-disk.py` wrote | 128 KiB in 1.3 ms (TCG), 270 µs (HVF) |
+  | `virtio-blk-write` | the last sector is written, flushed and read back; the host then finds it in the image file | pass in every matrix run |
+  | `virtio-blk-refusals` | reads past the end and partial sectors are refused | pass |
+  | `virtio-gpu-frame` | the first frame was shown; an 8×8 fill + flush reads back from the framebuffer | 504 µs (TCG), 85 µs (HVF) |
+  | `virtio-input` | 64 event buffers posted, none dropped | pass |
+  | `user-cleanup` (extended) | also: no thread context outlives its scheduler entry | 0 orphans |
+  | legacy transport | QEMU forced to virtio-mmio v1: all 3 probes fail with the reason; every other self-test passes | pass |
+  | **device session** | normal boot; `sendkey b`, `sendkey a` through the QEMU monitor reach `init` ("key 48 pressed … key 30 released"); a `screendump` shows init's status bar, the kernel's splash and key 30's colour | 3/3 TCG, 3/3 HVF |
+
+- **Metrics** (QEMU only, for regressions: never compare them with the Pixel or with Linux).
+  Each value is the range of the session medians over 3 full suite runs, 3 sessions each;
+  the last two runs passed back to back:
+
+  | Metric | TCG (A76, 4 CPUs) | HVF (real M1 cores) |
+  |---|---|---|
+  | M2: kernel entry → `init` entering EL0 | 35.3–37.3 ms | 13.0–14.0 ms |
+  | M3: kernel entry → first frame | 22.5–23.7 ms | 7.3–8.0 ms |
+  | M4: key-press interrupt → `init`'s answering frame flushed | 0.4–1.1 ms | 0.34–0.38 ms |
+
+  **Boot cost of the devices.** The first frame is drawn inside the device-probe phase.
+  Under TCG the probes total about 11.5 ms, 9.5 ms of it the GPU (a 4 MB framebuffer and a
+  full-screen transfer). `ready` is 32.3–33.3 ms with the devices attached, against
+  21.1–23.0 ms without them (5 boots each, TCG A76, 4 CPUs).
+- **Fixed on the way:**
+  - **Leak in the thread reaper (K5).** When a reap found an exited thread whose CPU was
+    still switching away from it, it put the context back. By then the scheduler had already
+    forgotten the thread, so no later reap found it, and its stack and address space were
+    never freed. Seen once in 5 HVF runs as `user-cleanup` 35 frames short. The switching
+    CPU holds its own reference, so the reaper now just drops its own. `user-cleanup` now
+    also counts orphaned contexts; 20 consecutive HVF runs afterwards returned every frame.
+  - **The shell held its CPU while waiting.** It waited for console input with `WFI`
+    without yielding, so a thread woken on CPU 0 waited out the shell's 20 ms slice. M4 was
+    48 ms before the fix and about 1 ms after (TCG). The shell now sleeps between polls.
+- **Known limits and next steps:**
+  - **No IOMMU.** A device can reach all of RAM (K8).
+  - **Coherent DMA only.** No cache maintenance yet; GS101 devices will need it unless their
+    DT marks them coherent.
+  - **One of each device.** The kernel binds only the first disk, display and input device.
+    Each has one request in flight; block I/O goes through a bounce buffer copy.
+  - **GPU:** 2D, one scanout, no fences or vsync. `fill_rect` is interim until a compositor
+    maps the framebuffer.
+  - **Input:** one reader. The config space (device name, capability bitmaps) is not read,
+    because `mmio::Io` has no 8-bit accesses; the status queue (LEDs) is unused.
+  - **Probe-phase first frame.** It delays the rest of the graph; moving it to a thread
+    waits on probing in threads (K5, deferred).
+  - **Legacy virtio-mmio** (version 1) is refused, not supported.
+
 ## Next, in QEMU
 
 | # | Milestone | Acceptance criteria |
 |---|---|---|
-| K7 | **QEMU devices.** virtio-blk, virtio-gpu, virtio-input (driver crates, safe, MockIo-tested). | First frame on virtio-gpu; input events reach user space; timeline adds `first-frame`. Metrics M2–M4 measured in QEMU (regressions only, never compared with the Pixel). |
+| K8 (proposed) | **DMA isolation.** IOMMU-backed DMA mappings in a core-owned table, torn down on unbind (ARCHITECTURE.md §4); in QEMU through SMMUv3 (`-machine virt,iommu=smmuv3`) with virtio `VIRTIO_F_ACCESS_PLATFORM`. Prerequisite for V8. | Each device reaches only its own mapped buffers: a deliberate DMA outside them faults in the SMMU and is reported, and the kernel is unaffected. The K7 device tests pass unchanged through the IOMMU. |
 
 ## Pixel 6 Pro track
 

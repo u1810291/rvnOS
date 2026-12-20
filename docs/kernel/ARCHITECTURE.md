@@ -1,6 +1,6 @@
 # Kernel architecture
 
-Status: milestones K0–K6 implemented and passing in QEMU, TCG and HVF (2026-12-20). Everything described as
+Status: milestones K0–K7 implemented and passing in QEMU, TCG and HVF (2026-12-20). Everything described as
 "planned" is design, not code. Hardware facts cite the Track 1/Track 2 reports
 (`docs/reports/`); evidence classes A–H as there.
 
@@ -17,10 +17,12 @@ stay narrow, so a driver can move into its own address space once the IOMMUs are
             ┌──────────────────────────────────────────────────────────────┐
   safe Rust │ kernel  (deny(unsafe_code); one allow: the kernel_main symbol)│
             │   boot phases · console · devices (DT binding) · interrupts  │
-            │   tick · timeline · selftest · shell · power                 │
+            │   tick · timeline · selftest · shell · power · processes     │
+            │   disk · display · input · wait (sleep lock, device waiter)  │
             ├──────────────────────────────────────────────────────────────┤
   safe Rust │ drivers (forbid(unsafe_code)): pl011 · samsung-uart · gic-v3 │
-            │   · amba · pl031 · pl061 · virtio-mmio                       │
+            │   · amba · pl031 · pl061 · virtio-mmio (transport, queues)   │
+            │   · virtio-blk · virtio-gpu · virtio-input                   │
             │ fdt · hal · mm (plan, allocators, page tables) · devgraph    │
             │ sched (scheduler policy) · elf (load plans)                  │
             ├──────────────────────────────────────────────────────────────┤
@@ -28,8 +30,10 @@ stay narrow, so a driver can move into its own address space once the IOMMUs are
   (audited) │        GIC CPU iface, BootCell/IrqCell, MMIO claim registry, │
             │        mm glue (tables, MMU on, D-cache, frames, allocator), │
             │        SMP bring-up, thread contexts and context switch,     │
-            │        address spaces, EL0 entry, checked user copies        │
-            │ mmio:  Io trait, MmioRegion (ldr/str asm), MockIo (host)     │
+            │        address spaces, EL0 entry, checked user copies,       │
+            │        DMA buffers                                           │
+            │ mmio:  Io trait, MmioRegion (ldr/str asm), MockIo (host);    │
+            │        DmaMemory trait, DMA barriers, MockRam (host)         │
             └──────────────────────────────────────────────────────────────┘
 ```
 
@@ -194,6 +198,54 @@ on it plus IOMMU mappings (K8).
   - FP/SIMD context for user code;
   - a file system and `exec` instead of embedded programs.
 
+## 3d. Devices and DMA (K7, implemented)
+
+```
+  user: init ──read_input──► kernel input queue ◄── IRQ: drain eventq ◄── virtio-input
+        init ──fill_rect───► display (SleepLock) ── controlq ──────────► virtio-gpu
+  selftest/kernel ─────────► disk (SleepLock) ──── requestq ──────────► virtio-blk
+                                  │ waits: Waiter.step (park until IRQ)    ▲
+                                  └── IRQ handler: ack via registers, wake ┘
+```
+
+- **DMA memory.** Drivers see device-shared memory only through `mmio::dma::DmaMemory`:
+  checked, volatile fixed-width accesses at offsets plus the bus address. The real
+  implementation, `kcore::dma::DmaBuffer`, owns zeroed contiguous frames for its whole life.
+  The bus address is the physical address until IOMMUs are programmed (K8). Only devices the
+  DT marks `dma-coherent` are driven: there is no cache maintenance. Ordering uses
+  outer-shareable barriers (`dmb oshst`/`oshld`/`osh`, as Linux's arm64 `dma_wmb`/`dma_rmb`).
+- **virtio-mmio** (version 2 transport only; legacy devices are refused):
+  - feature negotiation as in the spec (VERSION_1 required);
+  - split virtqueues whose free list and chain lengths live in driver memory. A used entry
+    that does not name an outstanding request is an error, not a corrupted free list.
+- **No use-after-free by the device.** Dropping a `Transport` resets the device, and every
+  driver keeps its transport as its first field, so the reset happens before the DMA
+  buffers are freed. A request that times out resets the device and takes the driver out of
+  service, so a late completion cannot land in a reused buffer.
+- **Testing.** `virtio_mmio::mock::MockDevice` is a device model behind `MockIo`. It walks the
+  driver's real rings in `MockRam` and hands each chain to a test handler. The block, GPU and
+  input tests run against small models of a disk, a GPU with a screen, and a keyboard.
+- **Waiting.** Block and GPU operations sleep, so those drivers live in a `SleepLock`, not
+  a spinlock. The holder starts a request, then `Waiter::step` parks with a deadline until
+  the device interrupt wakes it. The interrupt handler acknowledges the device through its
+  registers alone (the line is level-triggered), so it never needs the driver. Before the
+  scheduler runs (boot probes) waiting spins. Input stays behind a spinlock: its interrupt
+  handler drains events into a timestamped queue.
+- **Display.** One framebuffer in guest memory, attached to host resource 1 and shown on
+  scanout 0. The display probe draws the boot splash; when that flush completes, the
+  timeline records `first-frame` (M3).
+- **User interface (interim).** Three system calls:
+  - `read_input`: blocking, evdev-style events stamped in µs since kernel entry;
+  - `display_info`;
+  - `fill_rect`: fill and flush.
+
+  At boot, `init` echoes key presses as coloured squares. A compositor with a mapped
+  framebuffer replaces `fill_rect` later.
+- **Metrics in QEMU** (regressions only, Track 2 §9):
+  - M2: kernel entry → `init` entering EL0 (`first-user`);
+  - M3: kernel entry → first frame;
+  - M4: key-press interrupt → the frame `init` flushes in response (`METRIC M4`).
+
 ## 4. Hardware abstraction and drivers
 
 - **`mmio::Io`.** Bounds- and alignment-checked 32/64-bit register access. A bad offset
@@ -234,7 +286,8 @@ on it plus IOMMU mappings (K8).
   - The dispatcher acknowledges, copies the handler out, calls it, then sends EOI.
 - **Timer.** EL1 virtual timer, 100 Hz, absolute-compare deadlines (no drift), with
   late-tick accounting.
-- **DMA (planned, K8).** The design follows Track 2 §7.1:
+- **DMA.** K7 has owned, coherent buffers with physical bus addresses (§3d). The IOMMU
+  part is planned for K8 and follows Track 2 §7.1:
   - DMA buffers are owned objects tied to a bound device.
   - The IOMMU is programmed before any device gets a bus address.
   - A leak is never allowed to release a mapping still in use. Rust-for-Linux documents its
@@ -264,6 +317,6 @@ which is blocked by the DECON trigger (Track 1); the proper fix is a DPU driver 
 | SMP (PSCI CPU_ON, per-CPU GIC frames, SGIs, spinlocks) | ✅ 4 CPUs, EL1 and EL2 entry, TCG and HVF; Aff1-numbered (GS101) SGI encoding host-tested | GS101 PSCI behaviour ("non compliant" report, Q6-22); 8 heterogeneous cores |
 | Scheduler (preemptive kernel threads, sleep/wake) | ✅ 4 CPUs, TCG and HVF; 1,000,000 cross-CPU wake-ups, none lost | Timer and IPI latency on GS101; big.LITTLE placement policy |
 | User space (EL0, address spaces, syscalls, ELF loading) | ✅ 4 CPUs, TCG and HVF; faults isolated; all memory returned | Speculative-execution exposure of the shared kernel mapping on A55/A76/X1 (check Arm's list); ASID/TLB behaviour on silicon |
-| Block, display, input | virtio-blk/gpu/input in QEMU (K7) | UFS (+ S2MPU state, E4), DECON/DSIM/S6E3HC3 panel, `sec_ts` touch over SPI11 with the AoC bus mux (E6) |
+| Block, display, input | ✅ virtio-blk/gpu/input, 4 CPUs, TCG and HVF; first frame, keys reach EL0 (screenshot-checked) | UFS (+ S2MPU state, E4), DECON/DSIM/S6E3HC3 panel, `sec_ts` touch over SPI11 with the AoC bus mux (E6) |
 | Power, thermal | — | ACPM IPC client (closed firmware) |
 | Camera | — | Separate track: sensor I²C init sequences are in the closed Lyric HAL (Track 2 §5.1) |
