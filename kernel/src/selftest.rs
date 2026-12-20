@@ -105,6 +105,7 @@ pub fn run(fdt: &Fdt, info: Option<&BootInfo>, slow: bool) -> bool {
     frame_test(&mut r, info);
     heap_test(&mut r);
     smp_tests(&mut r);
+    sched_tests(&mut r, slow);
 
     kprintln!("selftest: {}/{} passed", r.passed, r.total);
     r.passed == r.total
@@ -519,6 +520,209 @@ fn smp_tests(r: &mut Results) {
         bad == Some(0) && free_after == free_before,
         format_args!(
             "{n} CPUs x 300 alloc/verify/free; corrupt {bad:?}; free {free_before} -> {free_after}"
+        ),
+    );
+}
+
+// ---- K5: scheduler ----
+
+use crate::sched::{self, PRIO_HIGH, PRIO_LOW, PRIO_NORMAL};
+use core::sync::atomic::AtomicUsize;
+
+static STOP: AtomicBool = AtomicBool::new(false);
+static YIELDS: AtomicU64 = AtomicU64::new(0);
+static HIGH_RAN_AT: AtomicU64 = AtomicU64::new(0);
+static TURN: AtomicUsize = AtomicUsize::new(2);
+static PEERS: [AtomicUsize; 2] = [const { AtomicUsize::new(usize::MAX) }; 2];
+static PP_ROUNDS: AtomicU64 = AtomicU64::new(0);
+static PP_DONE: AtomicUsize = AtomicUsize::new(0);
+
+use core::sync::atomic::AtomicBool;
+
+fn yielder(rounds: usize) {
+    for _ in 0..rounds {
+        YIELDS.fetch_add(1, Ordering::Relaxed);
+        sched::yield_now();
+    }
+}
+
+fn spinner(_: usize) {
+    while !STOP.load(Ordering::Relaxed) {
+        core::hint::spin_loop();
+    }
+}
+
+fn mark_first_run(_: usize) {
+    HIGH_RAN_AT.store(kcore::timer::counter(), Ordering::Release);
+}
+
+fn pingpong(side: usize) {
+    let rounds = PP_ROUNDS.load(Ordering::Acquire);
+    for _ in 0..rounds {
+        while TURN.load(Ordering::Acquire) != side {
+            sched::park();
+        }
+        TURN.store(1 - side, Ordering::Release);
+        sched::unpark(PEERS[1 - side].load(Ordering::Acquire));
+    }
+    PP_DONE.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Waits (sleeping, so other threads on this CPU run) until `done()` or `timeout_ms`.
+fn wait_until(timeout_ms: u64, done: impl Fn() -> bool) -> bool {
+    let freq = kcore::timer::frequency();
+    let start = kcore::timer::counter();
+    while !done() {
+        if kcore::timer::counter() - start > timeout_ms * freq / 1000 {
+            return false;
+        }
+        sched::sleep_ms(1);
+    }
+    true
+}
+
+fn gone(tids: &[usize]) -> bool {
+    tids.iter().all(|&t| sched::thread(t).is_none())
+}
+
+fn sched_tests(r: &mut Results, slow: bool) {
+    if !sched::is_running() {
+        r.skip("sched", "scheduler not running");
+        return;
+    }
+    let freq = kcore::timer::frequency();
+    let us = |t: u64| kcore::timer::ticks_to_us(t, freq);
+    let cpus = crate::smp::cpus().len().max(1);
+    let other = if cpus > 1 { 1 } else { 0 };
+    let baseline = sched::threads().len();
+    let (frames_before, _) = kcore::mm::frame_stats();
+
+    // Context switch: the boot thread and one worker yield to each other on this CPU.
+    const ROUNDS: usize = 10_000;
+    YIELDS.store(0, Ordering::Relaxed);
+    let me = kcore::cpu::id();
+    let t0 = kcore::timer::counter();
+    let worker = sched::spawn(me, PRIO_NORMAL, "yielder", yielder, ROUNDS);
+    for _ in 0..ROUNDS {
+        sched::yield_now();
+    }
+    let elapsed = kcore::timer::counter() - t0;
+    let ok =
+        worker.is_some() && wait_until(2000, || YIELDS.load(Ordering::Relaxed) == ROUNDS as u64);
+    r.check(
+        "sched-switch",
+        ok,
+        format_args!(
+            "{} yield round trips; {} ns per switch (scheduler + context switch)",
+            ROUNDS,
+            us(elapsed) * 1000 / (2 * ROUNDS as u64)
+        ),
+    );
+
+    // Preemption and fairness: 4 threads that never yield share one CPU by timer slices.
+    STOP.store(false, Ordering::Relaxed);
+    let spinners: Vec<usize> = (0..4)
+        .filter_map(|_| sched::spawn(other, PRIO_NORMAL, "spinner", spinner, 0))
+        .collect();
+    sched::sleep_ms(1000);
+    let stats: Vec<(u64, u64)> = spinners
+        .iter()
+        .filter_map(|&t| sched::thread(t).map(|i| (i.runtime, i.switches)))
+        .collect();
+    STOP.store(true, Ordering::Relaxed);
+    let total: u64 = stats.iter().map(|s| s.0).sum();
+    let mean = total / stats.len().max(1) as u64;
+    let fair = stats.len() == 4
+        && stats
+            .iter()
+            .all(|&(rt, sw)| sw >= 5 && rt * 10 >= mean * 7 && rt * 10 <= mean * 13)
+        && total >= 80;
+    r.check(
+        "sched-preempt",
+        fair,
+        format_args!(
+            "4 non-yielding threads on cpu{other} for 1 s: (runtime ticks, switches-in) {stats:?}"
+        ),
+    );
+
+    // Sleep: at least the requested time, at most one tick late (+10 ms slack).
+    let t0 = kcore::timer::counter();
+    sched::sleep_ms(50);
+    let slept = us(kcore::timer::counter() - t0);
+    r.check(
+        "sched-sleep",
+        (50_000..=80_000).contains(&slept),
+        format_args!("sleep_ms(50) took {slept} us"),
+    );
+
+    // Priority: a high-priority thread spawned onto a CPU busy with a low-priority spinner
+    // runs at once (IPI + preemption), not at the next slice boundary.
+    STOP.store(false, Ordering::Relaxed);
+    let low = sched::spawn(other, PRIO_LOW, "low", spinner, 0);
+    sched::sleep_ms(30);
+    HIGH_RAN_AT.store(0, Ordering::Release);
+    let spawned_at = kcore::timer::counter();
+    let high = sched::spawn(other, PRIO_HIGH, "high", mark_first_run, 0);
+    let ran = wait_until(1000, || HIGH_RAN_AT.load(Ordering::Acquire) != 0);
+    let latency = us(HIGH_RAN_AT
+        .load(Ordering::Acquire)
+        .saturating_sub(spawned_at));
+    STOP.store(true, Ordering::Relaxed);
+    r.check(
+        "sched-priority",
+        low.is_some() && high.is_some() && ran && latency < 5_000,
+        format_args!("high-priority thread first ran {latency} us after spawn on busy cpu{other}"),
+    );
+
+    // Lost wake-ups: two threads hand a token back and forth with park/unpark.
+    let rounds: u64 = if slow { 1_000_000 } else { 10_000 };
+    let b_cpu = if cpus > 2 { 2 } else { 0 };
+    PP_ROUNDS.store(rounds, Ordering::Release);
+    PP_DONE.store(0, Ordering::Release);
+    TURN.store(2, Ordering::Release);
+    let a = sched::spawn(other, PRIO_NORMAL, "ping", pingpong, 0);
+    let b = sched::spawn(b_cpu, PRIO_NORMAL, "pong", pingpong, 1);
+    let t0 = kcore::timer::counter();
+    let done = match (a, b) {
+        (Some(a), Some(b)) => {
+            PEERS[0].store(a, Ordering::Release);
+            PEERS[1].store(b, Ordering::Release);
+            TURN.store(0, Ordering::Release);
+            sched::unpark(a);
+            wait_until(if slow { 600_000 } else { 20_000 }, || {
+                PP_DONE.load(Ordering::Acquire) == 2
+            })
+        }
+        _ => false,
+    };
+    let took = us(kcore::timer::counter() - t0).max(1);
+    r.check(
+        "sched-wakeup",
+        done,
+        format_args!(
+            "{rounds} park/unpark hand-offs cpu{other} <-> cpu{b_cpu}: {} ({} per second)",
+            if done {
+                "none lost"
+            } else {
+                "STALLED (lost wake-up or deadlock)"
+            },
+            rounds * 1_000_000 / took
+        ),
+    );
+
+    // Everything spawned above has exited and been reaped; stacks are back.
+    let mut tids: Vec<usize> = spinners;
+    tids.extend([worker, low, high, a, b].into_iter().flatten());
+    let reaped = wait_until(2000, || gone(&tids));
+    let (frames_after, _) = kcore::mm::frame_stats();
+    r.check(
+        "sched-reap",
+        reaped && sched::threads().len() == baseline && frames_after == frames_before,
+        format_args!(
+            "{} threads reaped; threads {} -> {}; free frames {frames_before} -> {frames_after}",
+            tids.len(),
+            baseline,
+            sched::threads().len()
         ),
     );
 }
