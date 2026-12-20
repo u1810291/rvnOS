@@ -59,6 +59,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pl061"
+version = "0.1.0"
+dependencies = [
+ "amba",
+ "mmio",
+]
+
+[[package]]
 name = "samsung-uart"
 version = "0.1.0"
 dependencies = [
