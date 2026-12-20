@@ -106,6 +106,7 @@ pub fn run(fdt: &Fdt, info: Option<&BootInfo>, slow: bool) -> bool {
     heap_test(&mut r);
     smp_tests(&mut r);
     sched_tests(&mut r, slow);
+    user_tests(&mut r);
 
     kprintln!("selftest: {}/{} passed", r.passed, r.total);
     r.passed == r.total
@@ -724,5 +725,141 @@ fn sched_tests(r: &mut Results, slow: bool) {
             baseline,
             sched::threads().len()
         ),
+    );
+}
+
+// ---- K6: user space ----
+
+use crate::process::{self, Status};
+
+/// Kernel memory a user process tries to overwrite (it must stay intact).
+static KERNEL_CANARY: AtomicU64 = AtomicU64::new(0x5afe_5afe_5afe_5afe);
+
+const EC_DABT_LOWER: u8 = 0x24;
+const EC_SYSREG_TRAP: u8 = 0x18;
+
+// Modes of user/init (keep in sync with user/init/src/main.rs).
+const HELLO: u64 = 0;
+const FAULT_UNMAPPED: u64 = 1;
+const FAULT_KERNEL_WRITE: u64 = 2;
+const SYSCALL_KERNEL_POINTER: u64 = 3;
+const ISOLATION: u64 = 4;
+const SPIN: u64 = 5;
+const PRIVILEGED_INSTRUCTION: u64 = 6;
+const SLEEP: u64 = 7;
+
+fn run_user(name: &'static str, cpu: usize, mode: u64, aux: u64) -> Option<Status> {
+    let pid = process::spawn(name, process::INIT_ELF, cpu, mode, aux).ok()?;
+    process::wait(pid, 5000)
+}
+
+fn user_tests(r: &mut Results) {
+    if !sched::is_running() {
+        r.skip("user", "scheduler not running");
+        return;
+    }
+    let cpus = crate::smp::cpus().len().max(1);
+    let other = if cpus > 1 { 1 } else { 0 };
+    let (frames_before, _) = kcore::mm::frame_stats();
+
+    let pid = process::spawn("hello", process::INIT_ELF, other, HELLO, 0);
+    let status = pid.ok().and_then(|p| process::wait(p, 5000));
+    let written = pid.map_or(0, process::bytes_written);
+    r.check(
+        "user-hello",
+        status == Some(Status::Exited(0)) && written > 0,
+        format_args!("EL0 program printed {written} bytes via write(), exit status {status:?}"),
+    );
+
+    // A process that keeps sleeping while the others fault: it must be unaffected.
+    let survivor = process::spawn("survivor", process::INIT_ELF, other, SLEEP, 0).ok();
+
+    let a = process::spawn("iso-a", process::INIT_ELF, other, ISOLATION, 0).ok();
+    let b = process::spawn("iso-b", process::INIT_ELF, other, ISOLATION, 0).ok();
+    let (sa, sb) = (
+        a.and_then(|p| process::wait(p, 5000)),
+        b.and_then(|p| process::wait(p, 5000)),
+    );
+    r.check(
+        "user-isolation",
+        sa == Some(Status::Exited(0)) && sb == Some(Status::Exited(0)),
+        format_args!(
+            "two processes, same virtual address, 200 yields each on cpu{other}: {sa:?} / {sb:?}"
+        ),
+    );
+
+    let unmapped = kcore::mm::USER_BASE + 0x4000_0000;
+    let s = run_user("fault-unmapped", other, FAULT_UNMAPPED, unmapped);
+    r.check(
+        "user-fault-unmapped",
+        matches!(s, Some(Status::Killed { class: EC_DABT_LOWER, far, .. }) if far == unmapped),
+        format_args!("load from unmapped {unmapped:#x}: {s:?}"),
+    );
+
+    let canary = &KERNEL_CANARY as *const AtomicU64 as u64;
+    let s = run_user("fault-kwrite", other, FAULT_KERNEL_WRITE, canary);
+    let intact = KERNEL_CANARY.load(Ordering::Relaxed) == 0x5afe_5afe_5afe_5afe;
+    r.check(
+        "user-fault-kernel-write",
+        matches!(s, Some(Status::Killed { class: EC_DABT_LOWER, far, .. }) if far == canary)
+            && intact,
+        format_args!("store to kernel {canary:#x}: {s:?}; kernel value intact {intact}"),
+    );
+
+    let s = run_user("efault", other, SYSCALL_KERNEL_POINTER, canary);
+    r.check(
+        "user-efault",
+        s == Some(Status::Exited(0)),
+        format_args!("write() given a kernel pointer returned EFAULT (exit {s:?})"),
+    );
+
+    let s = run_user("privileged", other, PRIVILEGED_INSTRUCTION, 0);
+    r.check(
+        "user-privileged",
+        matches!(
+            s,
+            Some(Status::Killed {
+                class: EC_SYSREG_TRAP,
+                ..
+            })
+        ),
+        format_args!("MSR DAIFSet at EL0: {s:?}"),
+    );
+
+    // A process that never enters the kernel is still preempted (IRQ from EL0) and can be
+    // killed: the kill lands on its next return to EL0.
+    let spinner = process::spawn("spin", process::INIT_ELF, other, SPIN, 0).ok();
+    sched::sleep_ms(50);
+    let running = spinner.and_then(process::status) == Some(Status::Running);
+    let killed = spinner.is_some_and(process::kill);
+    let s = spinner.and_then(|p| process::wait(p, 2000));
+    r.check(
+        "user-preempt-kill",
+        running
+            && killed
+            && matches!(
+                s,
+                Some(Status::Killed {
+                    reason: "killed",
+                    ..
+                })
+            ),
+        format_args!("spinning EL0 process ran 50 ms alongside others, then kill(): {s:?}"),
+    );
+
+    let s = survivor.and_then(|p| process::wait(p, 5000));
+    r.check(
+        "user-survivor",
+        s == Some(Status::Exited(0)),
+        format_args!("process sleeping through the faults above finished normally: {s:?}"),
+    );
+
+    // Every address space (pages, tables, root, ASID) and kernel stack is returned.
+    let back = wait_until(3000, || kcore::mm::frame_stats().0 == frames_before);
+    let (frames_after, _) = kcore::mm::frame_stats();
+    r.check(
+        "user-cleanup",
+        back,
+        format_args!("free frames {frames_before} -> {frames_after} after 9 processes"),
     );
 }
