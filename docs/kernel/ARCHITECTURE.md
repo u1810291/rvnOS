@@ -1,6 +1,6 @@
 # Kernel architecture
 
-Status: milestones K0–K5 implemented and passing in QEMU, TCG and HVF (2026-12-20). Everything described as
+Status: milestones K0–K6 implemented and passing in QEMU, TCG and HVF (2026-12-20). Everything described as
 "planned" is design, not code. Hardware facts cite the Track 1/Track 2 reports
 (`docs/reports/`); evidence classes A–H as there.
 
@@ -22,12 +22,13 @@ stay narrow, so a driver can move into its own address space once the IOMMUs are
   safe Rust │ drivers (forbid(unsafe_code)): pl011 · samsung-uart · gic-v3 │
             │   · amba · pl031 · pl061 · virtio-mmio                       │
             │ fdt · hal · mm (plan, allocators, page tables) · devgraph    │
-            │ sched (scheduler policy)                                     │
+            │ sched (scheduler policy) · elf (load plans)                  │
             ├──────────────────────────────────────────────────────────────┤
   unsafe    │ kcore: entry.s, vectors.s, sysregs, exceptions, PSCI, timer, │
   (audited) │        GIC CPU iface, BootCell/IrqCell, MMIO claim registry, │
             │        mm glue (tables, MMU on, D-cache, frames, allocator), │
-            │        SMP bring-up, thread contexts and context switch      │
+            │        SMP bring-up, thread contexts and context switch,     │
+            │        address spaces, EL0 entry, checked user copies        │
             │ mmio:  Io trait, MmioRegion (ldr/str asm), MockIo (host)     │
             └──────────────────────────────────────────────────────────────┘
 ```
@@ -150,6 +151,49 @@ on it plus IOMMU mappings (K8).
   another CPU sends SGI 2, which preempts that CPU's current thread when the woken thread
   should run first.
 
+## 3c. User space (K6, implemented)
+
+```
+ VA 0 ─────────── 512 GiB ────────────────── 1 TiB
+ │ level-0 entry 0       │ level-0 entry 1          │
+ │ kernel identity map   │ user program, stack      │
+ │ (shared by every      │ (per process, ASID-      │
+ │  address space,       │  tagged, PXN, W^X)       │
+ │  EL1-only, global)    │                          │
+```
+
+- **Address spaces and switching.**
+  - A process's address space is a root table whose entry 0 points at the kernel's level-1
+    table, plus private tables and pages for its user region.
+  - Threads hold their address space by `Arc`. The context switch loads TTBR0 (root plus
+    ASID) when it differs; kernel entries are global, so no flush is needed.
+  - Teardown broadcasts `TLBI ASIDE1IS` before anything is reused.
+- **Kernel/user boundary.**
+  - EL0 enters the kernel only through exceptions. `SVC` is a syscall (number in x8, args in
+    x0–x2, result in x0).
+  - Every other synchronous EL0 exception kills only the faulting process.
+  - IRQs from EL0 preempt like any other. A pending kill is applied just before returning to
+    EL0.
+  - The trap frame saves `SP_EL0`, because user threads can be preempted mid-instruction
+    stream.
+- **User pointers** are never dereferenced. `copy_from_user`/`copy_to_user` use
+  `LDTRB`/`STTRB`, which are checked with EL0 permissions, with a fault fix-up. A kernel or
+  unmapped pointer therefore yields `EFAULT` instead of a kernel fault or an information
+  leak.
+- **Loading.**
+  - The safe `elf` crate validates a program and produces a load plan.
+  - `process.rs` maps the segments with W^X permissions, copies the file bytes through the
+    kernel's view of the frames, applies RELATIVE relocations, and maps a stack under a guard
+    region.
+  - User programs live in the separate `user/` workspace and are embedded by
+    `kernel/build.rs`.
+- **Planned:**
+  - a high-half kernel in TTBR1 with user tables that do not map it (KPTI-style);
+  - PAN;
+  - multiple threads per process;
+  - FP/SIMD context for user code;
+  - a file system and `exec` instead of embedded programs.
+
 ## 4. Hardware abstraction and drivers
 
 - **`mmio::Io`.** Bounds- and alignment-checked 32/64-bit register access. A bad offset
@@ -219,7 +263,7 @@ which is blocked by the DECON trigger (Track 1); the proper fix is a DPU driver 
 | Device graph | ✅ QEMU graph live (fault isolation, SPI path, power key); raven graph host-tested incl. the CMU ⇄ sysreg cycle | Drivers for CMU, pinctrl, USI (V5) to replace "left as firmware configured it" |
 | SMP (PSCI CPU_ON, per-CPU GIC frames, SGIs, spinlocks) | ✅ 4 CPUs, EL1 and EL2 entry, TCG and HVF; Aff1-numbered (GS101) SGI encoding host-tested | GS101 PSCI behaviour ("non compliant" report, Q6-22); 8 heterogeneous cores |
 | Scheduler (preemptive kernel threads, sleep/wake) | ✅ 4 CPUs, TCG and HVF; 1,000,000 cross-CPU wake-ups, none lost | Timer and IPI latency on GS101; big.LITTLE placement policy |
-| Syscalls, user space | QEMU first (K6) | Cache/TLB behaviour only; mostly portable |
+| User space (EL0, address spaces, syscalls, ELF loading) | ✅ 4 CPUs, TCG and HVF; faults isolated; all memory returned | Speculative-execution exposure of the shared kernel mapping on A55/A76/X1 (check Arm's list); ASID/TLB behaviour on silicon |
 | Block, display, input | virtio-blk/gpu/input in QEMU (K7) | UFS (+ S2MPU state, E4), DECON/DSIM/S6E3HC3 panel, `sec_ts` touch over SPI11 with the AoC bus mux (E6) |
 | Power, thermal | — | ACPM IPC client (closed firmware) |
 | Camera | — | Separate track: sensor I²C init sequences are in the closed Lyric HAL (Track 2 §5.1) |

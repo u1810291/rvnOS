@@ -6,8 +6,10 @@ research behind the design is in `docs/reports/` (Track 1, Track 2).
 
 ## Project rules
 
-- `unsafe` is allowed only in `crates/kcore` and `crates/mmio`. Driver and logic crates are
-  `#![forbid(unsafe_code)]`; `kernel` is `#![deny(unsafe_code)]` except its two entry symbols.
+- `unsafe` is allowed only in `crates/kcore` and `crates/mmio` (and `user/ulib`'s `svc`).
+  Driver and logic crates are `#![forbid(unsafe_code)]`; `kernel` is `#![deny(unsafe_code)]`
+  except its two entry symbols.
+- The kernel never dereferences user pointers: use `kcore::user::copy_*_user`.
 - No hard-coded board addresses: discover hardware from the device tree.
 - Every hardware fact needs a source (spec, datasheet, or code at a pinned revision); mark
   unverified facts as such. Never invent measurements: run them (`scripts/test-qemu.sh`).

@@ -281,11 +281,71 @@ passes; numbers are recorded, never estimated.
   - **Priority inheritance and real-time classes.**
   - **Per-thread CPU time from the counter** rather than whole ticks.
 
+### K6: user space ✅
+- **Delivered:**
+  - **Address spaces (`kcore::mm::AddressSpace`):**
+    - user mappings in 512 GiB–1 TiB (level-0 entry 1);
+    - the kernel identity map shared from level-0 entry 0, EL1-only and global;
+    - 8-bit ASIDs, with `TTBR0` loaded on context switch and no TLB flush;
+    - on teardown, `TLBI ASIDE1IS` before frames and the ASID are reused.
+  - **User mappings (`mm`):** EL0-accessible, ASID-tagged, never executable at EL1 (PXN).
+    W^X still holds, and device memory is never mapped to EL0.
+  - **EL0 entry and exceptions:**
+    - `enter_user` clears every register before `ERET`;
+    - the trap frame carries `SP_EL0`;
+    - `SVC` goes to syscalls, any other EL0 exception kills only that process, and IRQs from
+      EL0 preempt as usual;
+    - a hook before every return to EL0 makes `kill()` take effect.
+  - **User memory access.** Only through `copy_from_user` / `copy_to_user`, which use
+    `LDTRB`/`STTRB` (EL0 permission checks) plus a fault fix-up. Bad or kernel pointers return
+    `EFAULT` instead of a kernel fault.
+  - **`elf` crate (safe):** load plans for static and PIE AArch64 executables with RELATIVE
+    relocations. Rejects W+X segments, shared pages, entry points outside code, out-of-image
+    relocations and oversized images; fuzzed.
+  - **Processes (`kernel/src/process.rs`):**
+    - ELF loading into a fresh address space, with a 64 KiB stack under an unmapped guard;
+    - one kernel thread per process;
+    - syscalls `exit`, `write`, `yield`, `sleep_ms`, `getpid`;
+    - the `ps` shell command.
+  - **User programs.** The `user/` workspace (`ulib` runtime, `init`) is built by
+    `kernel/build.rs` and embedded in the kernel image. `init` starts at boot.
+- **Acceptance (met 2026-12-20).** A normal boot prints `[pid 1] hello from user space (EL0)`
+  via the `write` syscall. 34 self-tests pass on 4 CPUs (TCG EL1/EL2 × A55/A76 and HVF), and
+  the full suite passed 3 consecutive times. New tests:
+
+  | Test | What it shows |
+  |---|---|
+  | `user-hello` | an EL0 program prints through a syscall and exits 0 |
+  | `user-isolation` | two processes use the same virtual address on one CPU, through 200 yields each, without interference |
+  | `user-fault-unmapped` | a load from an unmapped address kills that process with a data abort at that exact FAR |
+  | `user-fault-kernel-write` | a store to a kernel address is killed at that FAR, and the kernel canary is unchanged |
+  | `user-efault` | `write()` given a kernel pointer returns `EFAULT`; the kernel never prints its own memory |
+  | `user-privileged` | `MSR DAIFSet` at EL0 traps (EC 0x18) and the process is killed |
+  | `user-preempt-kill` | a process spinning at EL0 is preempted (IRQs from EL0) and `kill()` ends it |
+  | `user-survivor` | a process sleeping through all the faults above finishes normally |
+  | `user-cleanup` | after 9 processes, every page, table and ASID is returned (free frames identical) |
+- **Fixed on the way:**
+  - The `timer-irq` and `smp-ipi` tests had measurement races that preemption (K5) and host
+    load exposed: the tick count and counter were read separately, and the per-ping deadline
+    was 10 ms. The tests are fixed; the kernel was not at fault.
+  - Exception class 0x18 now has a name, and FAR is reported only where the architecture
+    defines it.
+- **Known limits and next steps:**
+  - **Kernel mapped in every address space.** It is EL1-only, but with no KPTI-style
+    separation. Whether GS101's cores are affected by speculative-access issues against this
+    layout must be checked against Arm's published vulnerability list before relying on it.
+    A high-half kernel in TTBR1, with user tables that do not map it, remains the planned
+    end state.
+  - **PAN** (Privileged Access Never) is not enabled yet. User copies already use unprivileged
+    instructions, so enabling it is mostly a guard against kernel bugs.
+  - **One thread per process.** No `fork`/`exec` or file system yet; programs are embedded.
+  - **No user FP/SIMD.** User code is built soft-float, like the kernel. Adding FP context
+    switching is required before ordinary applications.
+
 ## Next, in QEMU
 
 | # | Milestone | Acceptance criteria |
 |---|---|---|
-| K6 | **User space.** EL0, TTBR0 address spaces, syscall ABI (SVC), ELF loader, init process. | A user ELF prints via a syscall; a user fault kills only that process. |
 | K7 | **QEMU devices.** virtio-blk, virtio-gpu, virtio-input (driver crates, safe, MockIo-tested). | First frame on virtio-gpu; input events reach user space; timeline adds `first-frame`. Metrics M2–M4 measured in QEMU (regressions only, never compared with the Pixel). |
 
 ## Pixel 6 Pro track
