@@ -208,7 +208,9 @@ pub fn ping(cpu: usize, rounds: usize) -> Option<Vec<u64>> {
         return None;
     }
     let affinity = cpus()[cpu].affinity;
-    let limit = kcore::timer::frequency() / 100; // 10 ms per round
+    // 1 s per round: generous on purpose. Under emulation each vCPU is a host thread that a
+    // loaded host may not run for many milliseconds; a lost IPI still fails.
+    let limit = kcore::timer::frequency();
     let mut samples = Vec::with_capacity(rounds);
     for _ in 0..rounds {
         let seq = PING.fetch_add(1, Ordering::AcqRel) + 1;

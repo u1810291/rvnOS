@@ -116,14 +116,18 @@ fn timer_test(r: &mut Results) {
     const TICKS: u64 = 20;
     let period = crate::tick::period();
     let freq = crate::tick::frequency();
-    let start_ticks = crate::tick::ticks();
-    let start = kcore::timer::counter();
+    // Sample the tick count and the counter together: with preemption, a tick (or a whole
+    // time slice) could otherwise fall between the two reads and skew the measurement.
+    let (start_ticks, start) =
+        kcore::irq::without_interrupts(|| (crate::tick::ticks(), kcore::timer::counter()));
     let give_up = start + 5 * TICKS * period + freq;
     while crate::tick::ticks() < start_ticks + TICKS && kcore::timer::counter() < give_up {
         kcore::cpu::wait_for_interrupt();
     }
-    let elapsed = kcore::timer::counter() - start;
-    let got = crate::tick::ticks() - start_ticks;
+    let (end_ticks, end) =
+        kcore::irq::without_interrupts(|| (crate::tick::ticks(), kcore::timer::counter()));
+    let elapsed = end - start;
+    let got = end_ticks - start_ticks;
     // The first tick may land anywhere in the current period, so the floor is TICKS - 1.
     let ok = got >= TICKS && elapsed >= (TICKS - 1) * period && elapsed <= 3 * TICKS * period;
     r.check(
