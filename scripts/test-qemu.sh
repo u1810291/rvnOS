@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# QEMU acceptance matrix and boot-time baseline (milestones K1-K4).
+# QEMU acceptance matrix and boot-time baseline (milestones K1-K5).
 #
 # For each configuration (entry EL x CPU model) boots REPEAT times with "selftest poweroff"
 # and requires: QEMU exits 0 (PSCI SYSTEM_OFF), "SELFTEST: PASS", no panic. Then checks the
@@ -89,10 +89,12 @@ scripts/qemu.sh --append "selftest poweroff" --timeout 30 -- -device virtio-rng-
 check "virtio-mmio identification (virtio-rng -> entropy device)" \
   '[[ $status -eq 0 ]] && grep -q "virtio     : .* entropy device (ID 4)" "$log" && grep -q "6 bound" "$log" && grep -q "SELFTEST: PASS" "$log"'
 
-# SPI interrupt path end to end: PL031 alarm (SPI) -> GIC distributor -> handler.
+# SPI interrupt path end to end: PL031 alarm (SPI) -> GIC distributor -> handler; the same
+# slow run does the 1,000,000-round lost-wake-up test (K5 acceptance).
 log="$OUT/rtc-alarm.log"; status=0
-scripts/qemu.sh --append "selftest selftest.slow poweroff" --timeout 30 </dev/null >"$log" 2>&1 || status=$?
+scripts/qemu.sh --smp 4 --append "selftest selftest.slow poweroff" --timeout 180 </dev/null >"$log" 2>&1 || status=$?
 check "rtc alarm interrupt (SPI)" '[[ $status -eq 0 ]] && grep -q "TEST rtc-alarm-irq: PASS" "$log" && grep -q "SELFTEST: PASS" "$log"'
+check "no lost wake-ups across 1,000,000 cross-CPU park/unpark hand-offs" '[[ $status -eq 0 ]] && grep -q "TEST sched-wakeup: PASS (1000000 park/unpark hand-offs .*none lost" "$log"'
 
 # Power button: QEMU system_powerdown pulses PL061 GPIO 3 -> gpio-keys -> orderly power-off.
 log="$OUT/power-key.log"; status=0
