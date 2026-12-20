@@ -1,0 +1,18 @@
+[package]
+name = "amba"
+description = "AMBA PrimeCell peripheral/cell ID check"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+mmio.workspace = true
+
+[features]
+mock = ["mmio/mock"]
+
+[dev-dependencies]
+mmio = { workspace = true, features = ["mock"] }
+
+[lints]
+workspace = true

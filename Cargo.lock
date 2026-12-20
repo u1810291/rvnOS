@@ -3,6 +3,13 @@
 version = 4
 
 [[package]]
+name = "amba"
+version = "0.1.0"
+dependencies = [
+ "mmio",
+]
+
+[[package]]
 name = "devgraph"
 version = "0.1.0"
 dependencies = [
