@@ -35,3 +35,11 @@ dependencies = [
  "hal",
  "mmio",
 ]
+
+[[package]]
+name = "samsung-uart"
+version = "0.1.0"
+dependencies = [
+ "hal",
+ "mmio",
+]

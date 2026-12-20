@@ -1,0 +1,16 @@
+[package]
+name = "samsung-uart"
+description = "Samsung Exynos-family UART as used by Google GS101 (Pixel 6 Pro console)"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+hal.workspace = true
+mmio.workspace = true
+
+[dev-dependencies]
+mmio = { workspace = true, features = ["mock"] }
+
+[lints]
+workspace = true
