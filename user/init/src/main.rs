@@ -18,6 +18,16 @@ pub const ISOLATION: u64 = 4;
 pub const SPIN: u64 = 5;
 pub const PRIVILEGED_INSTRUCTION: u64 = 6;
 pub const SLEEP: u64 = 7;
+/// Boot mode: greet, then, if there is a display and an input device, show each key press
+/// on screen until killed.
+pub const SESSION: u64 = 8;
+
+/// Session colours (`0x00RRGGBB`), checked by scripts/test-qemu.sh in a screenshot.
+const STATUS_BAR: u32 = 0x0030_50a0;
+const KEY_COLOURS: [u32; 8] = [
+    0x00e0_4040, 0x0040_c040, 0x0040_80e0, 0x00e0_c040, 0x00c0_40c0, 0x0040_c0c0, 0x00f0_f0f0,
+    0x0080_8080,
+];
 
 /// Each process has its own copy at the same virtual address.
 static MARK: AtomicU64 = AtomicU64::new(0);
@@ -72,6 +82,44 @@ fn main(mode: u64, aux: u64) -> i64 {
             }
             0
         }
+        SESSION => {
+            println!("[pid {pid}] hello from user space (EL0)");
+            session(pid)
+        }
         _ => 2,
+    }
+}
+
+/// Draws a status bar, then answers every key press with a coloured square in the middle of
+/// the screen (colour from the key code). Returns only if a device is missing.
+fn session(pid: u64) -> i64 {
+    let (Some((w, h)), true) = (sys::display_info(), sys::has_input()) else {
+        return 0;
+    };
+    if sys::fill_rect(0, 0, w, h / 20, STATUS_BAR) < 0 {
+        return 1;
+    }
+    println!("[pid {pid}] display {w}x{h}; waiting for input");
+    let side = h / 4;
+    let mut events = [sys::InputEvent::default(); 16];
+    loop {
+        let n = sys::read_input(&mut events);
+        if n < 0 {
+            return 1;
+        }
+        for e in events.iter().take(n as usize) {
+            if e.kind != sys::EV_KEY {
+                continue;
+            }
+            match e.value {
+                1 => {
+                    let colour = KEY_COLOURS[usize::from(e.code) % KEY_COLOURS.len()];
+                    sys::fill_rect(w / 2 - side / 2, h / 2 - side / 2, side, side, colour);
+                    println!("[pid {pid}] key {} pressed", e.code);
+                }
+                0 => println!("[pid {pid}] key {} released", e.code),
+                _ => {}
+            }
+        }
     }
 }
