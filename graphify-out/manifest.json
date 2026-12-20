@@ -1,0 +1,572 @@
+{
+  "Cargo.toml": {
+    "mtime": 1797776914.5794976,
+    "seen": 1797777026.4615512,
+    "ast_hash": "4c3e8c55559da6442edecd72c4feea38",
+    "semantic_hash": "4c3e8c55559da6442edecd72c4feea38"
+  },
+  "crates/devgraph/Cargo.toml": {
+    "mtime": 1797762977.263825,
+    "seen": 1797777026.461555,
+    "ast_hash": "bb0c580ad125835991c0eb950f355b5f",
+    "semantic_hash": "bb0c580ad125835991c0eb950f355b5f"
+  },
+  "crates/devgraph/src/dt.rs": {
+    "mtime": 1797763288.976661,
+    "seen": 1797777026.461556,
+    "ast_hash": "972d32beefc645e2a0206076feb42baa",
+    "semantic_hash": "972d32beefc645e2a0206076feb42baa"
+  },
+  "crates/devgraph/src/engine.rs": {
+    "mtime": 1797763288.977869,
+    "seen": 1797777026.461557,
+    "ast_hash": "a4f0160b083e9c47bb22b7ba17fb4abd",
+    "semantic_hash": "a4f0160b083e9c47bb22b7ba17fb4abd"
+  },
+  "crates/devgraph/src/lib.rs": {
+    "mtime": 1797762977.33298,
+    "seen": 1797777026.461558,
+    "ast_hash": "1a1408255687a5611f976cee6ef9cc1e",
+    "semantic_hash": "1a1408255687a5611f976cee6ef9cc1e"
+  },
+  "crates/devgraph/tests/dt_fixtures.rs": {
+    "mtime": 1797763288.9812696,
+    "seen": 1797777026.461559,
+    "ast_hash": "1c10b572a8777e52d9e519d3239d72d2",
+    "semantic_hash": "1c10b572a8777e52d9e519d3239d72d2"
+  },
+  "crates/devgraph/tests/engine.rs": {
+    "mtime": 1797763288.983145,
+    "seen": 1797777026.461559,
+    "ast_hash": "e832069a5a88ac7f66a8532b53d288ae",
+    "semantic_hash": "e832069a5a88ac7f66a8532b53d288ae"
+  },
+  "crates/drivers/amba/Cargo.toml": {
+    "mtime": 1797763130.9399567,
+    "seen": 1797777026.46156,
+    "ast_hash": "8363c0127e804f642271a16c6229bcbb",
+    "semantic_hash": "8363c0127e804f642271a16c6229bcbb"
+  },
+  "crates/drivers/amba/src/lib.rs": {
+    "mtime": 1797763288.9841726,
+    "seen": 1797777026.4615612,
+    "ast_hash": "cb26eb7b7ac4a861c3397087a8ab3a24",
+    "semantic_hash": "cb26eb7b7ac4a861c3397087a8ab3a24"
+  },
+  "crates/drivers/gic-v3/Cargo.toml": {
+    "mtime": 1797755756.0611355,
+    "seen": 1797777026.4615612,
+    "ast_hash": "d5ef07e5390345eaf4f4676d71cdd286",
+    "semantic_hash": "d5ef07e5390345eaf4f4676d71cdd286"
+  },
+  "crates/drivers/gic-v3/src/lib.rs": {
+    "mtime": 1797764693.4265497,
+    "seen": 1797777026.4615622,
+    "ast_hash": "0e88128c5ae98c27174ee30dc75c935b",
+    "semantic_hash": "0e88128c5ae98c27174ee30dc75c935b"
+  },
+  "crates/drivers/pl011/Cargo.toml": {
+    "mtime": 1797755756.0535812,
+    "seen": 1797777026.4615629,
+    "ast_hash": "f5404043778480f7c132887689a95971",
+    "semantic_hash": "f5404043778480f7c132887689a95971"
+  },
+  "crates/drivers/pl011/src/lib.rs": {
+    "mtime": 1797757235.7562394,
+    "seen": 1797777026.4615629,
+    "ast_hash": "9701cc3c43dcc218b26c41a64824265f",
+    "semantic_hash": "9701cc3c43dcc218b26c41a64824265f"
+  },
+  "crates/drivers/pl031/Cargo.toml": {
+    "mtime": 1797764050.6828685,
+    "seen": 1797777026.4615638,
+    "ast_hash": "210af51a58cdaf55f200ea9b0dd0346e",
+    "semantic_hash": "210af51a58cdaf55f200ea9b0dd0346e"
+  },
+  "crates/drivers/pl031/src/lib.rs": {
+    "mtime": 1797763288.990511,
+    "seen": 1797777026.461565,
+    "ast_hash": "cc25f47f91fc2ee523d391dbe6896e22",
+    "semantic_hash": "cc25f47f91fc2ee523d391dbe6896e22"
+  },
+  "crates/drivers/pl061/Cargo.toml": {
+    "mtime": 1797764050.6869664,
+    "seen": 1797777026.461565,
+    "ast_hash": "bc8a63397398ac707c94cf53d7a54a44",
+    "semantic_hash": "bc8a63397398ac707c94cf53d7a54a44"
+  },
+  "crates/drivers/pl061/src/lib.rs": {
+    "mtime": 1797763130.950059,
+    "seen": 1797777026.461566,
+    "ast_hash": "6fde41e6dea2f87fada4ab4ef1f97ff6",
+    "semantic_hash": "6fde41e6dea2f87fada4ab4ef1f97ff6"
+  },
+  "crates/drivers/samsung-uart/Cargo.toml": {
+    "mtime": 1797755756.0575137,
+    "seen": 1797777026.461567,
+    "ast_hash": "118dd258cf1ee6584cd73e9467ac2e71",
+    "semantic_hash": "118dd258cf1ee6584cd73e9467ac2e71"
+  },
+  "crates/drivers/samsung-uart/src/lib.rs": {
+    "mtime": 1797757235.7584035,
+    "seen": 1797777026.461567,
+    "ast_hash": "56b51c5d9efabbe89a62f88992eaade0",
+    "semantic_hash": "56b51c5d9efabbe89a62f88992eaade0"
+  },
+  "crates/drivers/virtio-mmio/Cargo.toml": {
+    "mtime": 1797763130.9324632,
+    "seen": 1797777026.461568,
+    "ast_hash": "721ed5329c2a09504cf0579cceff9555",
+    "semantic_hash": "721ed5329c2a09504cf0579cceff9555"
+  },
+  "crates/drivers/virtio-mmio/src/lib.rs": {
+    "mtime": 1797763288.9931333,
+    "seen": 1797777026.461569,
+    "ast_hash": "50a6047abfb7a0099c35bc28e0390cc5",
+    "semantic_hash": "50a6047abfb7a0099c35bc28e0390cc5"
+  },
+  "crates/fdt/Cargo.toml": {
+    "mtime": 1797754155.410844,
+    "seen": 1797777026.461569,
+    "ast_hash": "4168343c356cd6bd198cb5f259ae328d",
+    "semantic_hash": "4168343c356cd6bd198cb5f259ae328d"
+  },
+  "crates/fdt/src/lib.rs": {
+    "mtime": 1797764693.4367802,
+    "seen": 1797777026.46157,
+    "ast_hash": "4fe9fe1b86dab273fc1f9e5e16ac74ad",
+    "semantic_hash": "4fe9fe1b86dab273fc1f9e5e16ac74ad"
+  },
+  "crates/fdt/tests/fixtures.rs": {
+    "mtime": 1797764693.439993,
+    "seen": 1797777026.461571,
+    "ast_hash": "2213238749f6b3bca8c51ac47d5a4c2f",
+    "semantic_hash": "2213238749f6b3bca8c51ac47d5a4c2f"
+  },
+  "crates/fdt/tests/robustness.rs": {
+    "mtime": 1797762892.0181952,
+    "seen": 1797777026.461571,
+    "ast_hash": "32df5d970bda0169b0f0802abb2c5c70",
+    "semantic_hash": "32df5d970bda0169b0f0802abb2c5c70"
+  },
+  "crates/hal/Cargo.toml": {
+    "mtime": 1797754155.4026327,
+    "seen": 1797777026.4615722,
+    "ast_hash": "65f48e74f82c62f9951e9911b10ba303",
+    "semantic_hash": "65f48e74f82c62f9951e9911b10ba303"
+  },
+  "crates/hal/src/lib.rs": {
+    "mtime": 1797754155.4066083,
+    "seen": 1797777026.4615722,
+    "ast_hash": "82c98e3c830353c02597622258a531ad",
+    "semantic_hash": "82c98e3c830353c02597622258a531ad"
+  },
+  "crates/kcore/Cargo.toml": {
+    "mtime": 1797762136.2161748,
+    "seen": 1797777026.4615731,
+    "ast_hash": "c81e9966bdb6615b1e9d128e7a85f1d9",
+    "semantic_hash": "c81e9966bdb6615b1e9d128e7a85f1d9"
+  },
+  "crates/kcore/src/boot.rs": {
+    "mtime": 1797757235.6307611,
+    "seen": 1797777026.4615738,
+    "ast_hash": "7208179bd126696230a501b99dea403a",
+    "semantic_hash": "7208179bd126696230a501b99dea403a"
+  },
+  "crates/kcore/src/cpu.rs": {
+    "mtime": 1797764404.7833726,
+    "seen": 1797777026.4615738,
+    "ast_hash": "c7b499f738427d725b4391019816caf8",
+    "semantic_hash": "c7b499f738427d725b4391019816caf8"
+  },
+  "crates/kcore/src/exception.rs": {
+    "mtime": 1797757235.7720797,
+    "seen": 1797777026.4615748,
+    "ast_hash": "df03ab25495e177429a9d12a6bf0f576",
+    "semantic_hash": "df03ab25495e177429a9d12a6bf0f576"
+  },
+  "crates/kcore/src/gic_cpu.rs": {
+    "mtime": 1797764452.2488801,
+    "seen": 1797777026.461576,
+    "ast_hash": "18eaf23a78770b63e66a02a9d003840d",
+    "semantic_hash": "18eaf23a78770b63e66a02a9d003840d"
+  },
+  "crates/kcore/src/irq.rs": {
+    "mtime": 1797755926.5048652,
+    "seen": 1797777026.461576,
+    "ast_hash": "ed624ef5e7439ec667fa80e270602301",
+    "semantic_hash": "ed624ef5e7439ec667fa80e270602301"
+  },
+  "crates/kcore/src/lib.rs": {
+    "mtime": 1797776914.5800087,
+    "seen": 1797777026.461577,
+    "ast_hash": "ecc536196087b47df2fd932d76fbd01a",
+    "semantic_hash": "ecc536196087b47df2fd932d76fbd01a"
+  },
+  "crates/kcore/src/mm.rs": {
+    "mtime": 1797764452.246491,
+    "seen": 1797777026.461578,
+    "ast_hash": "23eab96964649b2b5dc7572c4d2c7e95",
+    "semantic_hash": "23eab96964649b2b5dc7572c4d2c7e95"
+  },
+  "crates/kcore/src/psci.rs": {
+    "mtime": 1797764404.7836204,
+    "seen": 1797777026.461578,
+    "ast_hash": "043bfde6a80640f3bea2fca1ab26223c",
+    "semantic_hash": "043bfde6a80640f3bea2fca1ab26223c"
+  },
+  "crates/kcore/src/resources.rs": {
+    "mtime": 1797763249.000261,
+    "seen": 1797777026.461579,
+    "ast_hash": "78dd12c245d43c278b3d3c7af68bb291",
+    "semantic_hash": "78dd12c245d43c278b3d3c7af68bb291"
+  },
+  "crates/kcore/src/smp.rs": {
+    "mtime": 1797764693.4524372,
+    "seen": 1797777026.46158,
+    "ast_hash": "93b636b6e7dc752fd290c58f2fc899f5",
+    "semantic_hash": "93b636b6e7dc752fd290c58f2fc899f5"
+  },
+  "crates/kcore/src/sync.rs": {
+    "mtime": 1797764693.4531147,
+    "seen": 1797777026.46158,
+    "ast_hash": "55c9d4e08d3056e2f011c485726fd173",
+    "semantic_hash": "55c9d4e08d3056e2f011c485726fd173"
+  },
+  "crates/kcore/src/timer.rs": {
+    "mtime": 1797755926.5120258,
+    "seen": 1797777026.461581,
+    "ast_hash": "c4e4225b9a1225c050e7f06c12322b98",
+    "semantic_hash": "c4e4225b9a1225c050e7f06c12322b98"
+  },
+  "crates/mm/Cargo.toml": {
+    "mtime": 1797761936.0635502,
+    "seen": 1797777026.461581,
+    "ast_hash": "b5600dd840dc804fe073278c239be83f",
+    "semantic_hash": "b5600dd840dc804fe073278c239be83f"
+  },
+  "crates/mm/src/bitmap.rs": {
+    "mtime": 1797762293.8747995,
+    "seen": 1797777026.4615822,
+    "ast_hash": "b29bac0119698831455536fb8f963a4e",
+    "semantic_hash": "b29bac0119698831455536fb8f963a4e"
+  },
+  "crates/mm/src/heap.rs": {
+    "mtime": 1797762327.053703,
+    "seen": 1797777026.4615831,
+    "ast_hash": "7e47bc61f9d935f0b1dfaa4e57507c51",
+    "semantic_hash": "7e47bc61f9d935f0b1dfaa4e57507c51"
+  },
+  "crates/mm/src/lib.rs": {
+    "mtime": 1797762454.923899,
+    "seen": 1797777026.4615839,
+    "ast_hash": "9c1493466c9323fb760a69373baa2977",
+    "semantic_hash": "9c1493466c9323fb760a69373baa2977"
+  },
+  "crates/mm/src/paging.rs": {
+    "mtime": 1797762327.0535562,
+    "seen": 1797777026.4615839,
+    "ast_hash": "a70ba10ccfc742d9942f9e1aa3a60fc8",
+    "semantic_hash": "a70ba10ccfc742d9942f9e1aa3a60fc8"
+  },
+  "crates/mm/src/plan.rs": {
+    "mtime": 1797762293.8770316,
+    "seen": 1797777026.4615848,
+    "ast_hash": "8b5009fcf3b43d7e837578b27d6a66d4",
+    "semantic_hash": "8b5009fcf3b43d7e837578b27d6a66d4"
+  },
+  "crates/mm/src/range.rs": {
+    "mtime": 1797762293.878119,
+    "seen": 1797777026.461586,
+    "ast_hash": "7cba3dfe23dc3999250ebfb5d8af11ca",
+    "semantic_hash": "7cba3dfe23dc3999250ebfb5d8af11ca"
+  },
+  "crates/mm/src/zones.rs": {
+    "mtime": 1797762455.4322639,
+    "seen": 1797777026.461586,
+    "ast_hash": "57eab275186cdf2f72bed23280db4cff",
+    "semantic_hash": "57eab275186cdf2f72bed23280db4cff"
+  },
+  "crates/mm/tests/plan_fixtures.rs": {
+    "mtime": 1797762293.8791497,
+    "seen": 1797777026.461587,
+    "ast_hash": "d4b4b8a41587c75123a91f6652ea6272",
+    "semantic_hash": "d4b4b8a41587c75123a91f6652ea6272"
+  },
+  "crates/mmio/Cargo.toml": {
+    "mtime": 1797754139.7331262,
+    "seen": 1797777026.461587,
+    "ast_hash": "2b6753c640fd271346fe36ecf71c1eaa",
+    "semantic_hash": "2b6753c640fd271346fe36ecf71c1eaa"
+  },
+  "crates/mmio/src/lib.rs": {
+    "mtime": 1797764693.4629855,
+    "seen": 1797777026.461588,
+    "ast_hash": "7d48b5dfbe9900d2702f1505bf8980ea",
+    "semantic_hash": "7d48b5dfbe9900d2702f1505bf8980ea"
+  },
+  "crates/mmio/src/mock.rs": {
+    "mtime": 1797757235.778486,
+    "seen": 1797777026.461589,
+    "ast_hash": "d705f9cc9d9c6ebaebd80c846d2c2953",
+    "semantic_hash": "d705f9cc9d9c6ebaebd80c846d2c2953"
+  },
+  "kernel/Cargo.toml": {
+    "mtime": 1797763248.9999225,
+    "seen": 1797777026.461589,
+    "ast_hash": "f7e9df9059ef1bd9cd277dcd9b0cd0e9",
+    "semantic_hash": "f7e9df9059ef1bd9cd277dcd9b0cd0e9"
+  },
+  "kernel/build.rs": {
+    "mtime": 1797755936.9705477,
+    "seen": 1797777026.46159,
+    "ast_hash": "a7b09f6be9b151e5c4de62fc9468cdd9",
+    "semantic_hash": "a7b09f6be9b151e5c4de62fc9468cdd9"
+  },
+  "kernel/src/cmdline.rs": {
+    "mtime": 1797763289.0256345,
+    "seen": 1797777026.461591,
+    "ast_hash": "e82873960650488fd69bd46e40033a6e",
+    "semantic_hash": "e82873960650488fd69bd46e40033a6e"
+  },
+  "kernel/src/console.rs": {
+    "mtime": 1797764521.2118032,
+    "seen": 1797777026.461591,
+    "ast_hash": "f95460e3e790a055679061ea4fe206f0",
+    "semantic_hash": "f95460e3e790a055679061ea4fe206f0"
+  },
+  "kernel/src/devices.rs": {
+    "mtime": 1797763849.944706,
+    "seen": 1797777026.461592,
+    "ast_hash": "e6d453b9cfd76f42617fdb031c597252",
+    "semantic_hash": "e6d453b9cfd76f42617fdb031c597252"
+  },
+  "kernel/src/gpio.rs": {
+    "mtime": 1797763289.0278392,
+    "seen": 1797777026.461592,
+    "ast_hash": "5f44ac5d7a55f8cf2ae4cfcbb6408dcc",
+    "semantic_hash": "5f44ac5d7a55f8cf2ae4cfcbb6408dcc"
+  },
+  "kernel/src/interrupts.rs": {
+    "mtime": 1797764693.4730175,
+    "seen": 1797777026.4615932,
+    "ast_hash": "e4380c74b8095b4a9028976bda878ca0",
+    "semantic_hash": "e4380c74b8095b4a9028976bda878ca0"
+  },
+  "kernel/src/main.rs": {
+    "mtime": 1797764553.552441,
+    "seen": 1797777026.461594,
+    "ast_hash": "e8549b0583b4616b533bdcc476f6feef",
+    "semantic_hash": "e8549b0583b4616b533bdcc476f6feef"
+  },
+  "kernel/src/memory.rs": {
+    "mtime": 1797762293.8889148,
+    "seen": 1797777026.461594,
+    "ast_hash": "a10f9a68fb807a7401614c06a5becb7b",
+    "semantic_hash": "a10f9a68fb807a7401614c06a5becb7b"
+  },
+  "kernel/src/power.rs": {
+    "mtime": 1797764553.5519373,
+    "seen": 1797777026.4615948,
+    "ast_hash": "3c8fc04245ecd0764b16089a00e21670",
+    "semantic_hash": "3c8fc04245ecd0764b16089a00e21670"
+  },
+  "kernel/src/rtc.rs": {
+    "mtime": 1797763289.029981,
+    "seen": 1797777026.4615948,
+    "ast_hash": "5b30b22cfb347a6095ac715e681abe90",
+    "semantic_hash": "5b30b22cfb347a6095ac715e681abe90"
+  },
+  "kernel/src/selftest.rs": {
+    "mtime": 1797764911.7097042,
+    "seen": 1797777026.461596,
+    "ast_hash": "0a0123f00eb71d7aec8a76e2511ee148",
+    "semantic_hash": "0a0123f00eb71d7aec8a76e2511ee148"
+  },
+  "kernel/src/shell.rs": {
+    "mtime": 1797764911.3590875,
+    "seen": 1797777026.461597,
+    "ast_hash": "da77cf9ca8556b7e5c555db957b53e5b",
+    "semantic_hash": "da77cf9ca8556b7e5c555db957b53e5b"
+  },
+  "kernel/src/smp.rs": {
+    "mtime": 1797764693.4796786,
+    "seen": 1797777026.461597,
+    "ast_hash": "63cb54e55267ac11ba32105569252cbf",
+    "semantic_hash": "63cb54e55267ac11ba32105569252cbf"
+  },
+  "kernel/src/tick.rs": {
+    "mtime": 1797764693.480315,
+    "seen": 1797777026.461598,
+    "ast_hash": "5d29bddd3b907bbe77eb2447ff66aebf",
+    "semantic_hash": "5d29bddd3b907bbe77eb2447ff66aebf"
+  },
+  "kernel/src/timeline.rs": {
+    "mtime": 1797757235.7878592,
+    "seen": 1797777026.461598,
+    "ast_hash": "ac30bb2b1d672e68e2a2d3e0ea1fdbef",
+    "semantic_hash": "ac30bb2b1d672e68e2a2d3e0ea1fdbef"
+  },
+  "kernel/src/virtio.rs": {
+    "mtime": 1797763249.0335455,
+    "seen": 1797777026.4615989,
+    "ast_hash": "04bb8773ddad7240389295b611194d36",
+    "semantic_hash": "04bb8773ddad7240389295b611194d36"
+  },
+  "scripts/build.sh": {
+    "mtime": 1797756532.8612623,
+    "seen": 1797777026.4616,
+    "ast_hash": "15cbb02476f51e04f4082dfc10a24e47",
+    "semantic_hash": "15cbb02476f51e04f4082dfc10a24e47"
+  },
+  "scripts/pixel-bootimg.sh": {
+    "mtime": 1797757336.690115,
+    "seen": 1797777026.4616,
+    "ast_hash": "85c1ac32395446d660966b5e2718ca25",
+    "semantic_hash": "85c1ac32395446d660966b5e2718ca25"
+  },
+  "scripts/qemu.sh": {
+    "mtime": 1797764021.5743217,
+    "seen": 1797777026.461601,
+    "ast_hash": "3b0360727e1c8fd9b21b9403599d759b",
+    "semantic_hash": "3b0360727e1c8fd9b21b9403599d759b"
+  },
+  "scripts/test-qemu.sh": {
+    "mtime": 1797764911.3593376,
+    "seen": 1797777026.461602,
+    "ast_hash": "3b4b33a3183235ea9b362753e1bf4c79",
+    "semantic_hash": "3b4b33a3183235ea9b362753e1bf4c79"
+  },
+  "tools/check-image.py": {
+    "mtime": 1797756532.8575819,
+    "seen": 1797777026.461602,
+    "ast_hash": "623e6900dafcf4c843d49a5c245c7c5b",
+    "semantic_hash": "623e6900dafcf4c843d49a5c245c7c5b"
+  },
+  "tools/fixtures/build-raven-dtb.sh": {
+    "mtime": 1797753296.3697774,
+    "seen": 1797777026.4616032,
+    "ast_hash": "8a43076851d10ee2218b579c423f3f08",
+    "semantic_hash": "8a43076851d10ee2218b579c423f3f08"
+  },
+  "README.md": {
+    "mtime": 1797765049.5474877,
+    "seen": 1797777026.461604,
+    "ast_hash": "54912dab9a970d603772b214fa5ecefc",
+    "semantic_hash": "54912dab9a970d603772b214fa5ecefc"
+  },
+  "crates/fdt/tests/fixtures/README.md": {
+    "mtime": 1797776417.9005706,
+    "seen": 1797777026.461604,
+    "ast_hash": "e56bc8d27d89d9d4c037dd47e8707daf",
+    "semantic_hash": "e56bc8d27d89d9d4c037dd47e8707daf"
+  },
+  "docs/MASTER_RESEARCH_PROMPT.md": {
+    "mtime": 1797620078.5436764,
+    "seen": 1797777026.461605,
+    "ast_hash": "6870645e2e9d35cc9ebd03bd4732fa40",
+    "semantic_hash": "6870645e2e9d35cc9ebd03bd4732fa40"
+  },
+  "docs/RESEARCH_TRACK_2_BOOT_DRIVERS.md": {
+    "mtime": 1797750920.3410656,
+    "seen": 1797777026.4616058,
+    "ast_hash": "937fa91dd84c0b41b81f92699ad93c95",
+    "semantic_hash": "937fa91dd84c0b41b81f92699ad93c95"
+  },
+  "docs/kernel/ARCHITECTURE.md": {
+    "mtime": 1797765052.6653242,
+    "seen": 1797777026.461607,
+    "ast_hash": "9ad454771c638027c58ec2d0ddc45411",
+    "semantic_hash": "9ad454771c638027c58ec2d0ddc45411"
+  },
+  "docs/kernel/ROADMAP.md": {
+    "mtime": 1797765049.5469382,
+    "seen": 1797777026.461607,
+    "ast_hash": "1b80a1103d495accd69bd7fe702fab40",
+    "semantic_hash": "1b80a1103d495accd69bd7fe702fab40"
+  },
+  "docs/reports/Rust \u041e\u0421 \u0434\u043b\u044f Pixel 6 Pro.md": {
+    "mtime": 1797623347.2591774,
+    "seen": 1797777026.461608,
+    "ast_hash": "f25057982b3b8aa5a62ed20955a74bc5",
+    "semantic_hash": "f25057982b3b8aa5a62ed20955a74bc5"
+  },
+  "docs/reports/\u0422\u0440\u0435\u043a 2 \u2014 \u0437\u0430\u0433\u0440\u0443\u0437\u043a\u0430 \u0438 \u0434\u0440\u0430\u0439\u0432\u0435\u0440\u044b Pixel 6 Pro.md": {
+    "mtime": 1797751746.6273174,
+    "seen": 1797777026.46161,
+    "ast_hash": "74217c01a27aab79eccaaa637704f452",
+    "semantic_hash": "74217c01a27aab79eccaaa637704f452"
+  },
+  "docs/research_notes/Rust \u041e\u0421 \u0434\u043b\u044f Pixel 6 Pro/q01_gs101_mainline.md": {
+    "mtime": 1797622306.8793805,
+    "seen": 1797777026.46161,
+    "ast_hash": "2622237319d921ebc005e85f186f6ae9",
+    "semantic_hash": "2622237319d921ebc005e85f186f6ae9"
+  },
+  "docs/research_notes/Rust \u041e\u0421 \u0434\u043b\u044f Pixel 6 Pro/q02-04_firmware_gpu_modem.md": {
+    "mtime": 1797620884.2288005,
+    "seen": 1797777026.461611,
+    "ast_hash": "c9323670ceb47f031c0a6fc81878faeb",
+    "semantic_hash": "c9323670ceb47f031c0a6fc81878faeb"
+  },
+  "docs/research_notes/Rust \u041e\u0421 \u0434\u043b\u044f Pixel 6 Pro/q05-06_uart_bootchain.md": {
+    "mtime": 1797620718.349543,
+    "seen": 1797777026.461612,
+    "ast_hash": "41e798e9f9562328f3482d903a3d8a51",
+    "semantic_hash": "41e798e9f9562328f3482d903a3d8a51"
+  },
+  "docs/research_notes/Rust \u041e\u0421 \u0434\u043b\u044f Pixel 6 Pro/q07-08_rust_os_projects.md": {
+    "mtime": 1797620776.7649875,
+    "seen": 1797777026.461615,
+    "ast_hash": "fa0f1c8b8cb60530e6f3ca1c1f22cb86",
+    "semantic_hash": "fa0f1c8b8cb60530e6f3ca1c1f22cb86"
+  },
+  "docs/research_notes/Rust \u041e\u0421 \u0434\u043b\u044f Pixel 6 Pro/q09-11_papers_rfl_memsafety.md": {
+    "mtime": 1797622343.5124967,
+    "seen": 1797777026.461615,
+    "ast_hash": "db9f0b2014281583f8ca08266106136a",
+    "semantic_hash": "db9f0b2014281583f8ca08266106136a"
+  },
+  "docs/research_notes/Rust \u041e\u0421 \u0434\u043b\u044f Pixel 6 Pro/q12-14_architecture_platforms_ui.md": {
+    "mtime": 1797620661.0068872,
+    "seen": 1797777026.461616,
+    "ast_hash": "adab930bf4fce2b7bce68c2830336e66",
+    "semantic_hash": "adab930bf4fce2b7bce68c2830336e66"
+  },
+  "docs/research_notes/Rust \u041e\u0421 \u0434\u043b\u044f Pixel 6 Pro/q15-16_history_timelines.md": {
+    "mtime": 1797621031.8574371,
+    "seen": 1797777026.461617,
+    "ast_hash": "abe03ffde47e8eb68de7076f8d276616",
+    "semantic_hash": "abe03ffde47e8eb68de7076f8d276616"
+  },
+  "docs/research_notes/Rust \u041e\u0421 \u0434\u043b\u044f Pixel 6 Pro/q17-18_legal_licensing.md": {
+    "mtime": 1797620937.720776,
+    "seen": 1797777026.461618,
+    "ast_hash": "5f94567527d77cdce89867c3ac2267b6",
+    "semantic_hash": "5f94567527d77cdce89867c3ac2267b6"
+  },
+  "docs/research_notes/Rust \u041e\u0421 \u0434\u043b\u044f Pixel 6 Pro/q19-20_roadmap_resources.md": {
+    "mtime": 1797620707.9569712,
+    "seen": 1797777026.461619,
+    "ast_hash": "917cd9c3d2065e83b91f246447fd769c",
+    "semantic_hash": "917cd9c3d2065e83b91f246447fd769c"
+  },
+  "docs/research_notes/\u0422\u0440\u0435\u043a 2 \u2014 \u0437\u0430\u0433\u0440\u0443\u0437\u043a\u0430 \u0438 \u0434\u0440\u0430\u0439\u0432\u0435\u0440\u044b/t2-1_boot_chain_timing.md": {
+    "mtime": 1797751437.1066651,
+    "seen": 1797777026.461619,
+    "ast_hash": "66cd2848c2c93076200e0c2c7c810f43",
+    "semantic_hash": "66cd2848c2c93076200e0c2c7c810f43"
+  },
+  "docs/research_notes/\u0422\u0440\u0435\u043a 2 \u2014 \u0437\u0430\u0433\u0440\u0443\u0437\u043a\u0430 \u0438 \u0434\u0440\u0430\u0439\u0432\u0435\u0440\u044b/t2-2_hardware_inventory_camera.md": {
+    "mtime": 1797751519.4331336,
+    "seen": 1797777026.4616199,
+    "ast_hash": "895c760c27472a1020a64f9fbb225d05",
+    "semantic_hash": "895c760c27472a1020a64f9fbb225d05"
+  },
+  "docs/research_notes/\u0422\u0440\u0435\u043a 2 \u2014 \u0437\u0430\u0433\u0440\u0443\u0437\u043a\u0430 \u0438 \u0434\u0440\u0430\u0439\u0432\u0435\u0440\u044b/t2-3_rust_driver_arch_rea.md": {
+    "mtime": 1797751565.003293,
+    "seen": 1797777026.461621,
+    "ast_hash": "de5d5502531ceb5ccb0c69ce9f8f3cae",
+    "semantic_hash": "de5d5502531ceb5ccb0c69ce9f8f3cae"
+  }
+}
