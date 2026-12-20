@@ -23,6 +23,7 @@ pub struct Esr(pub u64);
 
 pub const EC_UNKNOWN: u8 = 0x00;
 pub const EC_SVC64: u8 = 0x15;
+pub const EC_SYSREG: u8 = 0x18;
 pub const EC_IABT_LOWER: u8 = 0x20;
 pub const EC_IABT_CURRENT: u8 = 0x21;
 pub const EC_PC_ALIGN: u8 = 0x22;
@@ -41,6 +42,20 @@ impl Esr {
         (self.0 & 0x01ff_ffff) as u32
     }
 
+    /// Whether FAR_EL1 holds a valid faulting address for this exception (aborts and
+    /// alignment faults); for other classes its value is UNKNOWN.
+    pub fn far_valid(self) -> bool {
+        matches!(
+            self.class(),
+            EC_IABT_LOWER
+                | EC_IABT_CURRENT
+                | EC_DABT_LOWER
+                | EC_DABT_CURRENT
+                | EC_PC_ALIGN
+                | EC_SP_ALIGN
+        )
+    }
+
     pub fn brk_immediate(self) -> Option<u16> {
         (self.class() == EC_BRK64).then_some(self.iss() as u16)
     }
@@ -49,6 +64,7 @@ impl Esr {
         match self.class() {
             EC_UNKNOWN => "unknown/undefined instruction",
             EC_SVC64 => "SVC (AArch64)",
+            EC_SYSREG => "trapped system register access or system instruction",
             EC_IABT_LOWER | EC_IABT_CURRENT => "instruction abort",
             EC_PC_ALIGN => "PC alignment fault",
             EC_DABT_LOWER | EC_DABT_CURRENT => "data abort",

@@ -255,7 +255,7 @@ fn user_fault(frame: &mut TrapFrame) -> ! {
         reason: esr.class_name(),
         class: esr.class(),
         elr: frame.elr,
-        far: frame.far,
+        far: if esr.far_valid() { frame.far } else { 0 },
     })
 }
 
