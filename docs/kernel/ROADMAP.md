@@ -415,7 +415,7 @@ passes; numbers are recorded, never estimated.
     without yielding, so a thread woken on CPU 0 waited out the shell's 20 ms slice. M4 was
     48 ms before the fix and about 1 ms after (TCG). The shell now sleeps between polls.
 - **Known limits and next steps:**
-  - **No IOMMU.** A device can reach all of RAM (K8).
+  - **No IOMMU.** A device can reach all of RAM (addressed by K8 for PCI devices).
   - **Coherent DMA only.** No cache maintenance yet; GS101 devices will need it unless their
     DT marks them coherent.
   - **One of each device.** The kernel binds only the first disk, display and input device.
@@ -428,11 +428,67 @@ passes; numbers are recorded, never estimated.
     waits on probing in threads (K5, deferred).
   - **Legacy virtio-mmio** (version 1) is refused, not supported.
 
+## In progress
+
+### K8: DMA isolation — implemented; full acceptance run pending
+- **Scope found on the way.** QEMU's SMMUv3 translates only PCIe traffic: `iommu-map` is on
+  the host bridge, and the virtio-mmio slots have no `iommus`. So K8 also needed a PCI host
+  bridge driver and the virtio-pci transport (ARCHITECTURE.md §3e).
+- **Delivered:**
+  - `pci` crate: ECAM, enumeration, BAR sizing and placement, capability lists, host bridge
+    from the DT (`ranges`, `interrupt-map`, `iommu-map`).
+  - `fdt`: `interrupt-map` and ID-map parsing; the PCIe bridge now depends on the SMMU and
+    the GIC in the device graph.
+  - `virtio` (was `virtio-mmio`): a `Transport` trait; virtio-mmio and modern virtio-pci
+    transports; `VIRTIO_F_ACCESS_PLATFORM` accepted when offered.
+  - `virtio-blk`: reads into a buffer the caller lends (zero copy); a device that sets
+    NEEDS_RESET fails the request and is reset.
+  - `smmu-v3` crate: stream table (every stream aborts until attached), stage-1 contexts,
+    I/O page tables, command queue with sync, event queue, global errors. Host-tested against
+    an SMMU model that caches STEs, CDs and translations until invalidated.
+  - Kernel: `iommu` (a domain per device, fault reports, teardown on unbind), `pci`, `dma`
+    (direct or mapped buffers), disk unbind/rebind.
+- **Checked so far** (single boots, 4 CPUs; host tests 167):
+
+  | Configuration | Result |
+  |---|---|
+  | PCI behind the SMMU, TCG A76 and HVF | 43/43 self-tests, including the four `iommu-*` tests below |
+  | PCI without an IOMMU (direct DMA) | 39/39; IOMMU tests skip |
+  | virtio-mmio devices (K7 configuration) | 39/39 |
+  | Devices that do not offer ACCESS_PLATFORM behind the SMMU | all 3 refused; self-test passes |
+  | Key-press session over PCI behind the SMMU | keys reach `init`; screenshot correct |
+
+  | Test | What it shows |
+  |---|---|
+  | `iommu-domains` | 3 domains; the framebuffer's bus address is an IOVA (64 GiB up), not physical |
+  | `iommu-own-buffer` | the disk reads straight into a buffer mapped in its own domain |
+  | `iommu-blocked` | the disk, told to write a buffer mapped for another stream: 129 writes blocked (F_TRANSLATION), every one attributed to the disk and inside that buffer; the buffer is untouched; the kernel and the disk carry on |
+  | `iommu-rebind` | unbind frees the binding's frames, the old domain maps nothing, rebind works, frames balance exactly, nothing leaked |
+
+- **Cost.** Mapping the three devices' 1,022 pages: 29 µs on real M1 cores (HVF), about
+  0.9 ms under TCG. Boot is slower in QEMU mainly because QEMU translates every device access
+  through its SMMU model; numbers will be recorded from the suite, not estimated.
+- **Found on the way:** QEMU 8.2 raises GERROR.EVENTQ_ABT_ERR when its event queue is full
+  (`smmuv3_record_event`); the queue is now 512 entries and fault bursts print as one line.
+- **Remaining for "done":** a full `scripts/test-qemu.sh` run (not run yet: the host was
+  short of memory), then the metrics.
+
 ## Next, in QEMU
 
 | # | Milestone | Acceptance criteria |
 |---|---|---|
-| K8 (proposed) | **DMA isolation.** IOMMU-backed DMA mappings in a core-owned table, torn down on unbind (ARCHITECTURE.md §4); in QEMU through SMMUv3 (`-machine virt,iommu=smmuv3`) with virtio `VIRTIO_F_ACCESS_PLATFORM`. Prerequisite for V8. | Each device reaches only its own mapped buffers: a deliberate DMA outside them faults in the SMMU and is reported, and the kernel is unaffected. The K7 device tests pass unchanged through the IOMMU. |
+| K9 (proposed) | **User-space foundations.** FP/SIMD context switching, PAN, a high-half kernel (TTBR1) so user tables no longer map it, and a compositor process that owns the mapped framebuffer instead of `fill_rect`. | User code built hard-float runs; a user access by the kernel without `copy_*_user` faults; `init`'s frames come from a mapped framebuffer; M2–M4 no worse than K8. |
+
+## Where this ends
+
+- **No date can be given.** Track 1 §7.1 found no documented single-developer timeline for
+  GS101 or for a new phone kernel. Every Pixel step below waits on an experiment on the device.
+- **End of this plan (V3–V10).** The same Rust kernel boots on the Pixel 6 Pro from RAM
+  (nothing flashed). It drives the UART, storage (UFS), a USB console, the panel through
+  DECON/DSIM with vsync, touch, cpufreq and suspend, with DMA confined by the SysMMUs, and
+  optionally takes one camera frame. It is a research proof of concept, not a daily phone.
+- **Out of scope** (Track 1 §7.4): modem and telephony, Wi-Fi and Bluetooth (they need PCIe
+  and closed firmware), GPU acceleration, audio, and a verified-boot/update chain.
 
 ## Pixel 6 Pro track
 
