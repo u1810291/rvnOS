@@ -78,7 +78,13 @@ tests (`crates/fdt/tests/fixtures.rs`):
 | `map` | `ram` minus `/reserved-memory` regions marked `no-map` | Firmware and secure memory must not appear in the tables at all. Speculative accesses could reach it. On raven: GSA, TPU firmware, AoC, ABL, the splash framebuffer and bootloader logs (9 regions, host-tested). |
 | `usable` | `map` minus every other reservation, `/memreserve/`, the kernel image and the DTB | What the frame allocator may hand out |
 
-**Address space.** TTBR0 holds an identity map (VA = PA). The configuration is a 4 KiB
+**Address space.** The kernel lives in the upper half, in TTBR1: a linear map where
+VA = PA + `0xffff_0000_0000_0000` (`kcore::mm::PHYS_OFFSET`, `phys_to_virt`, `virt_to_phys`).
+TTBR0 belongs to user space (K9). The image is linked at 0 as a PIE and relocated with that
+base, so every pointer in the kernel is a high-half address. `entry.s` builds a few early
+1 GiB-block tables in BSS and turns the MMU on before any Rust runs (GiB 0 as device for the
+UART, the image's GiB and the DTB's GiB as normal memory, caches still off); `mm::enable`
+replaces TTBR1 with the real tables below. The configuration is a 4 KiB
 granule, 48-bit VA, and IPS from ID_AA64MMFR0_EL1.PARange (40 bits on A55/A76). MAIR has
 Attr0 = Normal WB RA/WA and Attr1 = Device-nGnRE.
 
@@ -96,12 +102,12 @@ descriptors, and by SCTLR_EL1.WXN. The self-test verifies it with the hardware's
 instruction, not with our bookkeeping.
 
 **Enable sequence** (`kcore::mm::enable`, once, IRQs masked):
-1. Build the tables from a 64-page early pool. No allocator exists yet, and the identity map
+1. Build the tables from a 64-page early pool. No allocator exists yet, and the linear map
    for QEMU's 128 MiB uses 6 tables.
 2. Map every MMIO claim made so far.
 3. `DC IVAC` over everything written with caches off (image and table pool).
-4. Program MAIR, TCR and TTBR0, then `TLBI VMALLE1`.
-5. Set SCTLR_EL1.{M, C, I, WXN}.
+4. Install the root in TTBR1 (MAIR and TCR were set by `entry.s`), then `TLBI VMALLE1`.
+5. Set SCTLR_EL1.{C, I, WXN} (M has been on since the first instructions).
 6. Build the frame zones with caches on, so the bitmap stores are fast.
 7. Carve the 4 MiB heap and install the global allocator.
 
@@ -160,19 +166,23 @@ by physical address. It is exclusive, contiguous and freed on drop. DMA buffers 
 ## 3c. User space (K6, implemented)
 
 ```
- VA 0 ─────────── 512 GiB ────────────────── 1 TiB
- │ level-0 entry 0       │ level-0 entry 1          │
- │ kernel identity map   │ user program, stack      │
- │ (shared by every      │ (per process, ASID-      │
- │  address space,       │  tagged, PXN, W^X)       │
- │  EL1-only, global)    │                          │
+ TTBR0 (user, per process, ASID-tagged)        TTBR1 (kernel, shared, global)
+ VA 0x80_0000_0000 .. 0x100_0000_0000          VA 0xffff_0000_0000_0000 + PA
+ level-0 entry 1 only: program, stack          image (RX / R / RW), RAM, claimed MMIO
+ (PXN, W^X, EL0-accessible)                    (EL1-only)
 ```
+A user root table has no entry besides its own user range, so no kernel address is
+reachable through it (self-test `user-no-kernel-map`). Kernel threads run on an all-zero
+TTBR0 root. PAN (K9) makes a stray privileged access to a user page fault; the user-copy
+routines use `LDTR`/`STTR`, which PAN does not affect.
 
 - **Address spaces and switching.**
-  - A process's address space is a root table whose entry 0 points at the kernel's level-1
-    table, plus private tables and pages for its user region.
+  - A process's address space is its own TTBR0 root table, with private tables and pages for
+    its user region and nothing else.
   - Threads hold their address space by `Arc`. The context switch loads TTBR0 (root plus
-    ASID) when it differs; kernel entries are global, so no flush is needed.
+    ASID) when it differs; the kernel's TTBR1 entries are global, so no flush is needed.
+  - FP/SIMD state (q0-q31, FPSR, FPCR) is per user thread and swapped in `switch_to`; the
+    kernel is soft-float and never touches those registers.
   - Teardown broadcasts `TLBI ASIDE1IS` before anything is reused.
 - **Kernel/user boundary.**
   - EL0 enters the kernel only through exceptions. `SVC` is a syscall (number in x8, args in
@@ -194,10 +204,7 @@ by physical address. It is exclusive, contiguous and freed on drop. DMA buffers 
   - User programs live in the separate `user/` workspace and are embedded by
     `kernel/build.rs`.
 - **Planned:**
-  - a high-half kernel in TTBR1 with user tables that do not map it (KPTI-style);
-  - PAN;
   - multiple threads per process;
-  - FP/SIMD context for user code;
   - a file system and `exec` instead of embedded programs.
 
 ## 3d. Devices and DMA (K7, implemented)

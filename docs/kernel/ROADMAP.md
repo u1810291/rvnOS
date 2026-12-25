@@ -61,7 +61,7 @@ passes; numbers are recorded, never estimated.
     layout) is in the safe `mm` crate. `kcore::mm` is the unsafe glue.
 - **Acceptance (met 2026-12-20), `scripts/test-qemu.sh`:**
   - 20/20 boots pass 12 self-tests, including 7 new ones:
-    - `mmu-identity`: hardware AT translation of text and stack;
+    - `mmu-linear-map` (was `mmu-identity` before K9): hardware AT translation of text and stack;
     - `w^x`: AT S1E1W refuses kernel text and allows data and stack;
     - `mmio-mapped`;
     - `unmapped-fault`: a load from 0x1000 takes a level-2 translation fault, is caught and
