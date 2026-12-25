@@ -506,10 +506,7 @@ mod tests {
         let (dev, _) = disk(0);
         dev.io.script_reads(0x0fc, (0..64).collect::<Vec<_>>()); // capacity never stable
         let err = VirtioBlk::new(dev.transport(), &dev.ram).err();
-        assert_eq!(
-            err,
-            Some(Error::Transport(virtio::Error::ConfigUnstable))
-        );
+        assert_eq!(err, Some(Error::Transport(virtio::Error::ConfigUnstable)));
         assert_eq!(dev.status(), 0);
         assert!(!dev.queue_ready(0));
     }

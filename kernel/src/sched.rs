@@ -244,8 +244,9 @@ fn reap_exited() {
 pub fn orphan_contexts() -> usize {
     let tids: Vec<Tid> = CONTEXTS.with(|c| c.keys().copied().collect());
     SCHED.with(|s| {
-        s.as_ref()
-            .map_or(0, |s| tids.iter().filter(|&&t| s.thread(t).is_none()).count())
+        s.as_ref().map_or(0, |s| {
+            tids.iter().filter(|&&t| s.thread(t).is_none()).count()
+        })
     })
 }
 

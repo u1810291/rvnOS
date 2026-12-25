@@ -58,7 +58,9 @@ fn be32(data: &[u8], cell: usize) -> Option<u32> {
 }
 
 fn cells(data: &[u8], at: usize, n: usize) -> Option<u64> {
-    (0..n).try_fold(0u64, |acc, i| Some(acc << 32 | u64::from(be32(data, at + i)?)))
+    (0..n).try_fold(0u64, |acc, i| {
+        Some(acc << 32 | u64::from(be32(data, at + i)?))
+    })
 }
 
 impl<'a> HostBridge<'a> {
@@ -140,8 +142,7 @@ mod tests {
     use super::*;
     use fdt::Fdt;
 
-    const SMMU_DT: &[u8] =
-        include_bytes!("../../../fdt/tests/fixtures/qemu-virt-gicv3-smmuv3.dtb");
+    const SMMU_DT: &[u8] = include_bytes!("../../../fdt/tests/fixtures/qemu-virt-gicv3-smmuv3.dtb");
     const PLAIN_DT: &[u8] = include_bytes!("../../../fdt/tests/fixtures/qemu-virt-gicv3.dtb");
 
     /// Expected values from `dtc -I dtb -O dts` of the fixtures (QEMU 8.2.0 `virt`).
@@ -164,15 +165,26 @@ mod tests {
         );
         assert_eq!(
             hb.mem64,
-            Some(Window::new(0x80_0000_0000, 0x80_0000_0000, 0x80_0000_0000, false))
+            Some(Window::new(
+                0x80_0000_0000,
+                0x80_0000_0000,
+                0x80_0000_0000,
+                false
+            ))
         );
 
         let gic = fdt.find_compatible(&["arm,gic-v3"]).unwrap();
         let (parent, spec) = hb.intx(Address::new(0, 1, 0), 1).unwrap();
         assert_eq!(parent.offset(), gic.offset());
         assert_eq!(spec.cells(), [0, 4, 4], "SPI 4, level high");
-        assert_eq!(hb.intx(Address::new(0, 3, 0), 1).unwrap().1.cells(), [0, 6, 4]);
-        assert!(hb.intx(Address::new(0, 1, 0), 0).is_none(), "pin 0: no INTx");
+        assert_eq!(
+            hb.intx(Address::new(0, 3, 0), 1).unwrap().1.cells(),
+            [0, 6, 4]
+        );
+        assert!(
+            hb.intx(Address::new(0, 1, 0), 0).is_none(),
+            "pin 0: no INTx"
+        );
 
         let smmu = fdt.find_compatible(&["arm,smmu-v3"]).unwrap();
         assert_eq!(

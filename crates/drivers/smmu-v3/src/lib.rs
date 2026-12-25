@@ -315,7 +315,9 @@ impl<I: Io, M: DmaMemory> Smmu<I, M> {
             return Err(Error::Unsupported("no AArch64 translation tables"));
         }
         if idr0 & IDR0_COHACC == 0 {
-            return Err(Error::Unsupported("not coherent (cache maintenance not supported)"));
+            return Err(Error::Unsupported(
+                "not coherent (cache maintenance not supported)",
+            ));
         }
         if (idr0 >> 21) & 3 == 3 {
             return Err(Error::Unsupported("big-endian tables only"));
@@ -422,7 +424,13 @@ impl<I: Io, M: DmaMemory> Smmu<I, M> {
         self.write_ack(CR0, CR0ACK, enables, "SMMU enable")
     }
 
-    fn write_ack(&self, reg: usize, ack: usize, value: u32, what: &'static str) -> Result<(), Error> {
+    fn write_ack(
+        &self,
+        reg: usize,
+        ack: usize,
+        value: u32,
+        what: &'static str,
+    ) -> Result<(), Error> {
         self.io.write32(reg, value);
         if (0..POLLS).any(|_| self.io.read32(ack) == value) {
             Ok(())
@@ -433,10 +441,12 @@ impl<I: Io, M: DmaMemory> Smmu<I, M> {
 
     /// GBPA updates complete when UPDATE reads back clear (`arm_smmu_update_gbpa`).
     fn update_gbpa(&self, set: u32, clear: u32) -> Result<(), Error> {
-        let idle = || (0..POLLS).find_map(|_| {
-            let v = self.io.read32(GBPA);
-            (v & GBPA_UPDATE == 0).then_some(v)
-        });
+        let idle = || {
+            (0..POLLS).find_map(|_| {
+                let v = self.io.read32(GBPA);
+                (v & GBPA_UPDATE == 0).then_some(v)
+            })
+        };
         let value = idle().ok_or(Error::Timeout("GBPA"))?;
         self.io.write32(GBPA, (value & !clear) | set | GBPA_UPDATE);
         idle().map(|_| ()).ok_or(Error::Timeout("GBPA"))
@@ -535,10 +545,7 @@ impl<I: Io, M: DmaMemory> Smmu<I, M> {
         // Stream table entry (`arm_smmu_make_cdtable_ste`). The entry is currently abort,
         // which uses only word 0, so words 1–7 are written first and word 0 last, in one
         // 64-bit store: the entry is never seen half-written.
-        let mut word1 = STE_S1DSS_SSID0
-            | STE_CACHE_WBRA << 2
-            | STE_CACHE_WBRA << 4
-            | SH_ISH << 6; // STRW = 0: non-secure EL1
+        let mut word1 = STE_S1DSS_SSID0 | STE_CACHE_WBRA << 2 | STE_CACHE_WBRA << 4 | SH_ISH << 6; // STRW = 0: non-secure EL1
         if self.features.stalls {
             word1 |= STE_S1STALLD;
         }
@@ -705,7 +712,10 @@ mod tests {
             CR0_CMDQEN | CR0_EVTQEN | CR0_SMMUEN
         );
         assert_eq!(model.io.get(STRTAB_BASE_CFG), 8, "linear, 256 streams");
-        assert_eq!(model.io.get(STRTAB_BASE) % (256 * 64), Q_BASE_RWA % (256 * 64));
+        assert_eq!(
+            model.io.get(STRTAB_BASE) % (256 * 64),
+            Q_BASE_RWA % (256 * 64)
+        );
         assert_eq!(
             model.io.get(IRQ_CTRL) as u32,
             IRQ_CTRL_EVTQ_IRQEN | IRQ_CTRL_GERROR_IRQEN
@@ -734,14 +744,25 @@ mod tests {
         // Another stream, with its own context: the disk's IOVA means nothing there.
         let mut gpu = smmu.attach(&model.ram, 16, 2).unwrap();
         assert_eq!(model.translate(16, IOVA, false), Err(F_TRANSLATION));
-        smmu.map(&mut gpu, &model.ram, IOVA + 0x10_0000, phys, 1, Access::ReadOnly)
-            .unwrap();
+        smmu.map(
+            &mut gpu,
+            &model.ram,
+            IOVA + 0x10_0000,
+            phys,
+            1,
+            Access::ReadOnly,
+        )
+        .unwrap();
         assert_eq!(model.translate(16, IOVA + 0x10_0000, false), Ok(phys));
         assert_eq!(
             model.translate(16, IOVA + 0x10_0000, true),
             Err(F_PERMISSION)
         );
-        assert_eq!(model.translate(24, IOVA, false), Err(STE_ABORT), "never attached");
+        assert_eq!(
+            model.translate(24, IOVA, false),
+            Err(STE_ABORT),
+            "never attached"
+        );
         assert_eq!(disk.table().mapped_pages(), 2);
     }
 
@@ -760,9 +781,15 @@ mod tests {
         smmu.unmap(&mut ctx, IOVA, 2).unwrap();
         assert_eq!(model.translate(8, IOVA, false), Err(F_TRANSLATION));
         assert_eq!(model.translate(8, IOVA + 4096, false), Err(F_TRANSLATION));
-        assert!(model.translate(8, IOVA + 2 * 4096, false).is_ok(), "still mapped");
+        assert!(
+            model.translate(8, IOVA + 2 * 4096, false).is_ok(),
+            "still mapped"
+        );
         smmu.unmap(&mut ctx, IOVA + 2 * 4096, 62).unwrap();
-        assert_eq!(model.translate(8, IOVA + 63 * 4096, false), Err(F_TRANSLATION));
+        assert_eq!(
+            model.translate(8, IOVA + 63 * 4096, false),
+            Err(F_TRANSLATION)
+        );
         assert!(model.executed().contains(&0x12), "TLBI_NH_VA");
         assert!(model.executed().contains(&0x11), "TLBI_NH_ASID");
         assert_eq!(ctx.table().mapped_pages(), 0);
@@ -816,7 +843,10 @@ mod tests {
         model.push_event([0x10 | 16 << 32, 1 << 35, 0x1234, 0]);
         let mut seen = Vec::new();
         assert_eq!(smmu.drain_events(|e| seen.push(e)), (2, false));
-        assert_eq!((seen[0].name(), seen[0].sid, seen[0].addr), ("F_TRANSLATION", 8, IOVA + 0x40));
+        assert_eq!(
+            (seen[0].name(), seen[0].sid, seen[0].addr),
+            ("F_TRANSLATION", 8, IOVA + 0x40)
+        );
         assert!(!seen[0].read && seen[1].read);
         assert_eq!(seen[0].ssid, None);
         assert_eq!(model.io.get(0x1_00ac), 2, "EVTQ_CONS in page 1");
@@ -831,7 +861,10 @@ mod tests {
     #[test]
     fn unsupported_smmus_are_refused() {
         for (idr0, why) in [
-            (QEMU_IDR0 & !(1 << 4), "not coherent (cache maintenance not supported)"),
+            (
+                QEMU_IDR0 & !(1 << 4),
+                "not coherent (cache maintenance not supported)",
+            ),
             (QEMU_IDR0 & !(1 << 1), "no stage-1 translation"),
             (QEMU_IDR0 & !(3 << 24) | 2 << 24, "stalls forced"),
         ] {
@@ -854,7 +887,9 @@ mod tests {
             Some("stream ID outside the stream table")
         );
         let ctx = smmu.attach(&model.ram, 1, 1).unwrap();
-        let ste1 = model.ram.read_u64((model.io.get(STRTAB_BASE) & ADDR_MASK_51_6) + 64 + 8);
+        let ste1 = model
+            .ram
+            .read_u64((model.io.get(STRTAB_BASE) & ADDR_MASK_51_6) + 64 + 8);
         assert_ne!(ste1 & STE_S1STALLD, 0, "S1STALLD when stalls are possible");
         drop(ctx);
     }

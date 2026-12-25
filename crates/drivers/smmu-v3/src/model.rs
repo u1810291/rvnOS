@@ -168,7 +168,8 @@ impl Model {
         let prod = self.io.get(0x1_00a8) as u32;
         let slot = u64::from(prod & ((1 << log2) - 1));
         for (i, w) in raw.iter().enumerate() {
-            self.ram.write(base + 32 * slot + 8 * i as u64, &w.to_le_bytes());
+            self.ram
+                .write(base + 32 * slot + 8 * i as u64, &w.to_le_bytes());
         }
         let next = (prod & (1 << 31)) | ((prod + 1) & ((2 << log2) - 1));
         self.io.set(0x1_00a8, next.into());

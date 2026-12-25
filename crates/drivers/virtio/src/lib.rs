@@ -148,7 +148,11 @@ mod tests {
         assert_eq!(t.negotiate(0), Ok(F_VERSION_1 | F_ACCESS_PLATFORM));
         let plain = MockDevice::new(2, 0, &[8]);
         let t = MmioTransport::new(&plain.io).unwrap();
-        assert_eq!(t.negotiate(0), Ok(F_VERSION_1), "never requested unless offered");
+        assert_eq!(
+            t.negotiate(0),
+            Ok(F_VERSION_1),
+            "never requested unless offered"
+        );
     }
 
     #[test]
@@ -202,7 +206,10 @@ mod tests {
     fn devices_without_version_1_or_modern_transport_are_refused() {
         let dev = MockDevice::new(2, 0, &[8]);
         dev.io.set(0x004, 1);
-        assert_eq!(MmioTransport::new(&dev.io).err(), Some(Error::LegacyTransport));
+        assert_eq!(
+            MmioTransport::new(&dev.io).err(),
+            Some(Error::LegacyTransport)
+        );
         dev.io.set(0x004, 2);
         dev.io.set(0x008, 0);
         assert_eq!(MmioTransport::new(&dev.io).err(), Some(Error::NoDevice));

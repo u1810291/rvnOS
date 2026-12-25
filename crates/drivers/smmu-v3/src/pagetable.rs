@@ -62,9 +62,7 @@ fn index(iova: u64, level: u32) -> usize {
 
 impl<M: DmaMemory> IoPageTable<M> {
     pub fn new<A: DmaAllocator<Memory = M>>(alloc: &A) -> Result<Self, Error> {
-        let root = alloc
-            .alloc(ENTRIES * 8)
-            .ok_or(Error::OutOfMemory)?;
+        let root = alloc.alloc(ENTRIES * 8).ok_or(Error::OutOfMemory)?;
         Ok(Self {
             root,
             tables: BTreeMap::new(),

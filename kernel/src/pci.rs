@@ -58,7 +58,9 @@ pub fn probe(p: &Probe) -> Result<(), ProbeError> {
                 })
             }
             Ok(_) => Err("unexpected header type"),
-            Err(_) if func.header_type() != pci::HEADER_TYPE_NORMAL => Ok("bridge (not configured)"),
+            Err(_) if func.header_type() != pci::HEADER_TYPE_NORMAL => {
+                Ok("bridge (not configured)")
+            }
             Err(_) => Ok("no driver"),
         };
         match result {
@@ -87,10 +89,15 @@ fn bind_virtio(
     }
     let layout = Layout::read(&func).map_err(|e| e.as_str())?;
     let used = |bar: u8| {
-        [Some(layout.common), Some(layout.notify), Some(layout.isr), layout.device]
-            .iter()
-            .flatten()
-            .any(|r| r.bar == bar)
+        [
+            Some(layout.common),
+            Some(layout.notify),
+            Some(layout.isr),
+            layout.device,
+        ]
+        .iter()
+        .flatten()
+        .any(|r| r.bar == bar)
     };
     func.enable(false, false);
     let mut bars: [Option<&'static MmioRegion>; 6] = [None; 6];

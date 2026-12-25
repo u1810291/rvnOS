@@ -224,9 +224,7 @@ impl<I: Io> Transport for PciTransport<I> {
 
     fn queue_max(&self, index: u16) -> u16 {
         self.select(index);
-        self.common
-            .read16(QUEUE_SIZE)
-            .min(crate::queue::MAX_SIZE)
+        self.common.read16(QUEUE_SIZE).min(crate::queue::MAX_SIZE)
     }
 
     fn queue_enabled(&self, index: u16) -> bool {
@@ -430,7 +428,12 @@ mod tests {
     fn initialisation_and_notification_through_the_structures() {
         let (common, notify, isr, dev) = device();
         let layout = Layout::read(&Function::new(&Config::qemu(0x1042))).unwrap();
-        let regions = [(0x0000, &common), (0x3000, &notify), (0x1000, &isr), (0x2000, &dev)];
+        let regions = [
+            (0x0000, &common),
+            (0x3000, &notify),
+            (0x1000, &isr),
+            (0x2000, &dev),
+        ];
         let t = PciTransport::new(2, &layout, |r| {
             regions
                 .iter()
@@ -458,19 +461,27 @@ mod tests {
         assert_eq!(common.get(QUEUE_DESC + 4), q.desc_address() >> 32);
         assert_eq!(common.get(QUEUE_DEVICE), q.used_address() & 0xffff_ffff);
         assert_eq!(common.get(QUEUE_ENABLE), 1);
-        assert_eq!(t.config64(0), Ok(0x1000), "capacity through the device window");
+        assert_eq!(
+            t.config64(0),
+            Ok(0x1000),
+            "capacity through the device window"
+        );
         t.notify(0);
-        assert_eq!(notify.writes(), [(3 * 4, 0)], "queue_notify_off x multiplier");
+        assert_eq!(
+            notify.writes(),
+            [(3 * 4, 0)],
+            "queue_notify_off x multiplier"
+        );
         assert_eq!(t.ack_interrupt(), 1);
         // Every common-configuration access used the field's width.
         assert!(common.log().iter().all(|a| match *a {
-            ::mmio::mock::Access::Read8 { offset, .. } | ::mmio::mock::Access::Write8 { offset, .. } =>
+            ::mmio::mock::Access::Read8 { offset, .. }
+            | ::mmio::mock::Access::Write8 { offset, .. } =>
                 offset == DEVICE_STATUS || offset == CONFIG_GENERATION,
             ::mmio::mock::Access::Read16 { offset, .. }
             | ::mmio::mock::Access::Write16 { offset, .. } => (0x10..0x20).contains(&offset),
             ::mmio::mock::Access::Read32 { offset, .. }
-            | ::mmio::mock::Access::Write32 { offset, .. } =>
-                !(0x10..QUEUE_DESC).contains(&offset),
+            | ::mmio::mock::Access::Write32 { offset, .. } => !(0x10..QUEUE_DESC).contains(&offset),
             _ => false,
         }));
         drop(t);

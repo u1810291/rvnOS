@@ -128,7 +128,9 @@ impl Device {
     /// A fresh transport onto the device (dropping it resets the device).
     pub fn transport(&'static self) -> Result<Transport, &'static str> {
         let t = match &self.binding {
-            Binding::Mmio(regs) => Transport::Mmio(MmioTransport::new(*regs).map_err(|e| e.as_str())?),
+            Binding::Mmio(regs) => {
+                Transport::Mmio(MmioTransport::new(*regs).map_err(|e| e.as_str())?)
+            }
             Binding::Pci { layout, bars, .. } => Transport::Pci(
                 PciTransport::new(self.device_id, layout, |r| window(bars, r))
                     .map_err(|e| e.as_str())?,

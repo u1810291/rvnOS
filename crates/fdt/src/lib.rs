@@ -700,8 +700,7 @@ impl<'a> Iterator for InterruptMap<'a> {
         let parent = self.fdt.find_phandle(phandle)?;
         let parent_cells = parent.prop_u32("#interrupt-cells")? as usize;
         let parent_unit = parent.prop_u32("#address-cells").unwrap_or(0) as usize;
-        if parent_cells == 0 || parent_cells > MAX_INTERRUPT_CELLS || parent_unit > MAX_UNIT_CELLS
-        {
+        if parent_cells == 0 || parent_cells > MAX_INTERRUPT_CELLS || parent_unit > MAX_UNIT_CELLS {
             return None;
         }
         let spec_at = (child_len + 1 + parent_unit) * 4;

@@ -950,7 +950,10 @@ fn iommu_tests(r: &mut Results) {
     if let Some(b) = &back {
         b.read_bytes(0, &mut data);
     }
-    let pattern_ok = data.iter().enumerate().all(|(j, &b)| b == disk_pattern(3, j));
+    let pattern_ok = data
+        .iter()
+        .enumerate()
+        .all(|(j, &b)| b == disk_pattern(3, j));
     r.check(
         "iommu-own-buffer",
         result.is_ok() && pattern_ok && back.as_ref().is_some_and(|b| b.is_translated()),
@@ -966,7 +969,11 @@ fn iommu_tests(r: &mut Results) {
     let scratch = iommu::attach_scratch();
     let foreign = scratch.ok().and_then(|d| d.alloc(SECTOR_SIZE, SECTOR_SIZE));
     let Some(foreign) = foreign else {
-        r.check("iommu-blocked", false, format_args!("no scratch domain: {scratch:?}"));
+        r.check(
+            "iommu-blocked",
+            false,
+            format_args!("no scratch domain: {scratch:?}"),
+        );
         return;
     };
     foreign.memory().fill(0, SECTOR_SIZE, MARK);
@@ -1015,14 +1022,18 @@ fn iommu_tests(r: &mut Results) {
     let rebound = crate::block::rebind();
     let mut sector = [0u8; SECTOR_SIZE];
     let read = crate::block::read(5, &mut sector);
-    let read_ok = read.is_ok() && sector.iter().enumerate().all(|(j, &b)| b == disk_pattern(5, j));
+    let read_ok = read.is_ok()
+        && sector
+            .iter()
+            .enumerate()
+            .all(|(j, &b)| b == disk_pattern(5, j));
     let (frames_rebound, _) = kcore::mm::frame_stats();
     let end = iommu::stats();
     let tables_rebound = end.map_or(0, |s| s.tables);
     // The new binding holds what the old one did, up to the number of page-table pages
     // (its IOVAs are fresh, so the tables may split differently).
-    let balanced = frames_bound as i64 - frames_rebound as i64
-        == tables_rebound as i64 - tables_bound as i64;
+    let balanced =
+        frames_bound as i64 - frames_rebound as i64 == tables_rebound as i64 - tables_bound as i64;
     r.check(
         "iommu-rebind",
         unbound.is_ok()

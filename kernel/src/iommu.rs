@@ -438,7 +438,11 @@ pub fn stats() -> Option<Stats> {
         let st = s.as_ref()?;
         Some(Stats {
             domains: st.contexts.len(),
-            mapped_pages: st.contexts.values().map(|a| a.ctx.table().mapped_pages()).sum(),
+            mapped_pages: st
+                .contexts
+                .values()
+                .map(|a| a.ctx.table().mapped_pages())
+                .sum(),
             tables: st.contexts.values().map(|a| a.ctx.table().tables()).sum(),
             faults: st.faults,
             leaked_pages: st.leaked_pages,
@@ -450,7 +454,11 @@ pub fn stats() -> Option<Stats> {
 
 /// The faults recorded since boot, oldest first (at most the last few).
 pub fn faults() -> Vec<Fault> {
-    STATE.with(|s| s.as_ref().map(|st| st.fault_log.clone()).unwrap_or_default())
+    STATE.with(|s| {
+        s.as_ref()
+            .map(|st| st.fault_log.clone())
+            .unwrap_or_default()
+    })
 }
 
 /// Pages mapped in `domain` (0 once detached).

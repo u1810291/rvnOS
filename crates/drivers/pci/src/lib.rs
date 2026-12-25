@@ -99,11 +99,7 @@ impl Address {
 
 impl fmt::Display for Address {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{:02x}:{:02x}.{}",
-            self.bus, self.device, self.function
-        )
+        write!(f, "{:02x}:{:02x}.{}", self.bus, self.device, self.function)
     }
 }
 
@@ -559,7 +555,11 @@ mod tests {
         let a = Address::new(1, 3, 2);
         assert_eq!(a.rid(), 0x11a);
         assert_eq!(a.ecam_offset(0), 1 << 20 | 3 << 15 | 2 << 12);
-        assert_eq!(a.ecam_offset(1), 3 << 15 | 2 << 12, "window starts at bus 1");
+        assert_eq!(
+            a.ecam_offset(1),
+            3 << 15 | 2 << 12,
+            "window starts at bus 1"
+        );
         assert_eq!(a.phys_hi(), 0x1_1a00);
         assert_eq!(format!("{a}"), "01:03.2");
     }
