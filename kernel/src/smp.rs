@@ -130,6 +130,7 @@ pub fn start(fdt: &Fdt<'static>) {
 
 /// Entry of every secondary CPU (from `kernel_secondary_main`).
 pub fn secondary_main(cpu: usize) -> ! {
+    kcore::cpu::enable_pan();
     if let Err(e) = crate::interrupts::init_secondary() {
         kprintln!("smp: cpu{cpu}: interrupt controller: {e}");
         kcore::cpu::halt();

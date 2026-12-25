@@ -46,6 +46,10 @@ pub mod sys {
     pub const DISPLAY_INFO: u64 = 6;
     /// fill_rect(x | y << 32, width | height << 32, 0x00RRGGBB): fills and shows a rectangle.
     pub const FILL_RECT: u64 = 7;
+    /// pan_probe(addr): self-test only (refused unless the self-test enabled it). Makes the
+    /// kernel read `addr` with an ordinary load; returns 1 if that faulted (PAN working), 0
+    /// if it succeeded.
+    pub const PAN_PROBE: u64 = 0x100;
     pub const EIO: i64 = -5;
     pub const EFAULT: i64 = -14;
     pub const ENODEV: i64 = -19;
@@ -56,6 +60,8 @@ pub mod sys {
 /// Events copied out per `read_input` call at most.
 const MAX_INPUT_EVENTS: usize = 32;
 const INPUT_EVENT_SIZE: usize = 16;
+/// Set by the self-test around the PAN check; the probe syscall is refused otherwise.
+pub static PAN_PROBE_ENABLED: AtomicBool = AtomicBool::new(false);
 static FIRST_USER: AtomicBool = AtomicBool::new(true);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -254,6 +260,9 @@ fn syscall(frame: &mut TrapFrame) {
             (u64::from(w) << 32 | u64::from(h)) as i64
         }),
         sys::FILL_RECT => fill_rect(a0, a1, a2),
+        sys::PAN_PROBE if PAN_PROBE_ENABLED.load(Ordering::Relaxed) => {
+            i64::from(kcore::user::privileged_read_faults(a0))
+        }
         _ => sys::ENOSYS,
     };
     frame.x[0] = result as u64;
