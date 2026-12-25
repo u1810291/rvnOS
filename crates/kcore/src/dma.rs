@@ -30,8 +30,15 @@ pub struct DmaBuffer {
 impl DmaBuffer {
     /// `None` before the MMU is on or when no contiguous run of frames is free.
     pub fn new(size: usize) -> Option<Self> {
-        let pages = size.max(1).div_ceil(::mm::PAGE_SIZE as usize);
-        let mut frames = mm::alloc_frames(pages, 1)?;
+        Self::new_aligned(size, ::mm::PAGE_SIZE as usize)
+    }
+
+    /// As [`Self::new`], with the physical address a multiple of `align` (a power of two;
+    /// at least a page).
+    pub fn new_aligned(size: usize, align: usize) -> Option<Self> {
+        let page = ::mm::PAGE_SIZE as usize;
+        let pages = size.max(1).div_ceil(page);
+        let mut frames = mm::alloc_frames(pages, align.max(page) / page)?;
         frames.as_bytes_mut().fill(0);
         Some(Self {
             frames,
@@ -54,6 +61,9 @@ impl DmaAllocator for FrameDma {
     type Memory = DmaBuffer;
     fn alloc(&self, size: usize) -> Option<DmaBuffer> {
         DmaBuffer::new(size)
+    }
+    fn alloc_aligned(&self, size: usize, align: usize) -> Option<DmaBuffer> {
+        DmaBuffer::new_aligned(size, align)
     }
 }
 
