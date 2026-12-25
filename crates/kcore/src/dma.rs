@@ -28,6 +28,12 @@ pub struct DmaBuffer {
 }
 
 impl DmaBuffer {
+    /// Physical address of the first byte (what a process mapping this buffer needs; devices
+    /// behind an IOMMU use an IOVA instead, see `bus_address` of the wrapping type).
+    pub fn phys(&self) -> u64 {
+        self.frames.phys()
+    }
+
     /// `None` before the MMU is on or when no contiguous run of frames is free.
     pub fn new(size: usize) -> Option<Self> {
         Self::new_aligned(size, ::mm::PAGE_SIZE as usize)

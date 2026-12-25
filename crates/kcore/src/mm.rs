@@ -696,6 +696,46 @@ impl AddressSpace {
         Ok(())
     }
 
+    /// Maps `pages` existing frames starting at physical address `pa` at `va`. The frames stay
+    /// owned by whoever allocated them and are not freed with this address space, so they
+    /// must outlive it (the display's framebuffer does). `pa` must be RAM the caller owns.
+    pub fn map_shared(
+        &self,
+        va: u64,
+        pa: u64,
+        pages: usize,
+        attrs: Attributes,
+    ) -> Result<(), &'static str> {
+        let len = (pages as u64)
+            .checked_mul(PAGE_SIZE)
+            .ok_or("mapping too large")?;
+        if !attrs.user
+            || !(va | pa).is_multiple_of(PAGE_SIZE)
+            || va < USER_BASE
+            || va.checked_add(len).is_none_or(|e| e > USER_TOP)
+        {
+            return Err("not a page-aligned user range with user attributes");
+        }
+        let mut new_tables = alloc::vec::Vec::new();
+        let result = {
+            let mut tables = PhysTables {
+                alloc: || {
+                    let t = alloc_pages_raw(1, 1)?;
+                    new_tables.push(t);
+                    Some(t)
+                },
+                allocated: 0,
+            };
+            paging::map(&mut tables, self.root, va, pa, len, attrs)
+        };
+        self.frames
+            .with(|f| f.tables.extend_from_slice(&new_tables));
+        result.map_err(|_| "user mapping conflicts or out of page tables")?;
+        // SAFETY: barrier only.
+        unsafe { asm!("dsb ishst", options(nostack, preserves_flags)) };
+        Ok(())
+    }
+
     /// Physical address and attributes of user address `va`, if mapped for EL0.
     pub fn translate(&self, va: u64) -> Option<(u64, Attributes)> {
         if !(USER_BASE..USER_TOP).contains(&va) {
