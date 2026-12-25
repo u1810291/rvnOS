@@ -129,8 +129,11 @@ fn timer_test(r: &mut Results) {
         kcore::irq::without_interrupts(|| (crate::tick::ticks(), kcore::timer::counter()));
     let elapsed = end - start;
     let got = end_ticks - start_ticks;
-    // The first tick may land anywhere in the current period, so the floor is TICKS - 1.
-    let ok = got >= TICKS && elapsed >= (TICKS - 1) * period && elapsed <= 3 * TICKS * period;
+    // The first tick may land anywhere in the current period, so the floor is TICKS - 1. A tick
+    // that fired while interrupts were masked for the start sample is handled just after it and
+    // still counts, so allow a quarter period of interrupt latency below that floor.
+    let floor = (TICKS - 1) * period - period / 4;
+    let ok = got >= TICKS && elapsed >= floor && elapsed <= 3 * TICKS * period;
     r.check(
         "timer-irq",
         ok,
