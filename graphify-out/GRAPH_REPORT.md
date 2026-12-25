@@ -1,17 +1,17 @@
 # Graph Report - OperatingSystems  (2026-12-25)
 
 ## Corpus Check
-- 139 files · ~187,217 words
+- 141 files · ~187,922 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 10 file(s) not represented in the graph (top: .s 4, (none) 3, .toml 2)
 
 ## Summary
-- 3338 nodes · 6141 edges · 217 communities (150 shown, 67 thin omitted)
-- Extraction: 97% EXTRACTED · 3% INFERRED · 0% AMBIGUOUS · INFERRED: 208 edges (avg confidence: 0.83)
+- 3406 nodes · 6217 edges · 212 communities (152 shown, 60 thin omitted)
+- Extraction: 97% EXTRACTED · 3% INFERRED · 0% AMBIGUOUS · INFERRED: 213 edges (avg confidence: 0.83)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `7dfcb049`
+- Built from commit: `0f3da4c4`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -62,15 +62,15 @@
 - K7: QEMU virtio devices (blk, gpu, input)
 - Graph<T>
 - Fdt
-- Research Track 2 Boot Drivers: Rust OS for Pixel 6 Pro
-- rtc.rs
+- virtio-blk/src/lib.rs
+- ProbeError
 - Sync: atomics_enabled
 - display.rs
 - kcore/src/smp.rs
 - Architecture: mmbitmap allocator no in
 - t2-1 Boot chain timing notes
 - t2-3 Rust driver architecture and REA notes
-- VirtioBlk<T, M>
+- Tid
 - Cargo: amba
 - pl011/src/lib.rs
 - virtio/src/pci.rs
@@ -79,30 +79,30 @@
 - MASTER_RESEARCH_PROMPT
 - Track 2 report: boot path and drivers for Pixel 6 Pro (RU)
 - input.rs
-- Pl031
-- Results
+- sched/src/lib.rs
+- with
 - Rust Ос Для Pixel 6 Pro: Broadcom BCM4389 WiFiBlu
 - Rust-for-Linux (mainline, v7.4-rc7)
 - queue.rs
-- .new
+- Domain
 - SamsungUart<I>
 - Rust Ос Для Pixel 6 Pro: Google Android memorysaf
 - DmaBuffer
 - Papers Rfl Memsafety: Android memorysafety vul
 - Architecture Platforms Ui: Chromium 70 memoryunsafe
 - K1: Exceptions, interrupt controller, timer
-- gpio.rs
+- ci.yml
 - user.rs
-- zones.rs
+- Distributor<D>
 - RESEARCH_TRACK_2_BOOT_DRIVERS brief
 - Roadmap: BootCell
 - Rust Ос Для Pixel 6 Pro: Atmosphere Practical Ver
 - K0: Boots in QEMU, reproducible baseline
-- Error
-- Timeline: timeliners
-- IoPageTable<M>
+- Status
+- Attributes
+- .attach
 - MockRam
-- mmio/src/mock.rs
+- MmioRegion
 - Architecture: Boot path entrys to kern
 - Proposed 15-milestone roadmap
 - Primarily-written-in-Rust OS definition
@@ -112,16 +112,16 @@
 - Transport
 - DmaMemory
 - &T
+- State
 - Architecture Platforms Ui: KWin
-- OwnedFrames
-- Rust Ос Для Pixel 6 Pro: Apache20 AOSP userspace
+- Outcome
 - Rust Ос Для Pixel 6 Pro: Asahi Linux
 - History Timelines: Jolla
 - Cmdline: Cmdlinea
 - Test Qemu: testqemush
 - BootCell
-- Rust Os Projects: AginxOS Linux  Rust user
-- .new
+- timeline.rs
+- .io
 - mmio.rs
 - Console
 - mmio/src/dma.rs
@@ -134,22 +134,25 @@
 - Lib: Stringsa
 - PciTransport<I>
 - Papers Rfl Memsafety: Rust DMA controversy Tor
+- Function
 - Qemu: qemush
+- syscall
 - FakeFunction
 - Transport
 - Function<C>
-- writes_reach_the_disk_and_read_back
+- Pl031
 - Rust Ос Для Pixel 6 Pro: Windows Phone  Windows 1
 - Architecture Platforms Ui: Android power profiles b
 - Error
 - CpuInterface
 - Error
-- mmio/src/mock.rs
+- Access
 - Readme: rusttoolchaintoml pinned
 - MmioTransport<I>
 - Phosh
 - Buffer
 - Formatter
+- &T
 - Nura (formerly postmarketOS)
 - Plasma Mobile
 - test-qemu.sh
@@ -189,38 +192,34 @@
 - enabled
 - kernel/src/pci.rs
 - FakeEcam
-- map_one
+- Tid
 - virtio/src/lib.rs
-- MmioRegion
+- Waiter
 - Address
 - Io
-- Pl061<I>
 - robustness.rs
 - Recommended learning resources
-- Edge
 - Bar
-- capability_lists_are_walked_and_loops_stop
-- .read8
 - Event
-- .io
-- Context<M>
-- new_root
-- &T
-- plan_fixtures.rs
+- Pl061<I>
+- gpio.rs
 - Trigger
-- .read32
+- Edge
+- .write16
 - .write64
+- .next
+- .new
 
 ## God Nodes (most connected - your core abstractions)
 1. `IrqCell` - 47 edges
-2. `MockIo` - 44 edges
+2. `MockIo` - 42 edges
 3. `BootCell` - 40 edges
 4. `Node` - 39 edges
 5. `Q19–Q20 notes: Single-developer porting roadmap (Pixel 6 Pro/GS101) and learning resources` - 39 edges
-6. `MockRam` - 36 edges
-7. `PhysRange` - 35 edges
-8. `MmioRegion` - 34 edges
-9. `Fdt` - 34 edges
+6. `PhysRange` - 35 edges
+7. `Fdt` - 35 edges
+8. `MockRam` - 35 edges
+9. `MmioRegion` - 34 edges
 10. `Transport` - 33 edges
 
 ## Surprising Connections (you probably didn't know these)
@@ -228,8 +227,8 @@
   CLAUDE.md → docs/kernel/ARCHITECTURE.md
 - `Rule: no hard-coded board addresses (discover from DT)` --semantically_similar_to--> `No board addresses in code (all from device tree)`  [INFERRED] [semantically similar]
   CLAUDE.md → docs/kernel/ARCHITECTURE.md
-- `run()` --calls--> `claim_mmio()`  [INFERRED]
-  kernel/src/selftest.rs → crates/kcore/src/resources.rs
+- `user_fault()` --references--> `Esr`  [INFERRED]
+  kernel/src/process.rs → crates/kcore/src/exception.rs
 - `mmu_tests()` --references--> `Esr`  [INFERRED]
   kernel/src/selftest.rs → crates/kcore/src/exception.rs
 - `PHANDLE` --references--> `BootCell`  [EXTRACTED]
@@ -242,16 +241,15 @@
 - 2-file cycle: `crates/drivers/virtio/src/lib.rs -> crates/drivers/virtio/src/mmio.rs -> crates/drivers/virtio/src/lib.rs`
 - 2-file cycle: `crates/drivers/virtio/src/lib.rs -> crates/drivers/virtio/src/queue.rs -> crates/drivers/virtio/src/lib.rs`
 - 2-file cycle: `crates/drivers/virtio/src/lib.rs -> crates/drivers/virtio/src/transport.rs -> crates/drivers/virtio/src/lib.rs`
-- 2-file cycle: `crates/drivers/smmu-v3/src/lib.rs -> crates/drivers/smmu-v3/src/pagetable.rs -> crates/drivers/smmu-v3/src/lib.rs`
-- 3-file cycle: `crates/drivers/virtio/src/lib.rs -> crates/drivers/virtio/src/pci.rs -> crates/drivers/virtio/src/queue.rs -> crates/drivers/virtio/src/lib.rs`
-- 3-file cycle: `crates/drivers/virtio/src/lib.rs -> crates/drivers/virtio/src/pci.rs -> crates/drivers/virtio/src/transport.rs -> crates/drivers/virtio/src/lib.rs`
 - 3-file cycle: `crates/drivers/virtio/src/lib.rs -> crates/drivers/virtio/src/mock.rs -> crates/drivers/virtio/src/transport.rs -> crates/drivers/virtio/src/lib.rs`
 - 3-file cycle: `crates/drivers/virtio/src/lib.rs -> crates/drivers/virtio/src/mock.rs -> crates/drivers/virtio/src/mmio.rs -> crates/drivers/virtio/src/lib.rs`
+- 3-file cycle: `crates/drivers/virtio/src/lib.rs -> crates/drivers/virtio/src/pci.rs -> crates/drivers/virtio/src/queue.rs -> crates/drivers/virtio/src/lib.rs`
+- 3-file cycle: `crates/drivers/virtio/src/lib.rs -> crates/drivers/virtio/src/pci.rs -> crates/drivers/virtio/src/transport.rs -> crates/drivers/virtio/src/lib.rs`
 - 3-file cycle: `crates/drivers/virtio/src/lib.rs -> crates/drivers/virtio/src/mmio.rs -> crates/drivers/virtio/src/transport.rs -> crates/drivers/virtio/src/lib.rs`
 - 3-file cycle: `crates/drivers/virtio/src/lib.rs -> crates/drivers/virtio/src/transport.rs -> crates/drivers/virtio/src/queue.rs -> crates/drivers/virtio/src/lib.rs`
-- 4-file cycle: `crates/drivers/virtio/src/lib.rs -> crates/drivers/virtio/src/pci.rs -> crates/drivers/virtio/src/transport.rs -> crates/drivers/virtio/src/queue.rs -> crates/drivers/virtio/src/lib.rs`
 - 4-file cycle: `crates/drivers/virtio/src/lib.rs -> crates/drivers/virtio/src/mock.rs -> crates/drivers/virtio/src/transport.rs -> crates/drivers/virtio/src/queue.rs -> crates/drivers/virtio/src/lib.rs`
 - 4-file cycle: `crates/drivers/virtio/src/lib.rs -> crates/drivers/virtio/src/mock.rs -> crates/drivers/virtio/src/mmio.rs -> crates/drivers/virtio/src/transport.rs -> crates/drivers/virtio/src/lib.rs`
+- 4-file cycle: `crates/drivers/virtio/src/lib.rs -> crates/drivers/virtio/src/pci.rs -> crates/drivers/virtio/src/transport.rs -> crates/drivers/virtio/src/queue.rs -> crates/drivers/virtio/src/lib.rs`
 - 4-file cycle: `crates/drivers/virtio/src/lib.rs -> crates/drivers/virtio/src/mmio.rs -> crates/drivers/virtio/src/transport.rs -> crates/drivers/virtio/src/queue.rs -> crates/drivers/virtio/src/lib.rs`
 - 5-file cycle: `crates/drivers/virtio/src/lib.rs -> crates/drivers/virtio/src/mock.rs -> crates/drivers/virtio/src/mmio.rs -> crates/drivers/virtio/src/transport.rs -> crates/drivers/virtio/src/queue.rs -> crates/drivers/virtio/src/lib.rs`
 
@@ -275,19 +273,19 @@
 - **DMA safety depends on IOMMU control (SysMMU v8 / S2MPU) before driver isolation** — docs_research_notes_трек_2_загрузка_и_драйверы_t2_2_hardware_inventory_camera_sysmmu_v8, docs_research_notes_трек_2_загрузка_и_драйверы_t2_2_hardware_inventory_camera_s2mpu, docs_research_notes_трек_2_загрузка_и_драйверы_t2_3_rust_driver_arch_rea_rfl_dma_coherent, docs_research_notes_трек_2_загрузка_и_драйверы_t2_3_rust_driver_arch_rea_framekernel, docs_reports_трек_2_загрузка_и_драйверы_pixel_6_pro_e4_dma_state [INFERRED 0.85]
 - **Pixel 6 Pro custom kernel boot flow** — docs_research_notes_rust_ос_для_pixel_6_pro_q05_06_uart_bootchain_bootloader_unlock, docs_research_notes_rust_ос_для_pixel_6_pro_q05_06_uart_bootchain_disable_verification, docs_research_notes_rust_ос_для_pixel_6_pro_q05_06_uart_bootchain_lk_pixel_loader, docs_research_notes_rust_ос_для_pixel_6_pro_q05_06_uart_bootchain_avb2, docs_research_notes_rust_ос_для_pixel_6_pro_q05_06_uart_bootchain_boot_header_v4, docs_research_notes_rust_ос_для_pixel_6_pro_q05_06_uart_bootchain_vendor_boot, docs_research_notes_rust_ос_для_pixel_6_pro_q05_06_uart_bootchain_dtbo_board_id_overlays, docs_research_notes_rust_ос_для_pixel_6_pro_q05_06_uart_bootchain_bootloader_dt_constraints [INFERRED 0.85]
 
-## Communities (217 total, 67 thin omitted)
+## Communities (212 total, 60 thin omitted)
 
 ### Community 0 - "GS101 Mainline Linux Support"
 Cohesion: 0.05
 Nodes (75): Q1 — Mainline Linux support for GS101 (Pixel 6/6 Pro) per subsystem, ACPM firmware IPC (exynos-acpm), ACPM-TMU thermal driver (v7.4-rc1, no DT node), André Draszik (Linaro), clk-gs101 CMU clock driver, CPU DVFS via ACPM clocks + cpufreq-dt OPP tables, Google downstream kernel/gs + kernel/google-modules, Exynos mailbox (google,gs101-mbox) (+67 more)
 
 ### Community 1 - "PhysRange"
-Cohesion: 0.11
-Nodes (14): compute(), MAX_RANGES, add_merges_overlapping_and_adjacent(), align_down(), align_up(), Builder, Builder<N>, capacity_error_leaves_set_unchanged() (+6 more)
+Cohesion: 0.06
+Nodes (32): init_frames(), PAGE_SHIFT, PAGE_SIZE, compute(), MAX_RANGES, Plan, Ranges, Reservation (+24 more)
 
 ### Community 2 - "process.rs"
-Cohesion: 0.06
-Nodes (45): attrs_for(), before_user_return(), BY_TID, bytes_written(), current_pid(), DISPLAY_INFO, EFAULT, EINVAL (+37 more)
+Cohesion: 0.08
+Nodes (24): attrs_for(), DISPLAY_INFO, EFAULT, EINVAL, EIO, ENODEV, ENOSYS, EXIT (+16 more)
 
 ### Community 3 - "super"
 Cohesion: 0.08
@@ -299,7 +297,7 @@ Nodes (21): Call, call_async(), call(), CpuDesc, cpus(), CPUS, IPI_CALL, IPI_PIN
 
 ### Community 5 - "selftest.rs"
 Cohesion: 0.06
-Nodes (29): BRK_HITS, CONTENDED, DATA_PROBE, DISK_WRITE_TAG, EC_DABT_LOWER, EC_SYSREG_TRAP, EXPECTED_FAULT, FAULT_ESR (+21 more)
+Nodes (46): block_tests(), BRK_HITS, CONTENDED, DATA_PROBE, devgraph_test(), device_tests(), disk_pattern(), DISK_WRITE_TAG (+38 more)
 
 ### Community 6 - "CPU And GIC Sysregs"
 Cohesion: 0.06
@@ -310,12 +308,12 @@ Cohesion: 0.08
 Nodes (31): Console, DISPLAY_INFO, display_info(), EFAULT, EINVAL, EIO, ENODEV, ENOSYS (+23 more)
 
 ### Community 8 - "Pixel Hardware And Camera Inventory"
-Cohesion: 0.15
-Nodes (16): add_ram(), ClaimError, AddressOverflow, AlreadyClaimed, Empty, MapFailed, OverlapsRam, TableFull (+8 more)
+Cohesion: 0.14
+Nodes (17): add_ram(), claim_mmio(), ClaimError, AddressOverflow, AlreadyClaimed, Empty, MapFailed, OverlapsRam (+9 more)
 
 ### Community 9 - "interrupts.rs"
-Cohesion: 0.15
-Nodes (15): Redistributor, FRAMES, Gic, GIC, HANDLERS, HandlerTable, init_secondary(), init_this_cpu() (+7 more)
+Cohesion: 0.16
+Nodes (14): FRAMES, Gic, GIC, HANDLERS, HandlerTable, init_secondary(), init_this_cpu(), local_frame() (+6 more)
 
 ### Community 10 - "PL061 GPIO Driver"
 Cohesion: 0.05
@@ -323,15 +321,15 @@ Nodes (32): CTLR, CTLR_ARE_NS, CTLR_ENABLE_G1, CTLR_ENABLE_G1A, CTLR_RWP, DEFAUL
 
 ### Community 11 - "DT Node Navigation"
 Cohesion: 0.06
-Nodes (40): alloc_frames(), alloc_pages_raw(), ALLOCATOR, clean_dcache(), __data_start, dcache_line(), EARLY_POOL_PAGES, enable() (+32 more)
+Nodes (36): ALLOCATOR, clean_dcache(), __data_start, dcache_line(), EARLY_POOL_PAGES, enable(), enable_mmu(), frame_stats() (+28 more)
 
 ### Community 12 - "Fdt"
 Cohesion: 0.08
-Nodes (16): Fdt, InterruptMap, PropIter, Region, gic_regions(), QEMU, QEMU_EL2, RAVEN (+8 more)
+Nodes (17): Fdt, InterruptMap, NodeIter, PropIter, Region, gic_regions(), QEMU, QEMU_EL2 (+9 more)
 
 ### Community 13 - "check_access"
 Cohesion: 0.16
-Nodes (5): check_access(), read16(), read64(), read8(), write32()
+Nodes (5): check_access(), read16(), read8(), write32(), write8()
 
 ### Community 14 - "Kernel Interrupt Routing"
 Cohesion: 0.13
@@ -342,12 +340,12 @@ Cohesion: 0.11
 Nodes (31): Q19–Q20 notes: Single-developer porting roadmap (Pixel 6 Pro/GS101) and learning resources, Android bootloader (boot/vendor_boot/init_boot, A/B slots, AVB), android-mainline downstream branch, arm64 Linux boot protocol (MMU off, DTB in x0, EL2/EL1, GICv3 SRE), Arm Architecture Reference Manual A-profile (DDI 0487, Issue L.b), Arm 'Learn the architecture' AArch64 guides (exception model, MMU, GIC, timer), ARM System Developer's Guide (Sloss, Symes, Wright, 2004), The Asterinas Book (Rust framekernel, Linux ABI) (+23 more)
 
 ### Community 16 - "sched.rs"
-Cohesion: 0.05
-Nodes (60): Cpu, Error, BadCpu, BadPriority, BadTid, NotCurrent, exit_and_reap(), fairness_simulation() (+52 more)
+Cohesion: 0.08
+Nodes (26): exit(), init(), IPI_RESCHED, NEED_RESCHED, park(), park_timeout(), poke(), preempt_now_if_needed() (+18 more)
 
 ### Community 17 - "Rust OS Projects Survey"
 Cohesion: 0.08
-Nodes (26): BYTES_PER_PIXEL, CMD_GET_DISPLAY_INFO, CMD_RESOURCE_ATTACH_BACKING, CMD_RESOURCE_CREATE_2D, CMD_RESOURCE_FLUSH, CMD_SET_SCANOUT, CMD_TRANSFER_TO_HOST_2D, CONTROLQ (+18 more)
+Nodes (31): a_silent_device_times_out_and_is_reset(), BYTES_PER_PIXEL, CMD_GET_DISPLAY_INFO, CMD_RESOURCE_ATTACH_BACKING, CMD_RESOURCE_CREATE_2D, CMD_RESOURCE_FLUSH, CMD_SET_SCANOUT, CMD_TRANSFER_TO_HOST_2D (+23 more)
 
 ### Community 18 - "Roadmap And Learning Resources"
 Cohesion: 0.09
@@ -358,12 +356,12 @@ Cohesion: 0.03
 Nodes (74): ADDR_MASK_51_4, ADDR_MASK_51_5, ADDR_MASK_51_6, CACHE_WB, CD_A, CD_AA64, CD_ASET, CD_EPD1 (+66 more)
 
 ### Community 20 - "PL011 UART Driver"
-Cohesion: 0.12
-Nodes (17): a_silent_device_times_out_and_is_reset(), device_errors_are_reported(), Display<M>, drawing_and_flushing_clip_to_the_screen(), Error, Device, NoDisplay, NotAGpu (+9 more)
+Cohesion: 0.13
+Nodes (13): Display<M>, drawing_and_flushing_clip_to_the_screen(), Error, Device, NoDisplay, NotAGpu, Timeout, Transport (+5 more)
 
 ### Community 21 - "pagetable.rs"
-Cohesion: 0.10
-Nodes (20): Access, ReadOnly, ReadWrite, AF, AP_RDONLY, AP_UNPRIV, ATTR_IDX_CACHE, bad_addresses_are_refused() (+12 more)
+Cohesion: 0.07
+Nodes (25): Context<M>, Access, ReadOnly, ReadWrite, AF, AP_RDONLY, AP_UNPRIV, ATTR_IDX_CACHE (+17 more)
 
 ### Community 22 - "psci.rs"
 Cohesion: 0.15
@@ -386,48 +384,44 @@ Cohesion: 0.16
 Nodes (13): DIR, gpio(), IBE, IC, IE, IEV, IS, masked_data_read() (+5 more)
 
 ### Community 27 - "Fdt<'a>"
-Cohesion: 0.22
-Nodes (7): align4(), Children<'a>, cstr(), Fdt<'a>, NodeIter<'a>, Property, PropIter<'a>
+Cohesion: 0.29
+Nodes (6): align4(), Children<'a>, cstr(), NodeIter<'a>, Property, PropIter<'a>
 
 ### Community 28 - "mmio/src/mock.rs"
-Cohesion: 0.24
-Nodes (3): dma_buffers_share_ram_with_the_device_side(), MockDma, write_hook_models_side_effects()
+Cohesion: 0.10
+Nodes (16): aligned_allocations(), allocation_failure_injection(), dma_buffers_share_ram_with_the_device_side(), dma_overrun_panics(), misaligned_access_panics(), misaligned_narrow_access_panics(), MOCK_RAM_BASE, MockDma (+8 more)
 
 ### Community 29 - "pl031/src/lib.rs"
 Cohesion: 0.13
 Nodes (8): CR, DateTime, DR, ICR, IMSC, MR, PART_NUMBER, RIS
-
-### Community 30 - "MockRam"
-Cohesion: 0.20
-Nodes (4): aligned_allocations(), allocation_failure_injection(), dma_overrun_panics(), MockRam
 
 ### Community 31 - "fdt/src/lib.rs"
 Cohesion: 0.09
 Nodes (19): be64(), CELL_LISTS, FDT_BEGIN_NODE, FDT_END_NODE, FDT_MAGIC, FDT_NOP, FDT_PROP, HEADER_SIZE (+11 more)
 
 ### Community 32 - "thread.rs"
-Cohesion: 0.11
-Nodes (24): ASIDS, HEAP, ROOT, IrqCell, adopt_current(), Context, create(), current() (+16 more)
+Cohesion: 0.08
+Nodes (25): AddressSpace, ASIDS, HEAP, ROOT, UserFrames, IrqCell, adopt_current(), Context (+17 more)
 
 ### Community 33 - "Research Method And Evidence Rules"
 Cohesion: 0.11
 Nodes (22): Aero, ArceOS, aster-device (safe-Rust device model), Asterinas, Q7-Q8: Rust OS projects and Rust OS on real smartphones, Hermit unikernel, Hubris (Oxide), Kerla (+14 more)
 
 ### Community 34 - "GIC Errors And Polling"
-Cohesion: 0.19
-Nodes (9): Distributor<D>, Error, BadIntId, NoSystemRegisters, Timeout, poll(), Redistributor<R>, set_priority() (+1 more)
+Cohesion: 0.26
+Nodes (8): Error, BadIntId, NoSystemRegisters, Timeout, poll(), Redistributor<R>, set_priority(), set_trigger()
 
 ### Community 35 - "virtio-input/src/lib.rs"
-Cohesion: 0.10
-Nodes (19): buffers_are_recycled_indefinitely(), DEVICE_ID, Error, NotAnInputDevice, Transport, EV_ABS, EV_KEY, EV_REL (+11 more)
+Cohesion: 0.06
+Nodes (31): buffers_are_recycled_indefinitely(), DEVICE_ID, Error, NotAnInputDevice, Transport, EV_ABS, EV_KEY, EV_REL (+23 more)
 
 ### Community 36 - "iommu.rs"
-Cohesion: 0.09
-Nodes (23): DOMAIN, attach(), attach_scratch(), Attached, Burst, detach(), Domain, Driver (+15 more)
+Cohesion: 0.12
+Nodes (19): Context, attach(), attach_scratch(), Attached, Burst, Driver, Fault, FAULT_LOG (+11 more)
 
 ### Community 37 - "Fdt<'a>"
-Cohesion: 0.17
-Nodes (5): Children, Cpu, Node, NodeIter, phandle_list()
+Cohesion: 0.14
+Nodes (6): Children, Cpu, Fdt<'a>, InterruptMap<'a>, MapEntry, Node
 
 ### Community 38 - "Rust For Linux Drivers"
 Cohesion: 0.17
@@ -439,31 +433,35 @@ Nodes (18): DEFAULT_SPIN_LIMIT, fifo_mode_waits_for_tx_full_to_clear(), fifo_rec
 
 ### Community 40 - "paging.rs"
 Cohesion: 0.10
-Nodes (18): ADDR_MASK, AF, AP_EL0, AP_READ_ONLY, ATTR_INDEX_DEVICE, ATTR_INDEX_MASK, ATTR_INDEX_NORMAL, ENTRIES (+10 more)
+Nodes (25): ADDR_MASK, AF, AP_EL0, AP_READ_ONLY, ATTR_INDEX_DEVICE, ATTR_INDEX_MASK, ATTR_INDEX_NORMAL, ENTRIES (+17 more)
 
 ### Community 41 - "Mobile OS History"
 Cohesion: 0.14
-Nodes (18): Binding, build(), device_of(), DriverMatch, DtGraph, is_within(), Unmanaged, CMUS (+10 more)
+Nodes (17): Binding, build(), device_of(), DriverMatch, DtGraph, is_within(), CMUS, deps() (+9 more)
 
 ### Community 42 - "GIC CPU Interface Trait"
-Cohesion: 0.10
-Nodes (19): allocator(), attach(), bind(), Blk, CAPACITY, DEV, DISK, domain() (+11 more)
+Cohesion: 0.12
+Nodes (15): allocator(), attach(), bind(), Blk, CAPACITY, DISK, domain(), finish() (+7 more)
 
 ### Community 43 - "K7: QEMU virtio devices (blk, gpu, input)"
 Cohesion: 0.18
 Nodes (21): Devices and DMA (K7), Display: guest framebuffer on host resource 1 / scanout 0, mmio::dma::DmaMemory trait, QEMU metrics M2/M3/M4, virtio_mmio::mock::MockDevice, mmio MockRam (fake physical memory), SleepLock and Waiter::step (park until device IRQ), Boot timeline (timestamped phase boundaries) (+13 more)
 
 ### Community 44 - "Graph<T>"
-Cohesion: 0.11
-Nodes (14): Entry, Graph, Graph<T>, NodeId, Outcome, Absent, Bound, Cycle (+6 more)
+Cohesion: 0.18
+Nodes (6): Unmanaged, Entry, Graph, Graph<T>, NodeId, Summary
 
 ### Community 45 - "Fdt"
 Cohesion: 0.21
 Nodes (13): BOOT_INFO, BootInfo, dtb_slice(), __image_end, kcore_boot_main(), kernel_main(), MAX_DTB_SIZE, banner() (+5 more)
 
-### Community 46 - "Research Track 2 Boot Drivers: Rust OS for Pixel 6 Pro"
-Cohesion: 0.10
-Nodes (17): CFG_CAPACITY, DATA, DEVICE_ID, F_FLUSH, F_RO, HEADER, MAX_SECTORS, QUEUE_SIZE (+9 more)
+### Community 46 - "virtio-blk/src/lib.rs"
+Cohesion: 0.05
+Nodes (50): a_device_that_needs_a_reset_fails_the_request(), a_failed_initialisation_leaves_the_device_reset(), allocation_failure_is_an_error_not_a_panic(), an_abandoned_request_resets_the_device(), bad_requests_never_reach_the_device(), Blk, CFG_CAPACITY, DATA (+42 more)
+
+### Community 47 - "ProbeError"
+Cohesion: 0.12
+Nodes (16): ProbeError, Absent, Failed, TimedOut, Driver, driver(), DRIVERS, no_psci() (+8 more)
 
 ### Community 49 - "display.rs"
 Cohesion: 0.15
@@ -485,9 +483,9 @@ Nodes (16): Boot levers sized by Google measurements (§3.4), Boot stages and wh
 Cohesion: 0.14
 Nodes (23): Open drivers: licenses and maturity (§5.2), REA usefulness assessment (§8), Risk register R1–R12 (§10), Rust driver architecture recommendation: framekernel (§7.2), t2-3 Rust driver architecture and REA notes, Asterinas framekernel, Kestrel (framekernel, OnePlus 6), Microkernel (drivers as processes) option (+15 more)
 
-### Community 54 - "VirtioBlk<T, M>"
+### Community 54 - "Tid"
 Cohesion: 0.21
-Nodes (3): an_abandoned_request_resets_the_device(), one_request_at_a_time(), VirtioBlk<T, M>
+Nodes (8): Cpu, Error, BadCpu, BadPriority, BadTid, NotCurrent, Scheduler, Thread
 
 ### Community 55 - "Cargo: amba"
 Cohesion: 0.19
@@ -499,15 +497,15 @@ Nodes (15): CR, CR_RXE, CR_TXE, CR_UARTEN, DEFAULT_SPIN_LIMIT, DR, enable_preser
 
 ### Community 57 - "virtio/src/pci.rs"
 Cohesion: 0.07
-Nodes (27): Function, dropping_the_transport_resets_the_device(), CACHED_QUEUES, CAP_COMMON, CAP_DEVICE, CAP_ISR, CAP_NOTIFY, COMMON_SIZE (+19 more)
+Nodes (25): dropping_the_transport_resets_the_device(), CACHED_QUEUES, CAP_COMMON, CAP_DEVICE, CAP_ISR, CAP_NOTIFY, COMMON_SIZE, CONFIG_GENERATION (+17 more)
 
 ### Community 58 - "AddressSpace"
-Cohesion: 0.14
-Nodes (6): AddressSpace, alloc_asid(), free_asid(), free_pages_raw(), UserFrames, zero_frame()
+Cohesion: 0.15
+Nodes (7): alloc_asid(), alloc_frames(), alloc_pages_raw(), free_asid(), free_pages_raw(), OwnedFrames, zero_frame()
 
 ### Community 59 - "wait.rs"
-Cohesion: 0.11
-Nodes (10): Guard, Guard<'_, T>, SleepLock, SleepLock<T>, Slot, Absent, Free, Held (+2 more)
+Cohesion: 0.15
+Nodes (9): Guard, Guard<'_, T>, SleepLock, SleepLock<T>, Slot, Absent, Free, Held (+1 more)
 
 ### Community 60 - "MASTER_RESEARCH_PROMPT"
 Cohesion: 0.17
@@ -518,16 +516,16 @@ Cohesion: 0.24
 Nodes (12): Track 2 report: boot path and drivers for Pixel 6 Pro (RU), ABL requirements for our image (header v4, /chosen/bootargs, fastboot boot) (§3.2), Benchmark plan M1–M8 (§9), CNTVCT_EL0 phase timestamps (T0) built-in measurement, E3: ABL boots non-Linux image, report CurrentEL over UART, Quick validation experiments E1–E8 (§11.2), Initialization dependency graph (PSCI, CMU, ACPM, SysMMU, UFS, USB, simplefb, touch) (§4.2), Proposed boot architecture phases 0–4 (§4.1) (+4 more)
 
 ### Community 62 - "input.rs"
-Cohesion: 0.09
-Nodes (33): Event, bind(), DEVICE, Input, is_present(), PENDING_PRESS, PRESS, Queue (+25 more)
+Cohesion: 0.20
+Nodes (21): amba, devgraph, elf, fdt, gic-v3, hal, kcore, kernel (+13 more)
 
-### Community 63 - "Pl031"
-Cohesion: 0.24
-Nodes (5): Pl031, Pl031<I>, rtc(), starts_a_stopped_counter_and_arms_alarm(), RTC
+### Community 63 - "sched/src/lib.rs"
+Cohesion: 0.25
+Nodes (14): exit_and_reap(), fairness_simulation(), idle_cannot_block_or_exit(), idle_runs_only_when_nothing_else_can(), next_tid_predicts_add_and_ids_are_not_reused(), one_cpu(), per_cpu_queues_are_independent(), PRIORITIES (+6 more)
 
-### Community 64 - "Results"
-Cohesion: 0.28
-Nodes (17): block_tests(), devgraph_test(), device_tests(), disk_pattern(), display_test(), frame_test(), heap_test(), iommu_tests() (+9 more)
+### Community 64 - "with"
+Cohesion: 0.05
+Nodes (36): concurrency, cancel-in-progress, group, env, CARGO_INCREMENTAL, CARGO_TERM_COLOR, REPEAT, repeat (+28 more)
 
 ### Community 65 - "Rust Ос Для Pixel 6 Pro: Broadcom BCM4389 WiFiBlu"
 Cohesion: 0.15
@@ -538,12 +536,12 @@ Cohesion: 0.13
 Nodes (16): Asix AX88796B Rust PHY driver, DRM panic QR code (Rust), Miguel Ojeda, nova-core (NVIDIA GSP), nova-drm, Pixel 6 Pro, T-HEAD TH1520 PWM (Rust), AMCC QT2025 Rust PHY driver (+8 more)
 
 ### Community 67 - "queue.rs"
-Cohesion: 0.11
+Cohesion: 0.12
 Nodes (15): a_device_naming_a_bad_descriptor_is_caught(), Buffer, chains_are_written_as_the_device_reads_them(), complete(), completion_frees_descriptors_for_reuse(), DESC_F_NEXT, DESC_F_WRITE, DESC_SIZE (+7 more)
 
-### Community 68 - ".new"
-Cohesion: 0.22
-Nodes (8): a_device_that_needs_a_reset_fails_the_request(), a_failed_initialisation_leaves_the_device_reset(), allocation_failure_is_an_error_not_a_panic(), bad_requests_never_reach_the_device(), disk(), NotABlockDevice, read_only_devices_refuse_writes(), reads_into_a_lent_buffer()
+### Community 68 - "Domain"
+Cohesion: 0.15
+Nodes (8): DOMAIN, Allocator, Direct, Mapped, detach(), Domain, Mapped, mapped_pages()
 
 ### Community 69 - "SamsungUart<I>"
 Cohesion: 0.31
@@ -565,17 +563,17 @@ Nodes (11): kernel/google-modules/raviole-device repository (gs101 branches), GN
 Cohesion: 0.16
 Nodes (12): Pre-commit checks (cargo test, cargo kclippy, test-qemu.sh), kcore::resources::claim_mmio (capability issuance), mmio::Io trait (bounds/alignment-checked access), MmioRegion (single ldr/str), mmio::mock::MockIo, SVC syscall ABI (x8 number, x0-x2 args), TrapFrame (288-byte) and exception vectors, EL1 virtual timer (100 Hz, absolute deadlines) (+4 more)
 
-### Community 75 - "gpio.rs"
-Cohesion: 0.17
-Nodes (12): ProbeError, Absent, Failed, TimedOut, Controller, CONTROLLER, KEY_POWER, KEYS (+4 more)
+### Community 75 - "ci.yml"
+Cohesion: 0.07
+Nodes (32): concurrency, cancel-in-progress, group, env, CARGO_INCREMENTAL, CARGO_TERM_COLOR, name, runs-on (+24 more)
 
 ### Community 76 - "user.rs"
 Cohesion: 0.24
 Nodes (11): EC_DABT_CURRENT, USER_BASE, USER_TOP, copy_from_user(), copy_to_user(), enter_user(), Fault, kcore_copy_from_user() (+3 more)
 
-### Community 77 - "zones.rs"
-Cohesion: 0.20
-Nodes (12): PAGE_SHIFT, PAGE_SIZE, Ranges, discontiguous_banks_allocate_only_usable_memory(), layout(), MAX_ZONES, MIB, r() (+4 more)
+### Community 77 - "Distributor<D>"
+Cohesion: 0.19
+Nodes (4): Distributor, Distributor<D>, distributor_reports_rwp_timeout(), redistributor_wake_timeout()
 
 ### Community 78 - "RESEARCH_TRACK_2_BOOT_DRIVERS brief"
 Cohesion: 0.18
@@ -586,32 +584,32 @@ Cohesion: 0.16
 Nodes (13): Jeremy Soller, Kestrel on OnePlus 6 (SDM845, enchilada), Orbital (Redox display/login), Paul Sajna (sajattack), postmarketOS, Redox issue #367 / 2015 Lumia photo, Redox OS on BlackBerry KEY2 LE (Sep 2025), Redox OS (+5 more)
 
 ### Community 80 - "Rust Ос Для Pixel 6 Pro: Atmosphere Practical Ver"
-Cohesion: 0.17
-Nodes (13): Cmdline, Devices, DEVICES, Driver, driver(), DRIVERS, no_psci(), print() (+5 more)
+Cohesion: 0.24
+Nodes (7): Cmdline, Devices, DEVICES, print(), print_devices(), probe_all(), PROBE_BUDGET_MS
 
 ### Community 81 - "K0: Boots in QEMU, reproducible baseline"
 Cohesion: 0.22
 Nodes (9): Boot path (entry.s to kernel_main phases), BootInfo hand-off to kernel_main, EL2 to EL1 drop, Linux arm64 Image header, PIE self-relocation (R_AARCH64_RELATIVE only), K0: Boots in QEMU, reproducible baseline, scripts/build.sh (Image + Image.lz4, header-checked), tools/check-image.py (Image header/relocation checker) (+1 more)
 
-### Community 82 - "Error"
-Cohesion: 0.15
-Nodes (12): Error, BadLength, BadStatus, Broken, Busy, DeviceFailed, IoError, NoFlush (+4 more)
+### Community 82 - "Status"
+Cohesion: 0.21
+Nodes (13): BY_TID, bytes_written(), kill(), list(), Pid, Process, PROCS, Status (+5 more)
 
-### Community 83 - "Timeline: timeliners"
-Cohesion: 0.17
-Nodes (12): Attributes, .DEVICE, .KERNEL_DATA, .KERNEL_RODATA, .KERNEL_TEXT, .USER_DATA, .USER_RODATA, .USER_TEXT (+4 more)
+### Community 83 - "Attributes"
+Cohesion: 0.12
+Nodes (21): Attributes, .DEVICE, .KERNEL_DATA, .KERNEL_RODATA, .KERNEL_TEXT, .USER_DATA, .USER_RODATA, .USER_TEXT (+13 more)
 
-### Community 84 - "IoPageTable<M>"
-Cohesion: 0.27
-Nodes (3): index(), IoPageTable<M>, maps_walk_three_levels()
+### Community 84 - ".attach"
+Cohesion: 0.30
+Nodes (8): a_command_error_stops_the_driver(), cfgi_cd(), cfgi_ste(), Cmd, detaching_cuts_the_stream_off(), tlbi_asid(), tlbi_va(), unmapping_invalidates_cached_translations()
 
 ### Community 85 - "MockRam"
-Cohesion: 0.08
-Nodes (12): MAGIC_VALUE, Desc, Handler, MockDevice, process(), push_used(), Queue, RAM_SIZE (+4 more)
+Cohesion: 0.14
+Nodes (8): Handler, MockDevice, process(), push_used(), Queue, RAM_SIZE, set_half(), State
 
-### Community 86 - "mmio/src/mock.rs"
+### Community 86 - "MmioRegion"
 Cohesion: 0.20
-Nodes (8): misaligned_access_panics(), misaligned_narrow_access_panics(), MOCK_RAM_BASE, narrow_accesses_are_logged_with_their_width(), out_of_bounds_access_panics(), PAGE, Ram, scripted_reads_then_stored_value()
+Nodes (4): MmioRegion, MmioView, read32(), REGS
 
 ### Community 87 - "Architecture: Boot path entrys to kern"
 Cohesion: 0.27
@@ -626,8 +624,8 @@ Cohesion: 0.15
 Nodes (15): Asterinas framekernel, ASTERINAS framekernel paper (USENIX ATC 2025), GPL-2.0 (Linux kernel license), Hermit unikernel, Hubris, Kestrel framekernel, Linux-syscall-note boundary, moss kernel (+7 more)
 
 ### Community 90 - "Node<'a>"
-Cohesion: 0.15
-Nodes (5): be32(), InterruptMap<'a>, Interrupts, Node<'a>, Strings
+Cohesion: 0.16
+Nodes (5): be32(), Interrupts, Node<'a>, phandle_list(), Strings
 
 ### Community 91 - "model.rs"
 Cohesion: 0.09
@@ -641,41 +639,49 @@ Nodes (13): affinity(), mpidr(), SELFTEST_BRK_IMM, enable_group1(), enable_syste
 Cohesion: 0.13
 Nodes (3): NoAlloc<M>, DmaAllocator, &T
 
+### Community 96 - "State"
+Cohesion: 0.33
+Nodes (6): State, Blocked, Exited, Runnable, Running, Sleeping
+
 ### Community 97 - "Architecture Platforms Ui: KWin"
 Cohesion: 0.31
 Nodes (8): absent_devices_block_dependents_but_are_healthy(), clock(), cycles_are_reported_not_probed(), diamond_probes_in_dependency_order_with_waves(), early_nodes_satisfy_dependents_and_are_not_probed(), failure_skips_only_dependents(), optional_edge_on_a_cycle_is_relaxed(), optional_edges_order_but_never_block()
 
-### Community 99 - "Rust Ос Для Pixel 6 Pro: Apache20 AOSP userspace"
-Cohesion: 0.29
-Nodes (6): Inflight, Kind, Flush, Read, Write, VirtioBlk
+### Community 98 - "Outcome"
+Cohesion: 0.18
+Nodes (9): Outcome, Absent, Bound, Cycle, Early, Failed, Pending, Skipped (+1 more)
 
 ### Community 100 - "Rust Ос Для Pixel 6 Pro: Asahi Linux"
 Cohesion: 0.38
 Nodes (5): Error, BadLayout, BadMagic, Truncated, UnsupportedVersion
 
 ### Community 101 - "History Timelines: Jolla"
-Cohesion: 0.28
-Nodes (8): before_user_return(), Esr, fatal(), kcore_exception_entry(), TrapFrame, fixup_copy_fault(), user_fault(), sync_hook()
+Cohesion: 0.30
+Nodes (7): before_user_return(), Esr, fatal(), kcore_exception_entry(), TrapFrame, fixup_copy_fault(), sync_hook()
 
 ### Community 102 - "Cmdline: Cmdlinea"
-Cohesion: 0.26
+Cohesion: 0.29
 Nodes (4): atomics_enabled(), SpinLock, OUTPUT, DIST_LOCK
 
 ### Community 103 - "Test Qemu: testqemush"
 Cohesion: 0.22
 Nodes (11): Google Android memory-safety vulnerability data, FerroLens preprint (arXiv 2612.15912), Mali-G78 GPU (Valhall JM), Mesa Panfrost (pan_model.c), Panfrost driver, Panthor driver, Rust for Linux: Understanding the Security Impact (ACSAC 2024), An Empirical Study of Rust-for-Linux (USENIX ATC 2024) (+3 more)
 
-### Community 105 - "Rust Os Projects: AginxOS Linux  Rust user"
+### Community 104 - "BootCell"
+Cohesion: 0.25
+Nodes (4): ATOMICS, BootCell, FREQUENCY, PERIOD
+
+### Community 105 - "timeline.rs"
 Cohesion: 0.29
 Nodes (8): mark(), MAX, print(), record(), since_entry_us(), snapshot(), Timeline, TIMELINE
 
-### Community 106 - ".new"
-Cohesion: 0.22
-Nodes (5): Distributor, distributor_reports_rwp_timeout(), enable_spi_configures_route_trigger_priority(), irouter_value(), redistributor_wake_timeout()
+### Community 106 - ".io"
+Cohesion: 0.20
+Nodes (9): distributor_init_sequence(), enable_sgi(), enable_spi_configures_route_trigger_priority(), enable_virtual_timer_ppi(), find_redistributor(), irouter_value(), Redistributor, redistributor_wakes_and_resets_ppis() (+1 more)
 
 ### Community 107 - "mmio.rs"
 Cohesion: 0.07
-Nodes (29): Identity, ack_interrupt(), CONFIG, CONFIG_GENERATION, DEVICE_FEATURES, DEVICE_FEATURES_SEL, DEVICE_ID, DRIVER_FEATURES (+21 more)
+Nodes (28): Identity, ack_interrupt(), CONFIG, CONFIG_GENERATION, DEVICE_FEATURES, DEVICE_FEATURES_SEL, DEVICE_ID, DRIVER_FEATURES (+20 more)
 
 ### Community 108 - "Console"
 Cohesion: 0.17
@@ -706,28 +712,36 @@ Cohesion: 0.20
 Nodes (10): Asahi Linux alpha release (2022-03-18), Asahi Apple GPU driver (OpenGL/ES, Vulkan 1.3 Honeykrisp), Asahi leadership change: marcan resigns, 7-person group (2025-02), Asahi Linux, Asahi M3 support merged into installer (2026-09-06), Fedora Asahi Remix, m1n1 bootloader, Asahi Linux M1 bring-up order (m1n1, USB-PD serial, AIC, FB console) (+2 more)
 
 ### Community 115 - "pci/src/dt.rs"
-Cohesion: 0.10
-Nodes (17): be32(), cells(), Error, BadRanges, EcamTooSmall, NoEcam, HostBridge<'a>, PLAIN_DT (+9 more)
+Cohesion: 0.12
+Nodes (16): be32(), cells(), Error, BadRanges, EcamTooSmall, NoEcam, HostBridge<'a>, PLAIN_DT (+8 more)
 
 ### Community 117 - "PciTransport<I>"
-Cohesion: 0.11
-Nodes (5): ack_interrupt(), Config, layout_is_read_from_the_capabilities(), PciTransport<I>, transitional_and_foreign_functions_are_refused()
+Cohesion: 0.12
+Nodes (4): ack_interrupt(), Config, PciTransport<I>, transitional_and_foreign_functions_are_refused()
 
 ### Community 118 - "Papers Rfl Memsafety: Rust DMA controversy Tor"
 Cohesion: 0.31
 Nodes (8): Device tree fixtures (fdt tests), gs101-raven-mainline.dtb (Pixel 6 Pro mainline DT), qemu-virt-gicv3.dtb, qemu-virt-gicv3-el2.dtb (virtualization=on, PSCI over SMC), qemu-virt-gicv3-smp4.dtb, fetch(), build-raven-dtb.sh script, try_fetch()
 
+### Community 119 - "Function"
+Cohesion: 0.29
+Nodes (3): Function, device_id(), layout_is_read_from_the_capabilities()
+
+### Community 121 - "syscall"
+Cohesion: 0.31
+Nodes (9): before_user_return(), current_pid(), fill_rect(), finish(), read_input(), Exited, syscall(), user_fault() (+1 more)
+
+### Community 122 - "FakeFunction"
+Cohesion: 0.18
+Nodes (3): bars_are_sized_and_placed(), capability_lists_are_walked_and_loops_stop(), FakeFunction
+
 ### Community 123 - "Transport"
 Cohesion: 0.19
 Nodes (4): each!, Transport, Mmio, Pci
 
-### Community 124 - "Function<C>"
+### Community 125 - "Pl031"
 Cohesion: 0.24
-Nodes (3): bars_are_sized_and_placed(), Capabilities, Function<C>
-
-### Community 125 - "writes_reach_the_disk_and_read_back"
-Cohesion: 0.40
-Nodes (4): Blk, reads_whole_sectors(), wait(), writes_reach_the_disk_and_read_back()
+Nodes (5): Pl031, Pl031<I>, rtc(), starts_a_stopped_counter_and_arms_alarm(), RTC
 
 ### Community 126 - "Rust Ос Для Pixel 6 Pro: Windows Phone  Windows 1"
 Cohesion: 0.25
@@ -746,12 +760,12 @@ Cohesion: 0.14
 Nodes (3): CpuInterface, dispatch(), SysregCpuInterface
 
 ### Community 130 - "Error"
-Cohesion: 0.12
-Nodes (21): a_command_error_stops_the_driver(), cfgi_cd(), cfgi_ste(), Cmd, Context, detaching_cuts_the_stream_off(), Error, AlreadyMapped (+13 more)
+Cohesion: 0.21
+Nodes (8): Error, AlreadyMapped, Command, Disabled, OutOfMemory, StreamOutOfRange, Timeout, Smmu<I, M>
 
-### Community 131 - "mmio/src/mock.rs"
-Cohesion: 0.13
-Nodes (12): Access, Read16, Read32, Read64, Read8, Write16, Write32, Write64 (+4 more)
+### Community 131 - "Access"
+Cohesion: 0.18
+Nodes (9): Access, Read16, Read32, Read64, Read8, Write16, Write32, Write64 (+1 more)
 
 ### Community 132 - "Readme: rusttoolchaintoml pinned"
 Cohesion: 0.25
@@ -762,8 +776,8 @@ Cohesion: 0.33
 Nodes (7): GNOME Calls, GTK3, phoc compositor, Phosh, Squeekboard (Rust OSK, unmaintained), Stevia OSK (phosh-osk-stevia), wlroots
 
 ### Community 135 - "Buffer"
-Cohesion: 0.12
-Nodes (6): Allocator, Direct, Mapped, Buffer, Direct, Mapped
+Cohesion: 0.21
+Nodes (3): Buffer, Direct, Mapped
 
 ### Community 138 - "Nura (formerly postmarketOS)"
 Cohesion: 0.50
@@ -786,12 +800,12 @@ Cohesion: 0.40
 Nodes (5): Jolla, Jolla Phone 2025 (Sailfish OS 5), Jolla court-ordered restructuring (2023), MeeGo, Sailfish OS
 
 ### Community 145 - "virtio.rs"
-Cohesion: 0.17
-Nodes (10): Layout, Region, on_event(), bind(), Binding, Mmio, Pci, label() (+2 more)
+Cohesion: 0.10
+Nodes (18): Layout, PciTransport, Region, DEV, DEV, DEV, on_event(), bind() (+10 more)
 
 ### Community 147 - "tick.rs"
-Cohesion: 0.20
-Nodes (14): arm_first_tick(), frequency(), FREQUENCY, HZ, on_tick(), PERIOD, period(), probe() (+6 more)
+Cohesion: 0.24
+Nodes (12): arm_first_tick(), frequency(), HZ, on_tick(), period(), probe(), running(), start_secondary() (+4 more)
 
 ### Community 149 - "Definition of 'primarily written in Rust'"
 Cohesion: 0.50
@@ -822,27 +836,23 @@ Cohesion: 0.27
 Nodes (10): CELL_ID0, decodes_ids(), DESIGNER_ARM, expect(), fake_id(), id_word(), identify(), PERIPH_ID0 (+2 more)
 
 ### Community 178 - "enabled"
-Cohesion: 0.25
-Nodes (8): a_stream_reaches_only_what_its_context_maps(), dropping_the_driver_leaves_the_smmu_aborting(), enabled(), events_are_decoded_and_acknowledged(), reset_enables_with_every_stream_aborting(), streams_outside_the_table_and_stall_capable_smmus(), TestSmmu, unmapping_invalidates_cached_translations()
+Cohesion: 0.29
+Nodes (7): a_stream_reaches_only_what_its_context_maps(), dropping_the_driver_leaves_the_smmu_aborting(), enabled(), events_are_decoded_and_acknowledged(), reset_enables_with_every_stream_aborting(), streams_outside_the_table_and_stall_capable_smmus(), TestSmmu
 
 ### Community 179 - "kernel/src/pci.rs"
-Cohesion: 0.12
-Nodes (9): HostBridge, Window, windows_hand_out_aligned_ranges(), claim_mmio(), bind_virtio(), probe(), Irq, Node (+1 more)
+Cohesion: 0.20
+Nodes (5): HostBridge, Window, windows_hand_out_aligned_ranges(), bind_virtio(), probe()
 
-### Community 181 - "map_one"
-Cohesion: 0.28
-Nodes (9): decode_leaf(), entry_size(), FakeMemory, index(), is_leaf(), map(), map_one(), shift() (+1 more)
+### Community 181 - "Tid"
+Cohesion: 0.32
+Nodes (7): Switch, Tid, current(), NAMES, thread(), ThreadInfo, threads()
 
 ### Community 182 - "virtio/src/lib.rs"
-Cohesion: 0.17
-Nodes (10): ACKNOWLEDGE, CONFIG_RETRIES, DRIVER, DRIVER_OK, F_ACCESS_PLATFORM, FAILED, FEATURES_OK, INT_CONFIG (+2 more)
-
-### Community 183 - "MmioRegion"
-Cohesion: 0.20
-Nodes (4): MmioRegion, MmioView, write16(), REGS
+Cohesion: 0.09
+Nodes (13): MAGIC_VALUE, ACKNOWLEDGE, CONFIG_RETRIES, DRIVER, DRIVER_OK, F_ACCESS_PLATFORM, F_VERSION_1, FAILED (+5 more)
 
 ### Community 184 - "Address"
-Cohesion: 0.43
+Cohesion: 0.27
 Nodes (3): Address, addresses_follow_the_ecam_and_rid_layouts(), enumerate()
 
 ### Community 188 - "robustness.rs"
@@ -853,29 +863,25 @@ Nodes (5): corrupted_inputs_do_not_panic(), exercise(), SEEDS, truncated_inputs_
 Cohesion: 0.33
 Nodes (6): Arm Architecture Reference Manual (DDI 0487), CS140e (Rust on AArch64 course), Recommended learning resources, MIT 6.1810 / xv6, Operating Systems: Three Easy Pieces, Writing an OS in Rust (phil-opp)
 
-### Community 190 - "Edge"
+### Community 191 - "Bar"
+Cohesion: 0.29
+Nodes (5): Bar, BarKind, Io, Memory32, Memory64
+
+### Community 199 - "gpio.rs"
+Cohesion: 0.33
+Nodes (4): Controller, CONTROLLER, KEY_POWER, KEYS
+
+### Community 200 - "Trigger"
+Cohesion: 0.40
+Nodes (5): decode_specifier(), Trigger, Edge, Level, LOCAL
+
+### Community 201 - "Edge"
 Cohesion: 0.50
 Nodes (4): Edge, Both, Falling, Rising
 
-### Community 191 - "Bar"
-Cohesion: 0.50
-Nodes (4): BarKind, Io, Memory32, Memory64
-
-### Community 197 - ".io"
-Cohesion: 0.28
-Nodes (6): distributor_init_sequence(), enable_sgi(), enable_virtual_timer_ppi(), find_redistributor(), redistributor_wakes_and_resets_ppis(), sleeping_redistributor()
-
-### Community 201 - "new_root"
-Cohesion: 0.43
-Nodes (7): identity_map_uses_blocks_and_pages(), new_root(), one_gib_block_when_aligned(), remapping_identically_is_allowed_differently_is_a_conflict(), reports_table_exhaustion(), user_descriptor_encoding(), w_xor_x_and_device_rules()
-
-### Community 206 - "plan_fixtures.rs"
-Cohesion: 0.53
-Nodes (4): Reservation, qemu_plan_excludes_kernel_and_dtb(), raven_no_map_regions_are_never_mapped(), reservations()
-
-### Community 208 - "Trigger"
-Cohesion: 0.40
-Nodes (5): decode_specifier(), Trigger, Edge, Level, LOCAL
+### Community 207 - ".new"
+Cohesion: 0.23
+Nodes (5): BadAddress, Unsupported, Features, Smmu, unsupported_smmus_are_refused()
 
 ## Ambiguous Edges - Review These
 - `Rust Android Binder` → `Pixel 6 Pro (raven)`  [AMBIGUOUS]
@@ -887,22 +893,22 @@ Nodes (5): decode_specifier(), Trigger, Edge, Level, LOCAL
 
 ## Knowledge Gaps
 - **315 isolated node(s):** `Builder<N>`, `BadLayout`, `BadMagic`, `Truncated`, `BadRanges` (+310 more)
-  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 1240 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
-- **67 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
+  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 1274 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
+- **60 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
 - **Why does `scripts/test-qemu.sh (acceptance suite)` connect `K1: Exceptions, interrupt controller, timer` to `init/src/main.rs`, `K7: QEMU virtio devices (blk, gpu, input)`?**
-  _High betweenness centrality (0.065) - this node is a cross-community bridge._
+  _High betweenness centrality (0.077) - this node is a cross-community bridge._
 - **What connects `Builder<N>`, `BadLayout`, `BadMagic` to the rest of the system?**
   _315 weakly-connected nodes found - possible documentation gaps or missing edges._
 - **Should `GS101 Mainline Linux Support` be split into smaller, more focused modules?**
   _Cohesion score 0.05058717253839205 - nodes in this community are weakly interconnected._
-- **Why does `IrqCell` connect `thread.rs` to `process.rs`, `GICv3 Driver Registers`, `Pixel Hardware And Camera Inventory`, `interrupts.rs`, `DT Node Navigation`, `sched.rs`, `tick.rs`, `iommu.rs`, `GIC CPU Interface Trait`, `rtc.rs`, `AddressSpace`, `wait.rs`, `input.rs`, `gpio.rs`, `Trigger`, `Cmdline: Cmdlinea`, `BootCell`, `Rust Os Projects: AginxOS Linux  Rust user`, `Qemu: qemush`?**
-  _High betweenness centrality (0.058) - this node is a cross-community bridge._
+- **Why does `IrqCell` connect `thread.rs` to `process.rs`, `GICv3 Driver Registers`, `Pixel Hardware And Camera Inventory`, `interrupts.rs`, `DT Node Navigation`, `sched.rs`, `tick.rs`, `virtio-input/src/lib.rs`, `iommu.rs`, `GIC CPU Interface Trait`, `ProbeError`, `Tid`, `wait.rs`, `Domain`, `gpio.rs`, `Trigger`, `Status`, `Cmdline: Cmdlinea`, `BootCell`, `timeline.rs`, `Qemu: qemush`?**
+  _High betweenness centrality (0.066) - this node is a cross-community bridge._
 - **Should `PhysRange` be split into smaller, more focused modules?**
-  _Cohesion score 0.1064102564102564 - nodes in this community are weakly interconnected._
+  _Cohesion score 0.06394230769230769 - nodes in this community are weakly interconnected._
 
 ### Low-confidence Hints
 _AMBIGUOUS edges — the extractor was unsure. Verify before acting on these._
