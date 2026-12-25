@@ -1,4 +1,4 @@
-//! The display: the first virtio GPU, showing one framebuffer.
+//! The display: the first virtio GPU (virtio-mmio or virtio-pci), showing one framebuffer.
 //!
 //! The probe draws the boot splash and flushes it; that flush completing is the `first-frame`
 //! timeline mark (metric M3: kernel entry → first frame). User space draws with the
@@ -7,18 +7,16 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use devgraph::ProbeError;
-use kcore::dma::{DmaBuffer, FrameDma};
 use kcore::sync::BootCell;
-use mmio::MmioRegion;
 use virtio_gpu::VirtioGpu;
 
 pub use virtio_gpu::Rect;
 
-use crate::devices::Probe;
+use crate::dma::Buffer;
+use crate::virtio::{Device, Transport};
 use crate::wait::{SleepLock, Waiter, deadline_ms};
 
-type Gpu = VirtioGpu<&'static MmioRegion, DmaBuffer>;
+type Gpu = VirtioGpu<Transport, Buffer>;
 
 /// Per command; QEMU answers in well under a millisecond.
 const TIMEOUT_MS: u64 = 500;
@@ -26,34 +24,51 @@ const TIMEOUT_MS: u64 = 500;
 pub const SPLASH_BACKGROUND: u32 = 0x0010_1828;
 pub const SPLASH_BAR: u32 = 0x00f0_a030;
 
-static REGS: BootCell<MmioRegion> = BootCell::new();
+static DEV: BootCell<&'static Device> = BootCell::new();
 static GPU: SleepLock<Gpu> = SleepLock::new();
 static WAITER: Waiter = Waiter::new();
 /// `width << 32 | height`; 0 = no display.
 static SIZE: AtomicU64 = AtomicU64::new(0);
 
-pub fn probe(p: &Probe, io: MmioRegion) -> Result<(), ProbeError> {
-    if REGS.get().is_some() {
-        return Err(ProbeError::Failed("only one display is supported"));
+pub fn bind(dev: &'static Device) -> Result<(), &'static str> {
+    if DEV.get().is_some() {
+        return Err("only one display is supported");
     }
-    let regs = REGS.set(io);
-    crate::interrupts::register_irq(p.node, 0, on_irq)?;
+    DEV.set(dev);
+    dev.register_irq(on_irq)?;
+    let dma = dev.dma()?;
+    dev.set_bus_master(true);
     let deadline = deadline_ms(TIMEOUT_MS);
     let mut wait = || WAITER.step(deadline);
-    let mut gpu =
-        Gpu::new(regs, &FrameDma, &mut wait).map_err(|e| ProbeError::Failed(e.as_str()))?;
+    let gpu = dev
+        .transport()
+        .and_then(|t| Gpu::new(t, &dma, &mut wait).map_err(|e| e.as_str()));
+    let mut gpu = match gpu {
+        Ok(gpu) => gpu,
+        Err(e) => {
+            dev.set_bus_master(false);
+            if let Some(domain) = dma.domain() {
+                let _ = crate::iommu::detach(domain);
+            }
+            return Err(e);
+        }
+    };
     let (w, h) = gpu.size();
     gpu.fill_rect(Rect::new(0, 0, w, h), SPLASH_BACKGROUND);
     gpu.fill_rect(Rect::new(w / 3, h / 2 - h / 48, w / 3, h / 24), SPLASH_BAR);
     gpu.flush(Rect::new(0, 0, w, h), &mut wait)
-        .map_err(|e| ProbeError::Failed(e.as_str()))?;
+        .map_err(|e| e.as_str())?;
     crate::timeline::mark("first-frame");
     kprintln!(
-        "  display    : {} {}x{}, first frame {} us after kernel entry (M3)",
-        p.node.path(),
+        "  display    : {} {}x{}, first frame {} us after kernel entry (M3){}",
+        dev.label,
         w,
         h,
-        crate::timeline::since_entry_us("first-frame")
+        crate::timeline::since_entry_us("first-frame"),
+        match dma.domain() {
+            Some(d) => alloc::format!(", DMA through IOMMU stream {:#x}", d.stream()),
+            None => alloc::string::String::new(),
+        }
     );
     SIZE.store(u64::from(w) << 32 | u64::from(h), Ordering::Relaxed);
     GPU.install(gpu);
@@ -61,8 +76,8 @@ pub fn probe(p: &Probe, io: MmioRegion) -> Result<(), ProbeError> {
 }
 
 fn on_irq() {
-    if let Some(regs) = REGS.get() {
-        virtio_mmio::transport::ack_interrupt(regs);
+    if let Some(dev) = DEV.get() {
+        dev.ack_interrupt();
     }
     WAITER.wake();
 }
@@ -86,4 +101,9 @@ pub fn fill(rect: Rect, color: u32) -> Result<(), &'static str> {
 /// The framebuffer pixel at `(x, y)`.
 pub fn pixel(x: u32, y: u32) -> Option<u32> {
     GPU.lock()?.pixel(x, y)
+}
+
+/// Bus address the GPU uses for its framebuffer (an IOVA behind an IOMMU).
+pub fn framebuffer_bus_address() -> Option<u64> {
+    GPU.lock()?.framebuffer_bus_address()
 }

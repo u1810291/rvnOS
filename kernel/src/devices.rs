@@ -80,6 +80,8 @@ pub static DRIVERS: &[Driver] = &[
     driver("pl061-gpio", &["arm,pl061"], crate::gpio::probe),
     driver("gpio-keys", &["gpio-keys"], crate::gpio::keys_probe),
     driver("virtio-mmio", &["virtio,mmio"], crate::virtio::probe),
+    driver("smmu-v3", &["arm,smmu-v3"], crate::iommu::probe),
+    driver("pci-host", &["pci-host-ecam-generic"], crate::pci::probe),
     driver("pl011", &["arm,pl011"], secondary_uart),
     driver("gs101-uart", &["google,gs101-uart"], secondary_uart),
     driver(

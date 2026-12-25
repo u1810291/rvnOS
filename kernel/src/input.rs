@@ -1,4 +1,5 @@
-//! Input: the first virtio input device, delivered to user space.
+//! Input: the first virtio input device (virtio-mmio or virtio-pci), delivered to user
+//! space.
 //!
 //! The interrupt handler drains the device's events into a bounded queue, stamped with the
 //! counter at interrupt time, and wakes the reader. One process reads at a time (the
@@ -12,16 +13,14 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use devgraph::ProbeError;
-use kcore::dma::{DmaBuffer, FrameDma};
 use kcore::sync::{BootCell, IrqCell};
-use mmio::MmioRegion;
 use virtio_input::{EV_KEY, Event, VirtioInput};
 
-use crate::devices::Probe;
+use crate::dma::Buffer;
 use crate::sched::{self, Tid};
+use crate::virtio::{Device, Transport};
 
-type Input = VirtioInput<&'static MmioRegion, DmaBuffer>;
+type Input = VirtioInput<Transport, Buffer>;
 
 const QUEUE_CAP: usize = 256;
 /// Key value of a press (evdev: 0 release, 1 press, 2 repeat).
@@ -41,7 +40,7 @@ struct Queue {
     dropped: u64,
 }
 
-static REGS: BootCell<MmioRegion> = BootCell::new();
+static DEV: BootCell<&'static Device> = BootCell::new();
 static DEVICE: IrqCell<Option<Input>> = IrqCell::new(None);
 static QUEUE: IrqCell<Queue> = IrqCell::new(Queue {
     events: VecDeque::new(),
@@ -53,25 +52,43 @@ static QUEUE: IrqCell<Queue> = IrqCell::new(Queue {
 /// frame (0 = none).
 static PENDING_PRESS: AtomicU64 = AtomicU64::new(0);
 
-pub fn probe(p: &Probe, io: MmioRegion) -> Result<(), ProbeError> {
-    if REGS.get().is_some() {
-        return Err(ProbeError::Failed("only one input device is supported"));
+pub fn bind(dev: &'static Device) -> Result<(), &'static str> {
+    if DEV.get().is_some() {
+        return Err("only one input device is supported");
     }
-    let regs = REGS.set(io);
-    let input = Input::new(regs, &FrameDma).map_err(|e| ProbeError::Failed(e.as_str()))?;
+    DEV.set(dev);
+    let dma = dev.dma()?;
+    dev.set_bus_master(true);
+    let input = dev
+        .transport()
+        .and_then(|t| Input::new(t, &dma).map_err(|e| e.as_str()));
+    let input = match input {
+        Ok(input) => input,
+        Err(e) => {
+            dev.set_bus_master(false);
+            if let Some(domain) = dma.domain() {
+                let _ = crate::iommu::detach(domain);
+            }
+            return Err(e);
+        }
+    };
     kprintln!(
-        "  input      : {} {} event buffers posted",
-        p.node.path(),
-        input.posted()
+        "  input      : {} {} event buffers posted{}",
+        dev.label,
+        input.posted(),
+        match dma.domain() {
+            Some(d) => alloc::format!(", DMA through IOMMU stream {:#x}", d.stream()),
+            None => alloc::string::String::new(),
+        }
     );
     DEVICE.with(|d| *d = Some(input));
-    crate::interrupts::register_irq(p.node, 0, on_irq)?;
+    dev.register_irq(on_irq)?;
     Ok(())
 }
 
 fn on_irq() {
-    if let Some(regs) = REGS.get() {
-        virtio_mmio::transport::ack_interrupt(regs);
+    if let Some(dev) = DEV.get() {
+        dev.ack_interrupt();
     }
     let now = kcore::timer::counter();
     let mut drained = 0;

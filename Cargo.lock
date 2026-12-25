@@ -55,15 +55,17 @@ dependencies = [
  "kcore",
  "mm",
  "mmio",
+ "pci",
  "pl011",
  "pl031",
  "pl061",
  "samsung-uart",
  "sched",
+ "smmu-v3",
+ "virtio",
  "virtio-blk",
  "virtio-gpu",
  "virtio-input",
- "virtio-mmio",
 ]
 
 [[package]]
@@ -76,6 +78,14 @@ dependencies = [
 [[package]]
 name = "mmio"
 version = "0.1.0"
+
+[[package]]
+name = "pci"
+version = "0.1.0"
+dependencies = [
+ "fdt",
+ "mmio",
+]
 
 [[package]]
 name = "pl011"
@@ -114,11 +124,26 @@ name = "sched"
 version = "0.1.0"
 
 [[package]]
+name = "smmu-v3"
+version = "0.1.0"
+dependencies = [
+ "mmio",
+]
+
+[[package]]
+name = "virtio"
+version = "0.1.0"
+dependencies = [
+ "mmio",
+ "pci",
+]
+
+[[package]]
 name = "virtio-blk"
 version = "0.1.0"
 dependencies = [
  "mmio",
- "virtio-mmio",
+ "virtio",
 ]
 
 [[package]]
@@ -126,7 +151,7 @@ name = "virtio-gpu"
 version = "0.1.0"
 dependencies = [
  "mmio",
- "virtio-mmio",
+ "virtio",
 ]
 
 [[package]]
@@ -134,12 +159,5 @@ name = "virtio-input"
 version = "0.1.0"
 dependencies = [
  "mmio",
- "virtio-mmio",
-]
-
-[[package]]
-name = "virtio-mmio"
-version = "0.1.0"
-dependencies = [
- "mmio",
+ "virtio",
 ]

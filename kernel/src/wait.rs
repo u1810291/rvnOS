@@ -89,6 +89,16 @@ impl<T> SleepLock<T> {
     }
 }
 
+impl<T> SleepLock<T> {
+    /// Removes the value (unbinding a driver), waiting while another thread holds it.
+    /// `None` if nothing was installed.
+    pub fn take(&self) -> Option<T> {
+        let mut guard = self.lock()?;
+        // The guard puts back nothing: the slot becomes Absent.
+        guard.value.take()
+    }
+}
+
 pub struct Guard<'a, T> {
     lock: &'a SleepLock<T>,
     value: Option<T>,
