@@ -29,7 +29,7 @@ jobs:
   suite:
     name: test-qemu.sh
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - name: Install the pinned toolchain

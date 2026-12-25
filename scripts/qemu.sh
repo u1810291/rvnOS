@@ -46,7 +46,8 @@ if [[ $WANT_DEVICES == 1 ]]; then
            -device virtio-gpu-device -device virtio-keyboard-device)
 elif [[ $WANT_PCI == 1 ]]; then
   MACHINE="$MACHINE$IOMMU"
-  MODERN="disable-legacy=on"; [[ -n $IOMMU && $PLATFORM == 1 ]] && MODERN="$MODERN,iommu_platform=on"
+  # romfile= (empty): the kernel never uses an option ROM, and distro QEMU packages often lack efi-virtio.rom.
+  MODERN="disable-legacy=on,romfile="; [[ -n $IOMMU && $PLATFORM == 1 ]] && MODERN="$MODERN,iommu_platform=on"
   DEVICES=(-drive "file=$DISK,if=none,format=raw,id=disk0" -device "virtio-blk-pci,drive=disk0,$MODERN"
            -device "virtio-gpu-pci,$MODERN" -device "virtio-keyboard-pci,$MODERN")
 fi
