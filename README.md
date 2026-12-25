@@ -55,3 +55,11 @@ scripts/qemu.sh --pci          # the same devices as PCI functions behind an SMM
 scripts/qemu.sh --el2 --append "selftest"
 scripts/qemu.sh --hvf --smp 4 --append "selftest devgraph.verbose"   # real cores (Apple Silicon)
 ```
+
+### CI
+
+`.github/workflows/ci.yml` runs on every push to `main` and every pull request: host tests,
+`cargo fmt --check`, `cargo kclippy` and the kernel image build. `qemu.yml` runs
+`scripts/test-qemu.sh` on a Linux runner (TCG only; the HVF rows need Apple Silicon and are
+skipped there). Run the same checks locally before pushing: `cargo test`, `cargo fmt --all
+--check`, `cargo kclippy`, `scripts/test-qemu.sh`.
