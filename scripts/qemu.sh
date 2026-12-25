@@ -56,7 +56,7 @@ CMD=(qemu-system-aarch64 -M "$MACHINE" ${ACCEL[@]+"${ACCEL[@]}"} -cpu "$CPU" -sm
 [[ $TIMEOUT -gt 0 ]] || exec "${CMD[@]}"
 
 # Watchdog: QEMU ignores SIGALRM-style timeouts, so kill it outright after TIMEOUT seconds.
-flag="$(mktemp -t qemu-timeout)"; rm -f "$flag"
+flag="$(mktemp "${TMPDIR:-/tmp}/qemu-timeout.XXXXXX")"; rm -f "$flag"
 "${CMD[@]}" & pid=$!
 # The watchdog must not hold the caller's stdout/stderr (a pipe would stay open until the
 # sleep ends) and must not leave its sleep behind when cancelled.

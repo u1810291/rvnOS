@@ -136,7 +136,7 @@ check "devices that bypass their IOMMU refused (3 functions, everything else pas
 session() { # name, device option, qemu.sh args...
   local name=$1 devices=$2; shift 2
   local log="$OUT/session-$name.log" shot="$OUT/session-$name.ppm" status=0
-  local sock; sock="$(mktemp -u -t qemu-mon).sock"
+  local sock; sock="$(mktemp -u "${TMPDIR:-/tmp}/qemu-mon.XXXXXX").sock"
   python3 tools/make-test-disk.py "$OUT/disk.img"
   rm -f "$shot"
   scripts/qemu.sh "$devices" --disk "$OUT/disk.img" --timeout 60 "$@" -- -monitor "unix:$sock,server,nowait" </dev/null >"$log" 2>&1 &
@@ -185,7 +185,7 @@ check "no lost wake-ups across 1,000,000 cross-CPU park/unpark hand-offs" '[[ $s
 
 # Power button: QEMU system_powerdown pulses PL061 GPIO 3 -> gpio-keys -> orderly power-off.
 log="$OUT/power-key.log"; status=0
-sock="$(mktemp -u -t qemu-mon).sock"
+sock="$(mktemp -u "${TMPDIR:-/tmp}/qemu-mon.XXXXXX").sock"
 scripts/qemu.sh --timeout 30 -- -monitor "unix:$sock,server,nowait" </dev/null >"$log" 2>&1 &
 qpid=$!
 for _ in $(seq 1 100); do grep -q "shell: type" "$log" 2>/dev/null && break; sleep 0.1; done
