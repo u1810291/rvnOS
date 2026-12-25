@@ -902,6 +902,143 @@ fn device_tests(r: &mut Results) {
         ),
         None => r.skip("virtio-input", "no virtio input device"),
     }
+    iommu_tests(r);
+}
+
+/// DMA isolation (K8): what the disk can and cannot reach through its IOMMU domain, and
+/// what unbinding gives back.
+fn iommu_tests(r: &mut Results) {
+    use crate::block::SECTOR_SIZE;
+    use crate::iommu::{self, IOVA_BASE};
+    use mmio::dma::{DmaAllocator, DmaMemory};
+
+    let Some(start) = iommu::stats() else {
+        r.skip("iommu", "no IOMMU");
+        return;
+    };
+    let disk = crate::block::domain();
+    if disk.is_none() && crate::block::capacity().is_none() {
+        r.skip("iommu", "an IOMMU but no disk bound through it");
+        return;
+    }
+    let fb = crate::display::framebuffer_bus_address();
+    r.check(
+        "iommu-domains",
+        disk.is_some() && fb.is_some_and(|a| a >= IOVA_BASE) && start.faults == 0 && !start.broken,
+        format_args!(
+            "{} domains, {} pages mapped in {} tables ({} us mapping); disk on stream {:x?}; framebuffer at bus address {fb:x?}; {} faults",
+            start.domains,
+            start.mapped_pages,
+            start.tables,
+            start.map_us,
+            disk.map(|d| d.stream()),
+            start.faults
+        ),
+    );
+    let Some(disk) = disk else {
+        r.skip("iommu-isolation", "the disk is not behind the IOMMU");
+        return;
+    };
+
+    // A buffer mapped in the disk's own domain: the device reads into it directly.
+    let own = crate::block::allocator().alloc(SECTOR_SIZE);
+    let (result, back) = match own {
+        Some(buf) => crate::block::read_into(3, buf),
+        None => (Err("out of memory"), None),
+    };
+    let mut data = [0u8; SECTOR_SIZE];
+    if let Some(b) = &back {
+        b.read_bytes(0, &mut data);
+    }
+    let pattern_ok = data.iter().enumerate().all(|(j, &b)| b == disk_pattern(3, j));
+    r.check(
+        "iommu-own-buffer",
+        result.is_ok() && pattern_ok && back.as_ref().is_some_and(|b| b.is_translated()),
+        format_args!(
+            "zero-copy read of sector 3 into IOVA {:x?}: {result:?}, data correct {pattern_ok}",
+            back.as_ref().map(|b| b.bus_address())
+        ),
+    );
+    drop(back);
+
+    // A buffer mapped for a different stream: the disk must not be able to write it.
+    const MARK: u8 = 0x5a;
+    let scratch = iommu::attach_scratch();
+    let foreign = scratch.ok().and_then(|d| d.alloc(SECTOR_SIZE, SECTOR_SIZE));
+    let Some(foreign) = foreign else {
+        r.check("iommu-blocked", false, format_args!("no scratch domain: {scratch:?}"));
+        return;
+    };
+    foreign.memory().fill(0, SECTOR_SIZE, MARK);
+    let iova = foreign.iova();
+    let faults_before = start.faults;
+    let (result, back) = crate::block::read_into(3, crate::dma::Buffer::Mapped(foreign));
+    let reported = wait_until(500, || {
+        iommu::stats().is_some_and(|s| s.faults > faults_before)
+    });
+    let faults = iommu::stats().map_or(0, |s| s.faults) - faults_before;
+    let log = iommu::faults();
+    let fault = log.last().copied();
+    // Every fault recorded is the disk writing inside the foreign buffer.
+    let attributed = !log.is_empty()
+        && log.iter().all(|f| {
+            f.sid == disk.stream() && !f.read && (iova..iova + SECTOR_SIZE as u64).contains(&f.iova)
+        });
+    let mut data = [0u8; SECTOR_SIZE];
+    if let Some(b) = &back {
+        b.read_bytes(0, &mut data);
+    }
+    let untouched = data.iter().all(|&b| b == MARK);
+    let disk_out = crate::block::read(0, &mut [0u8; SECTOR_SIZE]);
+    // Whether the request then fails is the device's business (QEMU's virtio-blk reports
+    // success after its blocked write-back); what matters is that nothing landed.
+    r.check(
+        "iommu-blocked",
+        reported && attributed && untouched && back.is_some() && disk_out.is_ok(),
+        format_args!(
+            "disk told to write IOVA {iova:#x} (mapped for stream {:#x} only): request {result:?}; {faults} faults reported, all by the disk inside that buffer {attributed} (last {fault:x?}); buffer untouched {untouched}; disk afterwards {disk_out:?}",
+            scratch.map_or(0, |d| d.stream())
+        ),
+    );
+    drop(back);
+    if let Ok(d) = scratch {
+        let _ = iommu::detach(d);
+    }
+
+    // Unbind: the device is reset and cut off, its buffers and tables freed; rebind works.
+    let (frames_bound, _) = kcore::mm::frame_stats();
+    let tables_bound = iommu::stats().map_or(0, |s| s.tables);
+    let unbound = crate::block::unbind();
+    let (frames_unbound, _) = kcore::mm::frame_stats();
+    let after_unbind = iommu::stats();
+    let stale = iommu::mapped_pages(disk);
+    let rebound = crate::block::rebind();
+    let mut sector = [0u8; SECTOR_SIZE];
+    let read = crate::block::read(5, &mut sector);
+    let read_ok = read.is_ok() && sector.iter().enumerate().all(|(j, &b)| b == disk_pattern(5, j));
+    let (frames_rebound, _) = kcore::mm::frame_stats();
+    let end = iommu::stats();
+    let tables_rebound = end.map_or(0, |s| s.tables);
+    // The new binding holds what the old one did, up to the number of page-table pages
+    // (its IOVAs are fresh, so the tables may split differently).
+    let balanced = frames_bound as i64 - frames_rebound as i64
+        == tables_rebound as i64 - tables_bound as i64;
+    r.check(
+        "iommu-rebind",
+        unbound.is_ok()
+            && frames_unbound > frames_bound
+            && stale == 0
+            && rebound.is_ok()
+            && read_ok
+            && balanced
+            && end.is_some_and(|s| s.leaked_pages == 0 && !s.broken && s.domains == start.domains),
+        format_args!(
+            "unbind {unbound:?} freed {} frames (domains {:?}); old domain maps {stale} pages; rebind {rebound:?}, read {read:?} correct {read_ok}; frames balanced {balanced}; {:?}",
+            frames_unbound as i64 - frames_bound as i64,
+            after_unbind.map(|s| s.domains),
+            end
+        ),
+    );
 }
 
 fn block_tests(r: &mut Results, capacity: u64) {
