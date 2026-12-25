@@ -50,7 +50,7 @@ pub struct Thread {
     running: AtomicBool,
     /// `None` for a context adopted from boot (it runs on the CPU's boot stack).
     _stack: Option<OwnedFrames>,
-    /// User address space (`None`: kernel thread, runs on the kernel's identity map).
+    /// User address space (`None`: kernel thread, runs on the empty kernel TTBR0).
     /// Holding the `Arc` keeps the tables alive while the thread can still run.
     aspace: Option<Arc<AddressSpace>>,
     id: usize,

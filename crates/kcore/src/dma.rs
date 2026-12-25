@@ -68,7 +68,7 @@ impl DmaAllocator for FrameDma {
 }
 
 // SAFETY (for every access below): `ptr` checked that the range lies inside this buffer's
-// frames and is aligned for the access width. The frames are identity-mapped RW Normal
+// frames and is aligned for the access width. The frames are RW Normal, reached through the linear map,
 // memory owned by `self` until drop. Fixed-width accesses are volatile because the device
 // may write the same bytes concurrently; byte copies are used only on ranges the driver
 // protocol keeps away from the device at that moment.

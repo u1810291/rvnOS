@@ -5,7 +5,7 @@
 //! volatile loads and stores, so a field the device updates concurrently (a virtqueue index)
 //! is read whole. Two backends implement it:
 //!
-//! * `kcore::dma::DmaBuffer`: frames owned by the kernel, identity-mapped Normal memory.
+//! * `kcore::dma::DmaBuffer`: frames owned by the kernel, Normal memory in the linear map.
 //! * [`crate::mock::MockDma`] (feature `mock`): a window into a host-side fake RAM that a
 //!   device model reads and writes by bus address.
 //!

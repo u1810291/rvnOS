@@ -98,7 +98,8 @@ el1_entry:
 
     // Self-relocate: apply R_AARCH64_RELATIVE entries (*(base + offset) = base + addend).
 3:  adrp    x22, __image_start
-    add     x22, x22, :lo12:__image_start   // load base (link address is 0)
+    add     x22, x22, :lo12:__image_start   // load base (physical; the link address is 0)
+    movz    x23, #0xffff, lsl #48           // PHYS_OFFSET (mm.rs): the kernel runs at load base + this
     adrp    x0, __rela_start
     add     x0, x0, :lo12:__rela_start
     adrp    x1, __rela_end
@@ -110,10 +111,76 @@ el1_entry:
     cmp     x3, #1027               // R_AARCH64_RELATIVE, symbol index 0
     b.ne    park                    // anything else: the link is wrong; stop rather than run
     add     x4, x4, x22
-    str     x4, [x22, x2]
+    add     x4, x4, x23             // pointers hold high-half virtual addresses
+    str     x4, [x22, x2]           // (stored through the physical address: the MMU is off)
     b       4b
 
-5:  adrp    x0, exception_vectors
+    // Early page tables (in BSS, see early_pt at the end of this file), just enough to run
+    // Rust at the high-half addresses the relocations now point to: one level-1 table of 1 GiB
+    // blocks shared by TTBR0 (identity, only to survive the instruction that turns the MMU on)
+    // and TTBR1 (VA = PA + PHYS_OFFSET). Mapped: GiB 0 as device (the UART is there on QEMU
+    // virt and, per Track 1, on GS101), the GiB holding the image, and the GiB holding the
+    // DTB, as normal memory. SCTLR_EL1.C stays 0, so data accesses are still uncached until
+    // mm::enable builds the real tables. mm::enable replaces TTBR1; the image's GiB stays
+    // identity-mapped through early_pt for secondary CPUs only.
+5:  lsr     x2, x22, #39
+    cbnz    x2, park                // image above 512 GiB: not supported by the early tables
+    adrp    x24, early_pt
+    add     x24, x24, :lo12:early_pt
+    add     x0, x24, #8192          // level-1 table
+    orr     x1, x0, #3              // table descriptor
+    str     x1, [x24, #0]           // TTBR0 level 0, entry 0
+    str     x1, [x24, #4096]        // TTBR1 level 0, entry 0 (PA bits 47:39 = 0)
+    movz    x5, #0x405              // block: AF, device-nGnRE (MAIR index 1), EL1 RW
+    movk    x5, #0x60, lsl #48      //        PXN | UXN
+    mov     x6, #0x701              // block: AF, inner shareable, normal (MAIR index 0), EL1 RW
+    str     x5, [x0, #0]            // GiB 0: device
+    lsr     x2, x22, #30
+    orr     x3, x6, x2, lsl #30
+    str     x3, [x0, x2, lsl #3]    // the image's GiB
+    cbz     x19, 8f
+    lsr     x2, x19, #30
+    orr     x3, x6, x2, lsl #30
+    str     x3, [x0, x2, lsl #3]    // the DTB's GiB
+8:  mrs     x1, id_aa64mmfr0_el1
+    and     x1, x1, #0xf
+    mov     x2, #5
+    cmp     x1, x2
+    csel    x1, x1, x2, lo          // IPS = PARange, capped at 48 bits (no 52-bit descriptors)
+    mov     x2, #0x3510             // TCR_EL1: T0SZ 16, WBWA inner shareable walks, 4 KiB
+    movk    x2, #0xb510, lsl #16    //          T1SZ 16 likewise, TG1 = 4 KiB
+    orr     x2, x2, x1, lsl #32
+    mov     x3, #0x04ff             // MAIR_EL1: index 0 normal write-back, index 1 device-nGnRE
+    msr     mair_el1, x3
+    msr     tcr_el1, x2
+    msr     ttbr0_el1, x24
+    add     x0, x24, #4096
+    msr     ttbr1_el1, x0
+    isb
+    tlbi    vmalle1
+    dsb     nsh
+    isb
+    mrs     x0, sctlr_el1
+    orr     x0, x0, #1              // M
+    msr     sctlr_el1, x0
+    isb
+    adr     x0, 6f
+    add     x0, x0, x23
+    br      x0                      // continue at the high-half alias of the next instruction
+
+6:  adrp    x0, __boot_stack_top    // PC-relative from a high-half PC: high-half addresses now
+    add     x0, x0, :lo12:__boot_stack_top
+    mov     sp, x0
+    adrp    x1, early_pt
+    add     x1, x1, :lo12:early_pt
+    sub     x1, x1, x23
+    add     x1, x1, #12288          // all-zero level 0: nothing below 2^48 is mapped
+    msr     ttbr0_el1, x1
+    isb
+    tlbi    vmalle1
+    dsb     nsh
+    isb
+    adrp    x0, exception_vectors
     add     x0, x0, :lo12:exception_vectors
     msr     vbar_el1, x0
     isb
@@ -143,22 +210,45 @@ secondary_el2:
     EL2_TO_EL1 secondary_el1
 
 secondary_el1:
+    mov     x0, #(3 << 20)          // CPACR_EL1.FPEN = 0b11: FP/SIMD not trapped at EL0 or EL1
+    msr     cpacr_el1, x0
+    isb
     ldr     x0, [x19, #24]          // mair
     msr     mair_el1, x0
     ldr     x0, [x19, #16]          // tcr
     msr     tcr_el1, x0
-    ldr     x0, [x19, #8]           // ttbr0: the boot CPU's identity map
-    msr     ttbr0_el1, x0
+    adrp    x0, early_pt
+    add     x0, x0, :lo12:early_pt
+    msr     ttbr0_el1, x0           // identity map of the image's GiB, only to reach the high half
+    ldr     x0, [x19, #8]           // ttbr1: the kernel's linear map
+    msr     ttbr1_el1, x0
     isb
     tlbi    vmalle1
     dsb     nsh
     isb
-    ldr     x0, [x19, #32]          // sctlr: MMU, caches, WXN as on the boot CPU
+    ldr     x0, [x19, #32]          // sctlr: MMU, caches as on the boot CPU
+    bic     x0, x0, #(1 << 19)      // but not WXN yet: the identity map is writable and executable
     msr     sctlr_el1, x0
     isb
-    mov     x0, #(3 << 20)          // CPACR_EL1.FPEN = 0b11: FP/SIMD not trapped at EL0 or EL1
-    msr     cpacr_el1, x0           // (the kernel is soft-float; only EL0 code uses the registers)
+    movz    x23, #0xffff, lsl #48   // PHYS_OFFSET
+    adr     x0, 7f
+    add     x0, x0, x23
+    br      x0
+
+7:  adrp    x1, early_pt
+    add     x1, x1, :lo12:early_pt
+    sub     x1, x1, x23
+    add     x1, x1, #12288          // empty level 0
+    msr     ttbr0_el1, x1
     isb
+    tlbi    vmalle1
+    dsb     nsh
+    isb
+    mrs     x0, sctlr_el1
+    orr     x0, x0, #(1 << 19)      // WXN
+    msr     sctlr_el1, x0
+    isb
+    add     x19, x19, x23           // the boot record, through the linear map
     adrp    x0, exception_vectors
     add     x0, x0, :lo12:exception_vectors
     msr     vbar_el1, x0
@@ -174,3 +264,14 @@ secondary_el1:
 park:
     wfe
     b       park
+
+// Early translation tables (see primary path): TTBR0 level 0, TTBR1 level 0, the shared
+// level 1, and an all-zero level 0 that TTBR0 points to once the identity map is no longer
+// needed (kernel threads run on it; user address spaces replace it).
+.pushsection .bss.early_pt, "aw", @nobits
+.balign 4096
+.global kcore_early_pt
+kcore_early_pt:
+early_pt:
+    .skip 16384
+.popsection

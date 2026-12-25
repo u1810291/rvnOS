@@ -23,7 +23,11 @@ pub mod dma;
 /// Offset between a physical address and the virtual address the kernel reaches it at (the
 /// kernel's linear map). Register regions are described by physical address (device tree);
 /// every access adds this. Zero on the host, where tests use real pointers.
-pub const PHYS_OFFSET: usize = 0;
+pub const PHYS_OFFSET: usize = if cfg!(target_os = "none") {
+    0xffff_0000_0000_0000
+} else {
+    0
+};
 
 #[cfg(any(test, feature = "mock"))]
 pub mod mock;
