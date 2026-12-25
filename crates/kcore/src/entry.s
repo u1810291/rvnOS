@@ -78,6 +78,9 @@ el1_entry:
     movk    x0, #0x30d0, lsl #16
     msr     sctlr_el1, x0
     isb
+    mov     x0, #(3 << 20)          // CPACR_EL1.FPEN = 0b11: FP/SIMD not trapped at EL0 or EL1
+    msr     cpacr_el1, x0           // (the kernel is soft-float; only EL0 code uses the registers)
+    isb
 
     adrp    x0, __boot_stack_top
     add     x0, x0, :lo12:__boot_stack_top
@@ -152,6 +155,9 @@ secondary_el1:
     isb
     ldr     x0, [x19, #32]          // sctlr: MMU, caches, WXN as on the boot CPU
     msr     sctlr_el1, x0
+    isb
+    mov     x0, #(3 << 20)          // CPACR_EL1.FPEN = 0b11: FP/SIMD not trapped at EL0 or EL1
+    msr     cpacr_el1, x0           // (the kernel is soft-float; only EL0 code uses the registers)
     isb
     adrp    x0, exception_vectors
     add     x0, x0, :lo12:exception_vectors

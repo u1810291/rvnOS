@@ -58,3 +58,4 @@ core::arch::global_asm!(include_str!("entry.s"));
 core::arch::global_asm!(include_str!("vectors.s"));
 core::arch::global_asm!(include_str!("switch.s"));
 core::arch::global_asm!(include_str!("user.s"));
+core::arch::global_asm!(include_str!("fp.s"));

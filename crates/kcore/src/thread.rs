@@ -30,8 +30,23 @@ struct Context {
 
 const _: () = assert!(core::mem::size_of::<Context>() == 104);
 
+/// FP/SIMD state of a user thread: q0..q31, FPSR, FPCR. Layout shared with `fp.s`. The
+/// kernel is soft-float and never touches these registers, so they only need to move when
+/// the CPU switches between user threads.
+#[repr(C, align(16))]
+struct FpState {
+    q: [u128; 32],
+    fpsr: u64,
+    fpcr: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<FpState>() == 528);
+
 pub struct Thread {
     ctx: UnsafeCell<Context>,
+    /// FP/SIMD registers, for user threads only (zero at creation: nothing leaks between
+    /// processes). Accessed under the same ownership rule as `ctx`.
+    fp: Option<UnsafeCell<alloc::boxed::Box<FpState>>>,
     running: AtomicBool,
     /// `None` for a context adopted from boot (it runs on the CPU's boot stack).
     _stack: Option<OwnedFrames>,
@@ -65,6 +80,8 @@ impl Thread {
 unsafe extern "C" {
     fn kcore_context_switch(prev: *mut Context, next: *const Context);
     fn kcore_thread_trampoline();
+    fn kcore_fp_save(state: *mut FpState);
+    fn kcore_fp_load(state: *const FpState);
 }
 
 /// Thread running on each CPU, and the one just switched away from (until finished).
@@ -80,6 +97,7 @@ pub fn adopt_current(id: usize) -> Option<Arc<Thread>> {
     let cpu = crate::cpu::id();
     let t = Arc::new(Thread {
         ctx: UnsafeCell::new(Context::default()),
+        fp: None,
         running: AtomicBool::new(true),
         _stack: None,
         aspace: None,
@@ -117,6 +135,13 @@ pub fn create(
     ctx.sp = stack.phys() + (stack_pages as u64) * mm::PAGE_SIZE;
     Some(Arc::new(Thread {
         ctx: UnsafeCell::new(ctx),
+        fp: aspace.is_some().then(|| {
+            UnsafeCell::new(alloc::boxed::Box::new(FpState {
+                q: [0; 32],
+                fpsr: 0,
+                fpcr: 0,
+            }))
+        }),
         running: AtomicBool::new(false),
         _stack: Some(stack),
         aspace,
@@ -165,6 +190,17 @@ pub fn switch_to(next: Arc<Thread>) -> Result<(), SwitchError> {
         write_sysreg!("ttbr0_el1", ttbr0);
         // SAFETY: barrier only.
         unsafe { core::arch::asm!("isb", options(nostack, preserves_flags)) };
+    }
+    // SAFETY: the FP registers belong to the thread this CPU is running (`prev`), whose state
+    // block only this CPU touches; `next`'s block was acquired with its `running` flag. The
+    // kernel never uses FP, so the registers still hold `prev`'s values here.
+    unsafe {
+        if let Some(fp) = &prev.fp {
+            kcore_fp_save(&mut **fp.get());
+        }
+        if let Some(fp) = &next.fp {
+            kcore_fp_load(&**fp.get());
+        }
     }
     let prev_ctx = prev.ctx.get();
     let next_ctx = next.ctx.get().cast_const();
