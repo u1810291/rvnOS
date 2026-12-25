@@ -46,13 +46,17 @@ if [[ $WANT_DEVICES == 1 ]]; then
            -device virtio-gpu-device -device virtio-keyboard-device)
 elif [[ $WANT_PCI == 1 ]]; then
   MACHINE="$MACHINE$IOMMU"
-  # romfile= (empty): the kernel never uses an option ROM, and distro QEMU packages often lack efi-virtio.rom.
+  # romfile= (empty): the kernel never uses an option ROM.
   MODERN="disable-legacy=on,romfile="; [[ -n $IOMMU && $PLATFORM == 1 ]] && MODERN="$MODERN,iommu_platform=on"
   DEVICES=(-drive "file=$DISK,if=none,format=raw,id=disk0" -device "virtio-blk-pci,drive=disk0,$MODERN"
            -device "virtio-gpu-pci,$MODERN" -device "virtio-keyboard-pci,$MODERN")
 fi
+# QEMU adds a default virtio-net-pci when no NIC is given, and that needs efi-virtio.rom, which distro
+# packages (Ubuntu) do not ship. The kernel has no network driver; the NIC stays as a function it must
+# leave alone ("no driver"), now defined explicitly and without a ROM.
 CMD=(qemu-system-aarch64 -M "$MACHINE" ${ACCEL[@]+"${ACCEL[@]}"} -cpu "$CPU" -smp "$SMP" -m "$MEM"
-     -nographic -no-reboot -global virtio-mmio.force-legacy=false ${DEVICES[@]+"${DEVICES[@]}"}
+     -nographic -no-reboot -global virtio-mmio.force-legacy=false
+     -netdev user,id=net0 -device virtio-net-pci,netdev=net0,romfile= ${DEVICES[@]+"${DEVICES[@]}"}
      -kernel "$IMAGE" -append "$APPEND" ${EXTRA[@]+"${EXTRA[@]}"})
 [[ $TIMEOUT -gt 0 ]] || exec "${CMD[@]}"
 
