@@ -428,9 +428,7 @@ passes; numbers are recorded, never estimated.
     waits on probing in threads (K5, deferred).
   - **Legacy virtio-mmio** (version 1) is refused, not supported.
 
-## In progress
-
-### K8: DMA isolation — implemented; full acceptance run pending
+### K8: DMA isolation ✅
 - **Scope found on the way.** QEMU's SMMUv3 translates only PCIe traffic: `iommu-map` is on
   the host bridge, and the virtio-mmio slots have no `iommus`. So K8 also needed a PCI host
   bridge driver and the virtio-pci transport (ARCHITECTURE.md §3e).
@@ -448,7 +446,8 @@ passes; numbers are recorded, never estimated.
     an SMMU model that caches STEs, CDs and translations until invalidated.
   - Kernel: `iommu` (a domain per device, fault reports, teardown on unbind), `pci`, `dma`
     (direct or mapped buffers), disk unbind/rebind.
-- **Checked so far** (single boots, 4 CPUs; host tests 167):
+- **Acceptance** (`scripts/test-qemu.sh`, one clean run on 2026-12-25, 4 CPUs, all 24 checks
+  pass; host tests 167):
 
   | Configuration | Result |
   |---|---|
@@ -465,13 +464,31 @@ passes; numbers are recorded, never estimated.
   | `iommu-blocked` | the disk, told to write a buffer mapped for another stream: 129 writes blocked (F_TRANSLATION), every one attributed to the disk and inside that buffer; the buffer is untouched; the kernel and the disk carry on |
   | `iommu-rebind` | unbind frees the binding's frames, the old domain maps nothing, rebind works, frames balance exactly, nothing leaked |
 
-- **Cost.** Mapping the three devices' 1,022 pages: 29 µs on real M1 cores (HVF), about
-  0.9 ms under TCG. Boot is slower in QEMU mainly because QEMU translates every device access
-  through its SMMU model; numbers will be recorded from the suite, not estimated.
+- **Boot and device metrics** (medians of the suite's runs on a busy host, so compare only
+  with runs on the same machine):
+
+  | | TCG A76 | HVF (real M1 cores) |
+  |---|---|---|
+  | `ready` (5 boots) | 73.2 ms | 26.7 ms |
+  | first frame (5 boots) | 58.5 ms | 18.2 ms |
+  | M2, PCI behind the SMMU / virtio-mmio (3 boots) | 74.4 / 64.9 ms | 26.8 / 23.2 ms |
+  | M3, PCI behind the SMMU / virtio-mmio | 55.5 / 40.7 ms | 17.6 / 11.9 ms |
+  | M4, PCI behind the SMMU / virtio-mmio | 1.22 / 1.35 ms | 0.32 / 0.34 ms |
+
+  The IOMMU configuration is slower to boot (QEMU translates every device access through its
+  SMMU model and the PCI devices are probed through ECAM), and M4 is unchanged within the
+  noise. These are QEMU numbers, not Pixel numbers.
+- **Cost of the mappings.** Mapping the three devices' 1,022 pages: 29 µs on real M1 cores
+  (HVF), about 0.9 ms under TCG (single boots from the self-test, `iommu-domains`).
 - **Found on the way:** QEMU 8.2 raises GERROR.EVENTQ_ABT_ERR when its event queue is full
   (`smmuv3_record_event`); the queue is now 512 entries and fault bursts print as one line.
-- **Remaining for "done":** a full `scripts/test-qemu.sh` run (not run yet: the host was
-  short of memory), then the metrics.
+- **Known limits:**
+  - QEMU's SMMU is the only one exercised: no stall model, no stage 2, no PRI, 4 KiB pages
+    only, a linear stream table for bus 0.
+  - Only the root PCI bus is scanned; INTx only (no MSI: needs an ITS driver).
+  - The Pixel's DMA clients sit behind `samsung,sysmmu-v8` (28 DT nodes) and
+    `google,gs101-s2mpu-v1` (33), not an Arm SMMUv3 (Track 1, IOMMU row). K8 proves the
+    kernel's domain, mapping and fault design; V8 needs its own driver for that hardware.
 
 ## Next, in QEMU
 
