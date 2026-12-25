@@ -21,6 +21,9 @@ pub const SLEEP: u64 = 7;
 /// Boot mode: greet, then, if there is a display and an input device, show each key press
 /// on screen until killed.
 pub const SESSION: u64 = 8;
+/// Fills every vector register with a pattern unique to this process, yields to the other
+/// process doing the same, and checks nothing changed (FP/SIMD state is per thread, K9).
+pub const FP_STATE: u64 = 9;
 
 /// Session colours (`0x00RRGGBB`), checked by scripts/test-qemu.sh in a screenshot.
 const STATUS_BAR: u32 = 0x0030_50a0;
@@ -86,8 +89,87 @@ fn main(mode: u64, aux: u64) -> i64 {
             println!("[pid {pid}] hello from user space (EL0)");
             session(pid)
         }
+        FP_STATE => fp_state(pid),
         _ => 2,
     }
+}
+
+/// Loads q0..q31 and FPCR with values derived from `pid`, yields through the kernel (which
+/// may run the other process, which does the same with other values), and compares.
+fn fp_state(pid: u64) -> i64 {
+    // Ordinary hard-float arithmetic, first: a new process must start with FPCR = 0 (round to
+    // nearest), whatever the process before it on this CPU left behind, so 0.1 + 0.2 != 0.3.
+    let x = core::hint::black_box(0.1_f64) + core::hint::black_box(0.2_f64);
+    if x == 0.3 || !(x > 0.299 && x < 0.301) {
+        println!("[pid {pid}] FPCR did not start at round-to-nearest");
+        return 1;
+    }
+    let mut pattern = [0u128; 32];
+    for (i, q) in pattern.iter_mut().enumerate() {
+        let b = (pid as u8).wrapping_mul(16).wrapping_add(i as u8);
+        *q = u128::from_le_bytes([b; 16]);
+    }
+    // Rounding mode (FPCR.RMode, bits 23:22) differs between processes too.
+    let fpcr_in: u64 = (pid & 3) << 22;
+    let mut out = [0u128; 32];
+    let mut fpcr_out: u64;
+    for _ in 0..200 {
+        // SAFETY (user code): plain loads and stores through valid pointers; the SVC yields,
+        // preserving all registers (kernel ABI), but the kernel may run another process that
+        // overwrites the vector registers unless it saves and restores them.
+        unsafe {
+            core::arch::asm!(
+                "msr fpcr, {fpcr}",
+                "ldp q0, q1, [{p}]",
+                "ldp q2, q3, [{p}, #32]",
+                "ldp q4, q5, [{p}, #64]",
+                "ldp q6, q7, [{p}, #96]",
+                "ldp q8, q9, [{p}, #128]",
+                "ldp q10, q11, [{p}, #160]",
+                "ldp q12, q13, [{p}, #192]",
+                "ldp q14, q15, [{p}, #224]",
+                "ldp q16, q17, [{p}, #256]",
+                "ldp q18, q19, [{p}, #288]",
+                "ldp q20, q21, [{p}, #320]",
+                "ldp q22, q23, [{p}, #352]",
+                "ldp q24, q25, [{p}, #384]",
+                "ldp q26, q27, [{p}, #416]",
+                "ldp q28, q29, [{p}, #448]",
+                "ldp q30, q31, [{p}, #480]",
+                "mov x8, #2",
+                "svc #0",
+                "stp q0, q1, [{o}]",
+                "stp q2, q3, [{o}, #32]",
+                "stp q4, q5, [{o}, #64]",
+                "stp q6, q7, [{o}, #96]",
+                "stp q8, q9, [{o}, #128]",
+                "stp q10, q11, [{o}, #160]",
+                "stp q12, q13, [{o}, #192]",
+                "stp q14, q15, [{o}, #224]",
+                "stp q16, q17, [{o}, #256]",
+                "stp q18, q19, [{o}, #288]",
+                "stp q20, q21, [{o}, #320]",
+                "stp q22, q23, [{o}, #352]",
+                "stp q24, q25, [{o}, #384]",
+                "stp q26, q27, [{o}, #416]",
+                "stp q28, q29, [{o}, #448]",
+                "stp q30, q31, [{o}, #480]",
+                "mrs {fpcr_out}, fpcr",
+                fpcr = in(reg) fpcr_in,
+                p = in(reg) pattern.as_ptr(),
+                o = in(reg) out.as_mut_ptr(),
+                fpcr_out = out(reg) fpcr_out,
+                out("x0") _, out("x8") _,
+                out("v0") _, out("v1") _, out("v2") _, out("v3") _, out("v4") _, out("v5") _, out("v6") _, out("v7") _, out("v8") _, out("v9") _, out("v10") _, out("v11") _, out("v12") _, out("v13") _, out("v14") _, out("v15") _, out("v16") _, out("v17") _, out("v18") _, out("v19") _, out("v20") _, out("v21") _, out("v22") _, out("v23") _, out("v24") _, out("v25") _, out("v26") _, out("v27") _, out("v28") _, out("v29") _, out("v30") _, out("v31") _,
+                options(nostack),
+            )
+        };
+        if out != pattern || fpcr_out != fpcr_in {
+            println!("[pid {pid}] FP/SIMD state changed across a yield");
+            return 1;
+        }
+    }
+    0
 }
 
 /// Draws a status bar, then answers every key press with a coloured square in the middle of

@@ -755,6 +755,7 @@ const ISOLATION: u64 = 4;
 const SPIN: u64 = 5;
 const PRIVILEGED_INSTRUCTION: u64 = 6;
 const SLEEP: u64 = 7;
+const FP_STATE: u64 = 9;
 
 fn run_user(name: &'static str, cpu: usize, mode: u64, aux: u64) -> Option<Status> {
     let pid = process::spawn(name, process::INIT_ELF, cpu, mode, aux).ok()?;
@@ -793,6 +794,22 @@ fn user_tests(r: &mut Results) {
         sa == Some(Status::Exited(0)) && sb == Some(Status::Exited(0)),
         format_args!(
             "two processes, same virtual address, 200 yields each on cpu{other}: {sa:?} / {sb:?}"
+        ),
+    );
+
+    // FP/SIMD state is per thread (K9): two processes load different values into all 32
+    // vector registers and FPCR, yield to each other 200 times and check nothing changed.
+    let a = process::spawn("fp-a", process::INIT_ELF, other, FP_STATE, 0).ok();
+    let b = process::spawn("fp-b", process::INIT_ELF, other, FP_STATE, 0).ok();
+    let (sa, sb) = (
+        a.and_then(|p| process::wait(p, 5000)),
+        b.and_then(|p| process::wait(p, 5000)),
+    );
+    r.check(
+        "user-fp-state",
+        sa == Some(Status::Exited(0)) && sb == Some(Status::Exited(0)),
+        format_args!(
+            "q0-q31 and FPCR kept across 200 yields between two processes: {sa:?} / {sb:?}"
         ),
     );
 
