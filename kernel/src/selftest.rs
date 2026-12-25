@@ -760,6 +760,9 @@ const PRIVILEGED_INSTRUCTION: u64 = 6;
 const SLEEP: u64 = 7;
 const FP_STATE: u64 = 9;
 const PAN: u64 = 10;
+const FB_HOLD: u64 = 11;
+const FB_CONTEND: u64 = 12;
+const FB_MARKER: u32 = 0x0012_3456; // keep in sync with user/init
 
 fn run_user(name: &'static str, cpu: usize, mode: u64, aux: u64) -> Option<Status> {
     let pid = process::spawn(name, process::INIT_ELF, cpu, mode, aux).ok()?;
@@ -834,6 +837,39 @@ fn user_tests(r: &mut Results) {
         );
     } else {
         r.skip("user-pan", "CPU has no FEAT_PAN");
+    }
+
+    // Compositor (K9): one process owns the mapped framebuffer, draws into it directly and
+    // flushes; a second process is refused; the kernel sees the first one's pixel; the
+    // framebuffer is free again after the owner exits.
+    if crate::display::size().is_some() {
+        let owner = process::spawn("compositor", process::INIT_ELF, other, FB_HOLD, 0).ok();
+        for _ in 0..200 {
+            if process::framebuffer_owner().is_some() {
+                break;
+            }
+            sched::sleep_ms(10);
+        }
+        let owned = owner.is_some() && process::framebuffer_owner() == owner;
+        let contender = run_user("contender", other, FB_CONTEND, 0);
+        let hold = owner.and_then(|p| process::wait(p, 5000));
+        let marker = crate::display::pixel(3, 2);
+        let freed = process::framebuffer_owner().is_none();
+        let again = run_user("compositor2", other, FB_HOLD, 0);
+        r.check(
+            "user-compositor",
+            owned
+                && contender == Some(Status::Exited(0))
+                && hold == Some(Status::Exited(0))
+                && marker == Some(FB_MARKER)
+                && freed
+                && again == Some(Status::Exited(0)),
+            format_args!(
+                "owner holds the mapped framebuffer {owned}; second process refused {contender:?}; pixel drawn by user space {marker:x?}; released on exit {freed}; next owner {again:?}"
+            ),
+        );
+    } else {
+        r.skip("user-compositor", "no display");
     }
 
     // K9: a user address space contains nothing of the kernel. Its root has no entry outside
