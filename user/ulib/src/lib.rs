@@ -1,4 +1,5 @@
-//! User-space runtime. The only `unsafe` here is the `svc` instruction itself.
+//! User-space runtime. The only `unsafe` here is the `svc` instruction and the accesses to the
+//! mapped framebuffer (`fb`).
 //!
 //! Syscall ABI (kernel/src/syscall.rs): `svc #0`, number in x8, arguments in x0..x2, result
 //! in x0 (negative = error, Linux-style errno values). All other registers are preserved.
@@ -16,9 +17,12 @@ pub mod sys {
     pub const READ_INPUT: u64 = 5;
     pub const DISPLAY_INFO: u64 = 6;
     pub const FILL_RECT: u64 = 7;
+    pub const FB_MAP: u64 = 8;
+    pub const FB_FLUSH: u64 = 9;
     pub const PAN_PROBE: u64 = 0x100;
 
     pub const EIO: i64 = -5;
+    pub const EBUSY: i64 = -16;
     pub const EFAULT: i64 = -14;
     pub const ENODEV: i64 = -19;
     pub const EINVAL: i64 = -22;
@@ -54,6 +58,22 @@ pub mod sys {
     /// `write` with an arbitrary address (to test the kernel's pointer checks).
     pub fn write_raw(addr: u64, len: u64) -> i64 {
         syscall(WRITE, 1, addr, len)
+    }
+
+    /// Maps the framebuffer at page-aligned `va` and becomes the compositor. Returns the row
+    /// stride in bytes, or a negative error (`EBUSY`: another process owns it).
+    pub fn fb_map(va: u64) -> i64 {
+        syscall(FB_MAP, va, 0, 0)
+    }
+
+    /// Shows a rectangle of the mapped framebuffer (compositor only).
+    pub fn fb_flush(x: u32, y: u32, w: u32, h: u32) -> i64 {
+        syscall(
+            FB_FLUSH,
+            u64::from(x) | u64::from(y) << 32,
+            u64::from(w) | u64::from(h) << 32,
+            0,
+        )
     }
 
     /// Self-test only: asks the kernel to read `addr` with an ordinary privileged load.
@@ -139,6 +159,63 @@ macro_rules! println {
         use core::fmt::Write as _;
         let _ = writeln!($crate::Console, $($arg)*);
     }};
+}
+
+/// The framebuffer, mapped into this process once it becomes the compositor.
+pub mod fb {
+    use super::sys;
+
+    /// Where the kernel is asked to map it (inside the user range, clear of the program and
+    /// stack).
+    pub const BASE: u64 = 0x80_2000_0000;
+
+    pub struct Framebuffer {
+        base: *mut u32,
+        stride_px: usize,
+        pub width: u32,
+        pub height: u32,
+    }
+
+    impl Framebuffer {
+        /// Maps the framebuffer; `Err` carries the errno (`EBUSY`: someone else owns it,
+        /// `ENODEV`: no display).
+        pub fn map() -> Result<Self, i64> {
+            let (width, height) = sys::display_info().ok_or(sys::ENODEV)?;
+            let stride = sys::fb_map(BASE);
+            if stride < 0 {
+                return Err(stride);
+            }
+            Ok(Self {
+                base: BASE as *mut u32,
+                stride_px: stride as usize / 4,
+                width,
+                height,
+            })
+        }
+
+        /// Fills a rectangle (clipped to the screen) with `0x00RRGGBB`. Call `flush` to show it.
+        pub fn fill_rect(&mut self, x: u32, y: u32, w: u32, h: u32, color: u32) {
+            let (x1, y1) = (x.saturating_add(w).min(self.width), y.saturating_add(h).min(self.height));
+            for row in y..y1 {
+                for col in x..x1 {
+                    // SAFETY: (col, row) is inside the width x height pixels the kernel
+                    // mapped read-write at `base`, rows `stride_px` apart.
+                    unsafe { self.base.add(row as usize * self.stride_px + col as usize).write_volatile(color) };
+                }
+            }
+        }
+
+        pub fn pixel(&self, x: u32, y: u32) -> Option<u32> {
+            // SAFETY: bounds checked against the mapped width and height.
+            (x < self.width && y < self.height).then(|| unsafe {
+                self.base.add(y as usize * self.stride_px + x as usize).read_volatile()
+            })
+        }
+
+        pub fn flush(&self, x: u32, y: u32, w: u32, h: u32) -> i64 {
+            sys::fb_flush(x, y, w, h)
+        }
+    }
 }
 
 /// Defines `_start(arg0, arg1)`, which calls `main(arg0, arg1) -> i64` and exits with its
