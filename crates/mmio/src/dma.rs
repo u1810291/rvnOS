@@ -75,17 +75,34 @@ impl<T: DmaMemory + ?Sized> DmaMemory for &T {
     }
 }
 
+/// Alignment every [`DmaAllocator`] guarantees: one 4 KiB page.
+pub const PAGE_ALIGN: usize = 4096;
+
 /// Hands out zeroed, page-aligned DMA buffers.
 pub trait DmaAllocator {
     type Memory: DmaMemory;
     /// `None` when out of memory.
     fn alloc(&self, size: usize) -> Option<Self::Memory>;
+
+    /// A buffer whose bus address is a multiple of `align` (a power of two), for structures
+    /// a device requires aligned to their size (an SMMU stream table). The default handles
+    /// page alignment only.
+    fn alloc_aligned(&self, size: usize, align: usize) -> Option<Self::Memory> {
+        if align <= PAGE_ALIGN {
+            self.alloc(size)
+        } else {
+            None
+        }
+    }
 }
 
 impl<T: DmaAllocator + ?Sized> DmaAllocator for &T {
     type Memory = T::Memory;
     fn alloc(&self, size: usize) -> Option<Self::Memory> {
         (**self).alloc(size)
+    }
+    fn alloc_aligned(&self, size: usize, align: usize) -> Option<Self::Memory> {
+        (**self).alloc_aligned(size, align)
     }
 }
 

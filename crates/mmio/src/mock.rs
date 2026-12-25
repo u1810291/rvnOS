@@ -25,6 +25,10 @@ use crate::{Io, check_access};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {
+    Read8 { offset: usize, value: u8 },
+    Write8 { offset: usize, value: u8 },
+    Read16 { offset: usize, value: u16 },
+    Write16 { offset: usize, value: u16 },
     Read32 { offset: usize, value: u32 },
     Write32 { offset: usize, value: u32 },
     Read64 { offset: usize, value: u64 },
@@ -33,7 +37,13 @@ pub enum Access {
 
 impl Access {
     pub fn is_write(&self) -> bool {
-        matches!(self, Access::Write32 { .. } | Access::Write64 { .. })
+        matches!(
+            self,
+            Access::Write8 { .. }
+                | Access::Write16 { .. }
+                | Access::Write32 { .. }
+                | Access::Write64 { .. }
+        )
     }
 }
 
@@ -103,6 +113,8 @@ impl MockIo {
             .log
             .iter()
             .filter_map(|a| match *a {
+                Access::Write8 { offset, value } => Some((offset, u64::from(value))),
+                Access::Write16 { offset, value } => Some((offset, u64::from(value))),
                 Access::Write32 { offset, value } => Some((offset, u64::from(value))),
                 Access::Write64 { offset, value } => Some((offset, value)),
                 _ => None,
@@ -117,7 +129,10 @@ impl MockIo {
             .log
             .iter()
             .filter(|a| match **a {
-                Access::Read32 { offset: o, .. } | Access::Read64 { offset: o, .. } => o == offset,
+                Access::Read8 { offset: o, .. }
+                | Access::Read16 { offset: o, .. }
+                | Access::Read32 { offset: o, .. }
+                | Access::Read64 { offset: o, .. } => o == offset,
                 _ => false,
             })
             .count()
@@ -137,13 +152,21 @@ impl MockIo {
             .get_mut(&offset)
             .and_then(VecDeque::pop_front);
         let value = scripted.unwrap_or_else(|| state.regs.get(&offset).copied().unwrap_or(0));
-        state.log.push(if width == 4 {
-            Access::Read32 {
+        let value = value & width_mask(width);
+        state.log.push(match width {
+            1 => Access::Read8 {
+                offset,
+                value: value as u8,
+            },
+            2 => Access::Read16 {
+                offset,
+                value: value as u16,
+            },
+            4 => Access::Read32 {
                 offset,
                 value: value as u32,
-            }
-        } else {
-            Access::Read64 { offset, value }
+            },
+            _ => Access::Read64 { offset, value },
         });
         value
     }
@@ -156,13 +179,20 @@ impl MockIo {
             regs, log, hook, ..
         } = &mut *guard;
         regs.insert(offset, value);
-        log.push(if width == 4 {
-            Access::Write32 {
+        log.push(match width {
+            1 => Access::Write8 {
+                offset,
+                value: value as u8,
+            },
+            2 => Access::Write16 {
+                offset,
+                value: value as u16,
+            },
+            4 => Access::Write32 {
                 offset,
                 value: value as u32,
-            }
-        } else {
-            Access::Write64 { offset, value }
+            },
+            _ => Access::Write64 { offset, value },
         });
         if let Some(hook) = hook.as_mut() {
             hook(offset, value, regs);
@@ -170,9 +200,31 @@ impl MockIo {
     }
 }
 
+/// Registers are keyed by offset: a narrow access reads or writes the register stored at its
+/// own offset, truncated to its width (no byte lanes of wider registers are modelled).
+fn width_mask(width: usize) -> u64 {
+    if width >= 8 {
+        u64::MAX
+    } else {
+        (1 << (8 * width)) - 1
+    }
+}
+
 impl Io for MockIo {
     fn size(&self) -> usize {
         self.size
+    }
+    fn read8(&self, offset: usize) -> u8 {
+        self.read(offset, 1) as u8
+    }
+    fn write8(&self, offset: usize, value: u8) {
+        self.write(offset, 1, u64::from(value))
+    }
+    fn read16(&self, offset: usize) -> u16 {
+        self.read(offset, 2) as u16
+    }
+    fn write16(&self, offset: usize, value: u16) {
+        self.write(offset, 2, u64::from(value))
     }
     fn read32(&self, offset: usize) -> u32 {
         self.read(offset, 4) as u32
@@ -289,6 +341,10 @@ impl DmaAllocator for MockRam {
     type Memory = MockDma;
 
     fn alloc(&self, size: usize) -> Option<MockDma> {
+        self.alloc_aligned(size, PAGE)
+    }
+
+    fn alloc_aligned(&self, size: usize, align: usize) -> Option<MockDma> {
         let mut ram = self.0.borrow_mut();
         if let Some(left) = ram.allocs_left.as_mut() {
             if *left == 0 {
@@ -296,7 +352,8 @@ impl DmaAllocator for MockRam {
             }
             *left -= 1;
         }
-        let start = ram.next;
+        // MOCK_RAM_BASE is 1 GiB-aligned, so aligning the offset aligns the bus address.
+        let start = ram.next.checked_next_multiple_of(align.max(PAGE))?;
         let end = start.checked_add(size.max(1).next_multiple_of(PAGE))?;
         if end > ram.bytes.len() {
             return None;
@@ -315,6 +372,12 @@ pub struct MockDma {
     ram: MockRam,
     start: usize,
     size: usize,
+}
+
+impl core::fmt::Debug for MockDma {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "MockDma({:#x}+{:#x})", self.bus_address(), self.size)
+    }
 }
 
 impl MockDma {
@@ -406,6 +469,15 @@ mod tests {
     }
 
     #[test]
+    fn aligned_allocations() {
+        let ram = MockRam::new(64 * PAGE);
+        let _ = ram.alloc(1).unwrap();
+        let b = ram.alloc_aligned(PAGE, 4 * PAGE).unwrap();
+        assert_eq!(b.bus_address() % (4 * PAGE as u64), 0);
+        assert_eq!(b.bus_address(), MOCK_RAM_BASE + 4 * PAGE as u64);
+    }
+
+    #[test]
     fn allocation_failure_injection() {
         let ram = MockRam::new(8 * PAGE);
         ram.fail_allocs_after(1);
@@ -441,6 +513,38 @@ mod tests {
         io.write32(0x0, 21);
         assert_eq!(io.read32(0x4), 42);
         assert_eq!(io.writes(), [(0x0, 21)]);
+    }
+
+    #[test]
+    fn narrow_accesses_are_logged_with_their_width() {
+        let io = MockIo::new(0x100);
+        io.set(0x14, 0x1ff);
+        assert_eq!(io.read8(0x14), 0xff, "truncated to the access width");
+        io.write16(0x16, 0xbeef);
+        assert_eq!(io.read16(0x16), 0xbeef);
+        assert_eq!(
+            io.log(),
+            [
+                Access::Read8 {
+                    offset: 0x14,
+                    value: 0xff
+                },
+                Access::Write16 {
+                    offset: 0x16,
+                    value: 0xbeef
+                },
+                Access::Read16 {
+                    offset: 0x16,
+                    value: 0xbeef
+                },
+            ]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "misaligned")]
+    fn misaligned_narrow_access_panics() {
+        MockIo::new(0x10).read16(0x3);
     }
 
     #[test]
