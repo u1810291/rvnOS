@@ -27,6 +27,13 @@ pub const FP_STATE: u64 = 9;
 /// Asks the kernel to read this process's own memory with an ordinary load (must fault: PAN),
 /// and then the kernel address in `aux` (must succeed: proves the probe reads at all).
 pub const PAN: u64 = 10;
+/// Becomes the compositor: draws a marker pixel and a bar into the mapped framebuffer, flushes,
+/// holds the framebuffer for a while, then exits.
+pub const FB_HOLD: u64 = 11;
+/// While another process is the compositor: `fb_map` and `fill_rect` must be refused (EBUSY).
+pub const FB_CONTEND: u64 = 12;
+/// Colour of the marker pixel at (3, 2) that `FB_HOLD` draws, checked by the kernel self-test.
+pub const FB_MARKER: u32 = 0x0012_3456;
 
 /// Session colours (`0x00RRGGBB`), checked by scripts/test-qemu.sh in a screenshot.
 const STATUS_BAR: u32 = 0x0030_50a0;
@@ -93,6 +100,25 @@ fn main(mode: u64, aux: u64) -> i64 {
             session(pid)
         }
         FP_STATE => fp_state(pid),
+        FB_HOLD => {
+            let Ok(mut fb) = ulib::fb::Framebuffer::map() else {
+                return 1;
+            };
+            fb.fill_rect(3, 2, 1, 1, FB_MARKER);
+            fb.fill_rect(0, fb.height / 2, fb.width, 4, 0x00f0_a030);
+            if fb.pixel(3, 2) != Some(FB_MARKER) || fb.flush(0, 0, fb.width, fb.height) != 0 {
+                return 1;
+            }
+            println!("[pid {pid}] compositor: framebuffer {}x{} mapped, drawn and flushed", fb.width, fb.height);
+            sys::sleep_ms(500);
+            0
+        }
+        FB_CONTEND => {
+            let map = sys::fb_map(ulib::fb::BASE);
+            let fill = sys::fill_rect(0, 0, 1, 1, 0);
+            println!("[pid {pid}] contender: fb_map = {map}, fill_rect = {fill}");
+            i64::from(map != sys::EBUSY || fill != sys::EBUSY)
+        }
         PAN => {
             let user = sys::pan_probe(core::ptr::addr_of!(MARK) as u64);
             let kernel = sys::pan_probe(aux);
@@ -181,13 +207,19 @@ fn fp_state(pid: u64) -> i64 {
     0
 }
 
-/// Draws a status bar, then answers every key press with a coloured square in the middle of
-/// the screen (colour from the key code). Returns only if a device is missing.
+/// The compositor: owns the mapped framebuffer. Draws a status bar, then answers every key
+/// press with a coloured square in the middle of the screen (colour from the key code).
+/// Returns only if a device is missing.
 fn session(pid: u64) -> i64 {
-    let (Some((w, h)), true) = (sys::display_info(), sys::has_input()) else {
+    if !sys::has_input() {
         return 0;
+    }
+    let Ok(mut fb) = ulib::fb::Framebuffer::map() else {
+        return 0; // no display
     };
-    if sys::fill_rect(0, 0, w, h / 20, STATUS_BAR) < 0 {
+    let (w, h) = (fb.width, fb.height);
+    fb.fill_rect(0, 0, w, h / 20, STATUS_BAR);
+    if fb.flush(0, 0, w, h / 20) < 0 {
         return 1;
     }
     println!("[pid {pid}] display {w}x{h}; waiting for input");
@@ -205,7 +237,9 @@ fn session(pid: u64) -> i64 {
             match e.value {
                 1 => {
                     let colour = KEY_COLOURS[usize::from(e.code) % KEY_COLOURS.len()];
-                    sys::fill_rect(w / 2 - side / 2, h / 2 - side / 2, side, side, colour);
+                    let (x, y) = (w / 2 - side / 2, h / 2 - side / 2);
+                    fb.fill_rect(x, y, side, side, colour);
+                    fb.flush(x, y, side, side);
                     println!("[pid {pid}] key {} pressed", e.code);
                 }
                 0 => println!("[pid {pid}] key {} released", e.code),
