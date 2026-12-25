@@ -15,3 +15,15 @@ rustflags = [
 [alias]
 kbuild = "build -p kernel --release --target aarch64-unknown-none-softfloat"
 kclippy = "clippy -p kernel -p kcore --release --target aarch64-unknown-none-softfloat"
+
+# User programs: hard-float, so EL0 code may use FP/SIMD (the kernel saves that state per
+# thread, K9). Same layout flags as the kernel target; alignment checks are a runtime setting.
+[target.aarch64-unknown-none]
+rustflags = [
+    "-C", "relocation-model=pie",
+    "-C", "link-arg=-pie",
+    "-C", "link-arg=--no-dynamic-linker",
+    "-C", "link-arg=-z",
+    "-C", "link-arg=notext",
+    "-C", "force-frame-pointers=yes",
+]
