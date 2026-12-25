@@ -607,6 +607,157 @@ impl<'a> Node<'a> {
     }
 }
 
+impl<'a> Node<'a> {
+    /// `interrupt-map` of an interrupt nexus (a PCI host bridge routing INTx pins), resolved
+    /// entry by entry. Layout (Devicetree Specification v0.4 §2.4.3.1): child unit address
+    /// (this node's `#address-cells`), child interrupt specifier (this node's
+    /// `#interrupt-cells`), the parent's phandle, the parent unit address (the parent's
+    /// `#address-cells`, 0 when absent, as Linux v6.12 `of_irq_parse_imap_parent`) and the
+    /// parent interrupt specifier (the parent's `#interrupt-cells`). `None` without the
+    /// property; iteration stops at the first malformed entry or unknown parent.
+    pub fn interrupt_map(&self) -> Option<InterruptMap<'a>> {
+        let unit_cells = self.prop_u32("#address-cells")? as usize;
+        let child_cells = self.prop_u32("#interrupt-cells")? as usize;
+        if unit_cells > MAX_UNIT_CELLS || child_cells == 0 || child_cells > MAX_INTERRUPT_CELLS {
+            return None;
+        }
+        Some(InterruptMap {
+            fdt: self.fdt,
+            data: self.property("interrupt-map")?,
+            unit_cells,
+            child_cells,
+        })
+    }
+
+    /// `interrupt-map-mask`, applied to a child unit address and specifier before matching
+    /// (all ones when absent).
+    pub fn interrupt_map_mask(&self) -> [u32; MAX_UNIT_CELLS + MAX_INTERRUPT_CELLS] {
+        let mut mask = [u32::MAX; MAX_UNIT_CELLS + MAX_INTERRUPT_CELLS];
+        if let Some(data) = self.property("interrupt-map-mask") {
+            for (i, m) in mask.iter_mut().enumerate() {
+                match be32(data, i * 4) {
+                    Some(v) => *m = v,
+                    None => break,
+                }
+            }
+        }
+        mask
+    }
+
+    /// An ID map such as `iommu-map` or `msi-map` (Linux
+    /// `Documentation/devicetree/bindings/pci/pci-iommu.txt`): tuples of
+    /// `(id-base, phandle, out-base, length)`, one cell each.
+    pub fn id_map(&self, name: &str) -> IdMap<'a> {
+        IdMap {
+            data: self.property(name).unwrap_or(&[]),
+        }
+    }
+}
+
+/// Largest child unit address in an `interrupt-map` (PCI uses 3 cells).
+pub const MAX_UNIT_CELLS: usize = 3;
+
+/// One `interrupt-map` entry.
+#[derive(Clone, Copy)]
+pub struct MapEntry<'a> {
+    /// Child unit address followed by the child interrupt specifier.
+    pub child: [u32; MAX_UNIT_CELLS + MAX_INTERRUPT_CELLS],
+    pub child_len: usize,
+    pub parent: Node<'a>,
+    pub parent_spec: Specifier,
+}
+
+impl MapEntry<'_> {
+    /// Whether `key` (unit address then specifier, as `child`) masked by `mask` selects this
+    /// entry.
+    pub fn matches(&self, key: &[u32], mask: &[u32]) -> bool {
+        key.len() == self.child_len
+            && key
+                .iter()
+                .zip(&self.child)
+                .zip(mask)
+                .all(|((k, c), m)| k & m == *c)
+    }
+}
+
+pub struct InterruptMap<'a> {
+    fdt: Fdt<'a>,
+    data: &'a [u8],
+    unit_cells: usize,
+    child_cells: usize,
+}
+
+impl<'a> Iterator for InterruptMap<'a> {
+    type Item = MapEntry<'a>;
+
+    fn next(&mut self) -> Option<MapEntry<'a>> {
+        let child_len = self.unit_cells + self.child_cells;
+        let mut child = [0u32; MAX_UNIT_CELLS + MAX_INTERRUPT_CELLS];
+        for (i, c) in child.iter_mut().take(child_len).enumerate() {
+            *c = be32(self.data, i * 4)?;
+        }
+        let phandle = be32(self.data, child_len * 4)?;
+        let parent = self.fdt.find_phandle(phandle)?;
+        let parent_cells = parent.prop_u32("#interrupt-cells")? as usize;
+        let parent_unit = parent.prop_u32("#address-cells").unwrap_or(0) as usize;
+        if parent_cells == 0 || parent_cells > MAX_INTERRUPT_CELLS || parent_unit > MAX_UNIT_CELLS
+        {
+            return None;
+        }
+        let spec_at = (child_len + 1 + parent_unit) * 4;
+        let mut cells = [0u32; MAX_INTERRUPT_CELLS];
+        for (i, c) in cells.iter_mut().take(parent_cells).enumerate() {
+            *c = be32(self.data, spec_at + i * 4)?;
+        }
+        self.data = self.data.get(spec_at + parent_cells * 4..)?;
+        Some(MapEntry {
+            child,
+            child_len,
+            parent,
+            parent_spec: Specifier {
+                cells,
+                len: parent_cells,
+            },
+        })
+    }
+}
+
+/// One `(id-base, phandle, out-base, length)` tuple of an ID map.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdMapEntry {
+    pub id_base: u32,
+    pub phandle: u32,
+    pub out_base: u32,
+    pub length: u32,
+}
+
+impl IdMapEntry {
+    /// The output ID for `id`, if this entry covers it.
+    pub fn map(&self, id: u32) -> Option<u32> {
+        let offset = id.checked_sub(self.id_base)?;
+        (offset < self.length).then(|| self.out_base.wrapping_add(offset))
+    }
+}
+
+pub struct IdMap<'a> {
+    data: &'a [u8],
+}
+
+impl Iterator for IdMap<'_> {
+    type Item = IdMapEntry;
+
+    fn next(&mut self) -> Option<IdMapEntry> {
+        let entry = IdMapEntry {
+            id_base: be32(self.data, 0)?,
+            phandle: be32(self.data, 4)?,
+            out_base: be32(self.data, 8)?,
+            length: be32(self.data, 12)?,
+        };
+        self.data = &self.data[16..];
+        Some(entry)
+    }
+}
+
 /// Phandle-list properties: entries are `<phandle args...>`, where the provider's `#…-cells`
 /// property gives the number of argument cells (Devicetree Specification and the Linux
 /// bindings for clocks, resets, power domains, IOMMUs, DMA, PHYs, mailboxes, interrupts).
@@ -636,9 +787,11 @@ fn is_pinctrl_state(name: &str) -> bool {
 
 impl<'a> Node<'a> {
     /// Calls `f(property, supplier)` for every node this device depends on: its interrupt
-    /// parent (if it has `interrupts`), and phandles in clocks, resets, power-domains, iommus,
-    /// dmas, phys, mboxes, interrupts-extended, `gpios`/`*-gpios`, `*-supply`, `pinctrl-N`
-    /// and known vendor properties. Properties of descendants without their own `compatible`
+    /// parent (if it has `interrupts`), the parents in its `interrupt-map` and the IOMMUs in
+    /// its `iommu-map` (a PCI host bridge), and phandles in clocks, resets, power-domains,
+    /// iommus, dmas, phys, mboxes, interrupts-extended, `gpios`/`*-gpios`, `*-supply`,
+    /// `pinctrl-N` and known vendor properties. `msi-map` is not followed: no MSI controller
+    /// has a driver yet, and devices use INTx. Properties of descendants without their own `compatible`
     /// (e.g. the keys under `gpio-keys`) count as the device's own.
     ///
     /// `resolve` maps a phandle to its node; pass `|p| fdt.find_phandle(p)` or an index.
@@ -675,7 +828,32 @@ impl<'a> Node<'a> {
         }
         for prop in self.properties() {
             let name = prop.name;
-            if let Some(&(_, cells)) = CELL_LISTS.iter().find(|(n, _)| *n == name) {
+            if name == "interrupt-map" {
+                // Every distinct parent (usually one interrupt controller).
+                let mut seen: [u32; 4] = [0; 4];
+                for entry in self.interrupt_map().into_iter().flatten() {
+                    let ph = entry.parent.prop_u32("phandle").unwrap_or(0);
+                    if seen.contains(&ph) {
+                        continue;
+                    }
+                    if let Some(slot) = seen.iter_mut().find(|s| **s == 0) {
+                        *slot = ph;
+                    }
+                    if let Some(parent) = resolve(ph) {
+                        f(name, parent);
+                    }
+                }
+            } else if name == "iommu-map" {
+                let mut last = 0;
+                for entry in self.id_map(name) {
+                    if entry.phandle != last
+                        && let Some(iommu) = resolve(entry.phandle)
+                    {
+                        f(name, iommu);
+                    }
+                    last = entry.phandle;
+                }
+            } else if let Some(&(_, cells)) = CELL_LISTS.iter().find(|(n, _)| *n == name) {
                 phandle_list(name, prop.value, Some(cells), resolve, f);
             } else if name == "gpios" || name.ends_with("-gpios") || name.ends_with("-gpio") {
                 phandle_list(name, prop.value, Some("#gpio-cells"), resolve, f);

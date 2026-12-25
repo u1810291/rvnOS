@@ -4,8 +4,9 @@
 use fdt::Fdt;
 use std::fmt::Write;
 
-const SEEDS: [&[u8]; 2] = [
+const SEEDS: [&[u8]; 3] = [
     include_bytes!("fixtures/qemu-virt-gicv3.dtb"),
+    include_bytes!("fixtures/qemu-virt-gicv3-smmuv3.dtb"),
     include_bytes!("fixtures/gs101-raven-mainline.dtb"),
 ];
 
@@ -34,6 +35,11 @@ fn exercise(blob: &[u8]) {
         if i % 32 == 0 {
             node.for_each_supplier(&|p| fdt.find_phandle(p), &mut |_, _| {});
         }
+        if let Some(map) = node.interrupt_map() {
+            let _ = map.take(64).count();
+        }
+        let _ = node.interrupt_map_mask();
+        let _ = node.id_map("iommu-map").take(64).count();
         sink.clear();
     }
 }
