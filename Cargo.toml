@@ -16,6 +16,7 @@ members = [
     "crates/drivers/samsung-uart",
     "crates/drivers/gic-v3",
     "crates/drivers/pci",
+    "crates/drivers/smmu-v3",
     "crates/drivers/virtio-mmio",
     "crates/drivers/virtio-blk",
     "crates/drivers/virtio-gpu",
@@ -38,6 +39,7 @@ default-members = [
     "crates/drivers/samsung-uart",
     "crates/drivers/gic-v3",
     "crates/drivers/pci",
+    "crates/drivers/smmu-v3",
     "crates/drivers/virtio-mmio",
     "crates/drivers/virtio-blk",
     "crates/drivers/virtio-gpu",
@@ -65,6 +67,7 @@ pl011 = { path = "crates/drivers/pl011" }
 samsung-uart = { path = "crates/drivers/samsung-uart" }
 gic-v3 = { path = "crates/drivers/gic-v3" }
 pci = { path = "crates/drivers/pci" }
+smmu-v3 = { path = "crates/drivers/smmu-v3" }
 virtio-mmio = { path = "crates/drivers/virtio-mmio" }
 virtio-blk = { path = "crates/drivers/virtio-blk" }
 virtio-gpu = { path = "crates/drivers/virtio-gpu" }

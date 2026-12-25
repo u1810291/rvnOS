@@ -1,0 +1,15 @@
+[package]
+name = "smmu-v3"
+description = "Arm SMMUv3: stream table, stage-1 contexts, I/O page tables, command and event queues"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+mmio.workspace = true
+
+[dev-dependencies]
+mmio = { workspace = true, features = ["mock"] }
+
+[lints]
+workspace = true
