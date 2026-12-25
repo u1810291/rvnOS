@@ -490,11 +490,56 @@ passes; numbers are recorded, never estimated.
     `google,gs101-s2mpu-v1` (33), not an Arm SMMUv3 (Track 1, IOMMU row). K8 proves the
     kernel's domain, mapping and fault design; V8 needs its own driver for that hardware.
 
+### K9: user-space foundations ✅
+
+- **K9.1 FP/SIMD.** `CPACR_EL1.FPEN` is set on every CPU. Each user thread owns a zeroed
+  528-byte block (q0-q31, FPSR, FPCR) that `switch_to` saves and loads. The kernel stays
+  soft-float and never touches those registers. User programs build for `aarch64-unknown-none`
+  (hard-float). Test `user-fp-state`: two processes load different values into all 32
+  registers and FPCR, yield 200 times, nothing changes; it fails with the restore disabled.
+- **K9.2 PAN.** `SCTLR_EL1.SPAN` is cleared and `PSTATE.PAN` set on every CPU. The user copies
+  already used `LDTR`/`STTR`, which PAN does not affect. Test `user-pan` (self-test-only
+  probe syscall): a privileged read of a user page faults, the same read of kernel memory
+  succeeds; it fails with PAN left off. FEAT_PAN is checked at run time (`ID_AA64MMFR1_EL1`);
+  without it the test is skipped. Cortex-A55/A76/X1 are Armv8.2 and have it (unverified on the
+  device until V3).
+- **K9.3 High-half kernel.**
+  - The kernel is linked at 0 as a PIE and relocated to load base + `0xffff_0000_0000_0000`.
+    `entry.s` builds early 1 GiB-block tables in BSS and turns the MMU on before any Rust runs.
+  - `mm::enable` installs the real linear map in TTBR1 (W^X as before).
+  - TTBR0 is user space only. A user root holds no kernel entry, and kernel threads run on an
+    all-zero root. Secondary CPUs reach the high half through the early identity map of the
+    image's GiB and then drop it.
+  - All physical-to-pointer conversions go through `mm::phys_to_virt` / `virt_to_phys`.
+    MMIO regions keep physical addresses and `mmio` adds the offset on every access.
+  - Tests: `mmu-linear-map`, `user-no-kernel-map` (no root entry outside the user range, and a
+    user load from the kernel's physical address faults).
+  - **Known limits of the early tables:** the UART must be in GiB 0 or in the image's or the
+    DTB's GiB (true on QEMU virt; Track 1 puts GS101's UART at `0x10870000`, also in GiB 0,
+    unverified on the device until V3); the image must be below 512 GiB.
+- **K9.4 Compositor.** `fb_map(va)` maps the display's framebuffer frames into the caller,
+  exclusively (`EBUSY` for anyone else, released when the process ends); `fb_flush(rect)` shows
+  what it drew. `init` is the compositor: the status bar and the key squares are written into
+  the mapped pixels. `fill_rect` is refused while a compositor exists. Test `user-compositor`:
+  ownership, refusal of a second process, a pixel drawn by user space seen by the kernel,
+  release on exit. The device sessions in `scripts/test-qemu.sh` still find the drawn colours
+  in a screenshot. **Open:** the mapping is ordinary cacheable memory shared with the GPU's
+  DMA; on hardware that is not DMA-coherent a flush needs cache maintenance first (V8).
+- **Measured** (`scripts/test-qemu.sh`, 2026-12-26, median of 3, same method as K8):
+
+  | | TCG A76 PCI | TCG A76 mmio | HVF PCI | HVF mmio |
+  |---|---|---|---|---|
+  | M2 (entry to `init` at EL0) | 50.8 ms (K8: 74.4) | 44.0 ms (64.9) | 17.2 ms (26.8) | 15.6 ms (23.2) |
+  | M3 (entry to first frame) | 38.3 ms (55.5) | 27.9 ms (40.7) | 11.6 ms (17.6) | 8.4 ms (11.9) |
+  | M4 (key to frame) | 0.40 ms (1.22) | 0.55 ms (1.35) | 0.29 ms (0.32) | 0.23 ms (0.34) |
+
+  All numbers are lower than K8's. I have not isolated why (the early MMU means the whole
+  boot runs with translation on, which may account for part of it); they are single-machine
+  QEMU numbers, a regression check only. 24 of 24 suite checks pass.
+
 ## Next, in QEMU
 
-| # | Milestone | Acceptance criteria |
-|---|---|---|
-| K9 (in progress) | **User-space foundations.** *K9.1 done: FP/SIMD state is per thread (q0-q31, FPSR, FPCR, swapped in `switch_to`; user programs build hard-float; test `user-fp-state`). Remaining: PAN, high-half kernel, compositor.* FP/SIMD context switching, PAN, a high-half kernel (TTBR1) so user tables no longer map it, and a compositor process that owns the mapped framebuffer instead of `fill_rect`. | User code built hard-float runs; a user access by the kernel without `copy_*_user` faults; `init`'s frames come from a mapped framebuffer; M2–M4 no worse than K8. |
+No further QEMU milestone is proposed. What remains in the plan needs the device (below).
 
 ## Where this ends
 

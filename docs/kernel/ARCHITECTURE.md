@@ -211,7 +211,7 @@ routines use `LDTR`/`STTR`, which PAN does not affect.
 
 ```
   user: init ──read_input──► kernel input queue ◄── IRQ: drain eventq ◄── virtio-input
-        init ──fill_rect───► display (SleepLock) ── controlq ──────────► virtio-gpu
+        init ──fb_map/fb_flush► display (SleepLock) ── controlq ──────────► virtio-gpu
   selftest/kernel ─────────► disk (SleepLock) ──── requestq ──────────► virtio-blk
                                   │ waits: Waiter.step (park until IRQ)    ▲
                                   └── IRQ handler: ack via registers, wake ┘
@@ -247,13 +247,19 @@ routines use `LDTR`/`STTR`, which PAN does not affect.
 - **Display.** One framebuffer in guest memory, attached to host resource 1 and shown on
   scanout 0. The display probe draws the boot splash; when that flush completes, the
   timeline records `first-frame` (M3).
-- **User interface (interim).** Three system calls:
+- **User interface.** System calls:
   - `read_input`: blocking, evdev-style events stamped in µs since kernel entry;
   - `display_info`;
-  - `fill_rect`: fill and flush.
+  - `fb_map(va)`: maps the framebuffer read-write into the caller, which becomes the
+    compositor (exclusive: `EBUSY` for anyone else; released when the process ends);
+  - `fb_flush(rect)`: shows a rectangle the compositor has drawn;
+  - `fill_rect`: kernel-side fill and flush, kept for processes that are not the compositor
+    and refused with `EBUSY` while one exists.
 
-  At boot, `init` echoes key presses as coloured squares. A compositor with a mapped
-  framebuffer replaces `fill_rect` later.
+  At boot, `init` is the compositor: it maps the framebuffer, draws the status bar and a
+  coloured square per key press straight into the pixels, and flushes. The mapping is plain
+  normal memory shared with the GPU's DMA, so on hardware that is not DMA-coherent a flush
+  would need cache maintenance first (not needed in QEMU; open for the Pixel, V8).
 - **Metrics in QEMU** (regressions only, Track 2 §9):
   - M2: kernel entry → `init` entering EL0 (`first-user`);
   - M3: kernel entry → first frame;
