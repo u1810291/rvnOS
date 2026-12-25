@@ -143,14 +143,14 @@ session() { # name, device option, qemu.sh args...
   local qpid=$!
   for _ in $(seq 1 300); do grep -q "waiting for input" "$log" 2>/dev/null && break; sleep 0.1; done
   for key in b a; do
-    echo "sendkey $key" | nc -U "$sock" >/dev/null 2>&1 || true
+    echo "sendkey $key" | python3 tools/qmon.py "$sock" >/dev/null 2>&1 || true
     sleep 0.5
   done
   for _ in $(seq 1 50); do [[ $(grep -c "key .* released" "$log") -ge 2 ]] && break; sleep 0.1; done
-  echo "screendump $shot" | nc -U "$sock" >/dev/null 2>&1 || true
+  echo "screendump $shot" | python3 tools/qmon.py "$sock" >/dev/null 2>&1 || true
   for _ in $(seq 1 50); do [[ -s $shot ]] && break; sleep 0.1; done
   sleep 0.5
-  echo quit | nc -U "$sock" >/dev/null 2>&1 || true
+  echo quit | python3 tools/qmon.py "$sock" >/dev/null 2>&1 || true
   wait "$qpid" || status=$?
   rm -f "$sock"
   if grep -q "\[pid 1\] key 48 pressed" "$log" && grep -q "\[pid 1\] key 30 released" "$log" \
@@ -189,7 +189,7 @@ sock="$(mktemp -u "${TMPDIR:-/tmp}/qemu-mon.XXXXXX").sock"
 scripts/qemu.sh --timeout 30 -- -monitor "unix:$sock,server,nowait" </dev/null >"$log" 2>&1 &
 qpid=$!
 for _ in $(seq 1 100); do grep -q "shell: type" "$log" 2>/dev/null && break; sleep 0.1; done
-echo system_powerdown | nc -U "$sock" >/dev/null 2>&1 || true
+echo system_powerdown | python3 tools/qmon.py "$sock" >/dev/null 2>&1 || true
 wait "$qpid" || status=$?
 rm -f "$sock"
 check "power key (system_powerdown -> GPIO 3 -> PSCI off)" \

@@ -42,11 +42,11 @@ jobs:
             target
           key: qemu-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           restore-keys: qemu-${{ runner.os }}-
-      # The suite drives QEMU's monitor socket with nc -U.
-      - name: Install QEMU and netcat
+      # The suite drives the QEMU monitor socket with tools/qmon.py (python3 is preinstalled).
+      - name: Install QEMU
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-arm netcat-openbsd
+          sudo apt-get install -y --no-install-recommends qemu-system-arm
           qemu-system-aarch64 --version | head -1
       - name: Run the suite
         run: scripts/test-qemu.sh
