@@ -17,7 +17,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use mmio::dma::{self, DmaAllocator, DmaMemory};
+use ::mmio::dma::{self, DmaAllocator, DmaMemory};
 
 use crate::Error;
 
@@ -207,16 +207,16 @@ impl<M: DmaMemory> Virtqueue<M> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mmio::mock::MockRam;
+    use ::mmio::mock::MockRam;
 
-    fn queue(size: u16) -> (MockRam, Virtqueue<mmio::mock::MockDma>) {
+    fn queue(size: u16) -> (MockRam, Virtqueue<::mmio::mock::MockDma>) {
         let ram = MockRam::new(64 * 4096);
         let q = Virtqueue::new(&ram, size).unwrap();
         (ram, q)
     }
 
     /// Device side: completes avail entry `n` with `written` bytes.
-    fn complete(ram: &MockRam, q: &Virtqueue<mmio::mock::MockDma>, n: u16, written: u32) {
+    fn complete(ram: &MockRam, q: &Virtqueue<::mmio::mock::MockDma>, n: u16, written: u32) {
         let size = q.size();
         let head = ram.read_u16(q.avail_address() + 4 + 2 * u64::from(n % size));
         let used_idx = ram.read_u16(q.used_address() + 2);

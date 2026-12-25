@@ -16,9 +16,10 @@ use std::rc::Rc;
 use std::vec;
 use std::vec::Vec;
 
-use mmio::mock::{MockIo, MockRam};
+use ::mmio::mock::{MockIo, MockRam};
 
 use crate::transport::{F_VERSION_1, INT_VRING, status};
+use crate::mmio::MAGIC_VALUE;
 
 /// One descriptor of a chain, as the device sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,11 +149,16 @@ impl MockDevice {
                 _ => {}
             }
         });
-        io.set(0x000, crate::MAGIC_VALUE.into());
+        io.set(0x000, MAGIC_VALUE.into());
         io.set(0x004, 2);
         io.set(0x008, device_id.into());
         io.set(0x00c, 0x554d_4551);
         Self { io, ram, state }
+    }
+
+    /// A transport onto this device (a version 2 device always identifies).
+    pub fn transport(&self) -> crate::MmioTransport<&MockIo> {
+        crate::MmioTransport::new(&self.io).expect("model identifies as virtio-mmio v2")
     }
 
     /// Handles each new request at notify time: `Some(written)` completes it, `None` keeps

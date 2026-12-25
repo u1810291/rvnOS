@@ -7,11 +7,11 @@ publish.workspace = true
 
 [dependencies]
 mmio.workspace = true
-virtio-mmio.workspace = true
+virtio.workspace = true
 
 [dev-dependencies]
 mmio = { workspace = true, features = ["mock"] }
-virtio-mmio = { workspace = true, features = ["mock"] }
+virtio = { workspace = true, features = ["mock"] }
 
 [lints]
 workspace = true

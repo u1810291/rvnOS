@@ -25,9 +25,8 @@ extern crate alloc;
 
 use alloc::vec;
 
-use mmio::Io;
 use mmio::dma::{DmaAllocator, DmaMemory};
-use virtio_mmio::{Buffer, Transport, Virtqueue};
+use virtio::{Buffer, Transport, Virtqueue};
 
 pub const DEVICE_ID: u32 = 16;
 
@@ -59,7 +58,7 @@ pub const BYTES_PER_PIXEL: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
-    Transport(virtio_mmio::Error),
+    Transport(virtio::Error),
     NotAGpu(u32),
     /// No scanout is enabled.
     NoDisplay,
@@ -68,8 +67,8 @@ pub enum Error {
     Timeout,
 }
 
-impl From<virtio_mmio::Error> for Error {
-    fn from(e: virtio_mmio::Error) -> Self {
+impl From<virtio::Error> for Error {
+    fn from(e: virtio::Error) -> Self {
         Error::Transport(e)
     }
 }
@@ -130,30 +129,29 @@ struct Display<M> {
 
 /// Field order matters: `transport` drops first, resetting the device before the DMA
 /// buffers are freed.
-pub struct VirtioGpu<I: Io, M: DmaMemory> {
-    transport: Transport<I>,
+pub struct VirtioGpu<T: Transport, M: DmaMemory> {
+    transport: T,
     queue: Virtqueue<M>,
     cmd: M,
     display: Option<Display<M>>,
     broken: bool,
 }
 
-impl<I: Io, M: DmaMemory> VirtioGpu<I, M> {
+impl<T: Transport, M: DmaMemory> VirtioGpu<T, M> {
     /// Initialises the device and shows a black framebuffer on the first enabled scanout.
     /// `wait` is called while a command is outstanding (see the crate docs).
     pub fn new<A: DmaAllocator<Memory = M>>(
-        io: I,
+        transport: T,
         alloc: &A,
         wait: &mut dyn FnMut() -> bool,
     ) -> Result<Self, Error> {
-        let transport = Transport::new(io)?;
         if transport.device_id() != DEVICE_ID {
             return Err(Error::NotAGpu(transport.device_id()));
         }
         transport.negotiate(0)?;
         let size = transport.queue_size(CONTROLQ, QUEUE_SIZE)?;
         let queue = Virtqueue::new(alloc, size)?;
-        let cmd = alloc.alloc(4096).ok_or(virtio_mmio::Error::OutOfMemory)?;
+        let cmd = alloc.alloc(4096).ok_or(virtio::Error::OutOfMemory)?;
         // From here an error drops `gpu`, which resets the device before freeing buffers.
         let mut gpu = Self {
             transport,
@@ -179,7 +177,7 @@ impl<I: Io, M: DmaMemory> VirtioGpu<I, M> {
             .filter(|&(w, h)| w > 0 && h > 0)
             .ok_or(Error::NoDisplay)?;
         let bytes = width as usize * height as usize * BYTES_PER_PIXEL;
-        let fb = alloc.alloc(bytes).ok_or(virtio_mmio::Error::OutOfMemory)?;
+        let fb = alloc.alloc(bytes).ok_or(virtio::Error::OutOfMemory)?;
         let addr = fb.bus_address();
         gpu.display = Some(Display { fb, width, height });
 
@@ -243,6 +241,11 @@ impl<I: Io, M: DmaMemory> VirtioGpu<I, M> {
     pub fn pixel(&self, x: u32, y: u32) -> Option<u32> {
         let d = self.display.as_ref()?;
         (x < d.width && y < d.height).then(|| d.fb.read32(d.offset(x, y)))
+    }
+
+    /// Bus address of the framebuffer (what the device was given).
+    pub fn framebuffer_bus_address(&self) -> Option<u64> {
+        self.display.as_ref().map(|d| d.fb.bus_address())
     }
 
     /// Copies `rect` (clipped) of the framebuffer to the host and shows it.
@@ -316,7 +319,7 @@ impl<I: Io, M: DmaMemory> VirtioGpu<I, M> {
         loop {
             if let Some(used) = self.queue.pop_used()? {
                 if used.head != head {
-                    return Err(virtio_mmio::Error::BadUsedId(used.head.into()).into());
+                    return Err(virtio::Error::BadUsedId(used.head.into()).into());
                 }
                 break;
             }
@@ -345,7 +348,8 @@ mod tests {
     use mmio::mock::{MockDma, MockIo, MockRam};
     use std::cell::RefCell;
     use std::rc::Rc;
-    use virtio_mmio::mock::{Desc, MockDevice};
+    use virtio::MmioTransport;
+    use virtio::mock::{Desc, MockDevice};
 
     /// What the host side of the model holds.
     #[derive(Default)]
@@ -458,12 +462,12 @@ mod tests {
         panic!("the model answers at notify time")
     }
 
-    type Gpu<'a> = VirtioGpu<&'a MockIo, MockDma>;
+    type Gpu<'a> = VirtioGpu<MmioTransport<&'a MockIo>, MockDma>;
 
     #[test]
     fn first_frame_reaches_the_screen() {
         let (dev, host) = gpu_model(&[(0, 0, false), (64, 48, true)]);
-        let mut gpu: Gpu = VirtioGpu::new(&dev.io, &dev.ram, &mut no_wait).unwrap();
+        let mut gpu: Gpu = VirtioGpu::new(dev.transport(), &dev.ram, &mut no_wait).unwrap();
         assert_eq!(gpu.size(), (64, 48), "first enabled scanout");
         assert_eq!(
             host.borrow().commands,
@@ -492,7 +496,7 @@ mod tests {
     #[test]
     fn partial_flushes_transfer_only_their_rectangle() {
         let (dev, host) = gpu_model(&[(32, 32, true)]);
-        let mut gpu: Gpu = VirtioGpu::new(&dev.io, &dev.ram, &mut no_wait).unwrap();
+        let mut gpu: Gpu = VirtioGpu::new(dev.transport(), &dev.ram, &mut no_wait).unwrap();
         gpu.fill_rect(Rect::new(0, 0, 32, 32), 0x0000_00ff);
         gpu.flush(Rect::new(8, 8, 4, 4), &mut no_wait).unwrap();
         let h = host.borrow();
@@ -503,7 +507,7 @@ mod tests {
     #[test]
     fn drawing_and_flushing_clip_to_the_screen() {
         let (dev, host) = gpu_model(&[(16, 16, true)]);
-        let mut gpu: Gpu = VirtioGpu::new(&dev.io, &dev.ram, &mut no_wait).unwrap();
+        let mut gpu: Gpu = VirtioGpu::new(dev.transport(), &dev.ram, &mut no_wait).unwrap();
         gpu.fill_rect(Rect::new(12, 12, 100, 100), 0x00ab_cdef);
         gpu.fill_rect(Rect::new(500, 0, 1, 1), 0x0012_3456); // entirely off-screen
         assert_eq!(gpu.pixel(15, 15), Some(0x00ab_cdef));
@@ -524,7 +528,7 @@ mod tests {
     #[test]
     fn no_enabled_scanout_is_an_error() {
         let (dev, _) = gpu_model(&[(640, 480, false)]);
-        let r: Result<Gpu, _> = VirtioGpu::new(&dev.io, &dev.ram, &mut no_wait);
+        let r: Result<Gpu, _> = VirtioGpu::new(dev.transport(), &dev.ram, &mut no_wait);
         assert_eq!(r.err(), Some(Error::NoDisplay));
         assert_eq!(dev.status(), 0, "device reset on failure");
     }
@@ -533,14 +537,14 @@ mod tests {
     fn device_errors_are_reported() {
         let (dev, host) = gpu_model(&[(16, 16, true)]);
         host.borrow_mut().fail = Some(CMD_SET_SCANOUT);
-        let r: Result<Gpu, _> = VirtioGpu::new(&dev.io, &dev.ram, &mut no_wait);
+        let r: Result<Gpu, _> = VirtioGpu::new(dev.transport(), &dev.ram, &mut no_wait);
         assert_eq!(r.err(), Some(Error::Device(0x1205)));
     }
 
     #[test]
     fn a_silent_device_times_out_and_is_reset() {
         let (dev, host) = gpu_model(&[(16, 16, true)]);
-        let mut gpu: Gpu = VirtioGpu::new(&dev.io, &dev.ram, &mut no_wait).unwrap();
+        let mut gpu: Gpu = VirtioGpu::new(dev.transport(), &dev.ram, &mut no_wait).unwrap();
         dev.on_request(|_, _, _| None);
         let mut polls = 0;
         let mut deadline = || {
@@ -567,7 +571,7 @@ mod tests {
     #[test]
     fn wrong_device_type_is_refused() {
         let dev = MockDevice::new(2, 0, &[8]);
-        let r: Result<Gpu, _> = VirtioGpu::new(&dev.io, &dev.ram, &mut no_wait);
+        let r: Result<Gpu, _> = VirtioGpu::new(dev.transport(), &dev.ram, &mut no_wait);
         assert_eq!(r.err(), Some(Error::NotAGpu(2)));
     }
 }

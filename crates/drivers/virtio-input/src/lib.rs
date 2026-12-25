@@ -19,9 +19,8 @@ extern crate alloc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use mmio::Io;
 use mmio::dma::{DmaAllocator, DmaMemory};
-use virtio_mmio::{Buffer, Transport, Virtqueue};
+use virtio::{Buffer, Transport, Virtqueue};
 
 pub const DEVICE_ID: u32 = 18;
 
@@ -43,12 +42,12 @@ pub struct Event {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
-    Transport(virtio_mmio::Error),
+    Transport(virtio::Error),
     NotAnInputDevice(u32),
 }
 
-impl From<virtio_mmio::Error> for Error {
-    fn from(e: virtio_mmio::Error) -> Self {
+impl From<virtio::Error> for Error {
+    fn from(e: virtio::Error) -> Self {
         Error::Transport(e)
     }
 }
@@ -64,8 +63,8 @@ impl Error {
 
 /// Field order matters: `transport` drops first, resetting the device before the DMA
 /// buffers are freed.
-pub struct VirtioInput<I: Io, M: DmaMemory> {
-    transport: Transport<I>,
+pub struct VirtioInput<T: Transport, M: DmaMemory> {
+    transport: T,
     queue: Virtqueue<M>,
     events: M,
     /// Event slot whose buffer each descriptor currently carries.
@@ -74,9 +73,8 @@ pub struct VirtioInput<I: Io, M: DmaMemory> {
     short: u64,
 }
 
-impl<I: Io, M: DmaMemory> VirtioInput<I, M> {
-    pub fn new<A: DmaAllocator<Memory = M>>(io: I, alloc: &A) -> Result<Self, Error> {
-        let transport = Transport::new(io)?;
+impl<T: Transport, M: DmaMemory> VirtioInput<T, M> {
+    pub fn new<A: DmaAllocator<Memory = M>>(transport: T, alloc: &A) -> Result<Self, Error> {
         if transport.device_id() != DEVICE_ID {
             return Err(Error::NotAnInputDevice(transport.device_id()));
         }
@@ -85,7 +83,7 @@ impl<I: Io, M: DmaMemory> VirtioInput<I, M> {
         let queue = Virtqueue::new(alloc, size)?;
         let events = alloc
             .alloc(usize::from(size) * EVENT_SIZE)
-            .ok_or(virtio_mmio::Error::OutOfMemory)?;
+            .ok_or(virtio::Error::OutOfMemory)?;
         // From here an error drops `input`, which resets the device before freeing buffers.
         let mut input = Self {
             transport,
@@ -157,7 +155,7 @@ impl<I: Io, M: DmaMemory> VirtioInput<I, M> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use virtio_mmio::mock::MockDevice;
+    use virtio::mock::MockDevice;
 
     fn keyboard() -> MockDevice {
         let dev = MockDevice::new(DEVICE_ID, 0, &[64, 64]);
@@ -181,7 +179,7 @@ mod tests {
     #[test]
     fn the_event_queue_starts_full() {
         let dev = keyboard();
-        let input = VirtioInput::new(&dev.io, &dev.ram).unwrap();
+        let input = VirtioInput::new(dev.transport(), &dev.ram).unwrap();
         assert_eq!(input.posted(), 64);
         assert_eq!(dev.pending(EVENTQ), 64, "device holds every buffer");
         assert!(!dev.queue_ready(1), "status queue unused");
@@ -190,7 +188,7 @@ mod tests {
     #[test]
     fn key_press_and_release_arrive_in_order() {
         let dev = keyboard();
-        let mut input = VirtioInput::new(&dev.io, &dev.ram).unwrap();
+        let mut input = VirtioInput::new(dev.transport(), &dev.ram).unwrap();
         send(&dev, EV_KEY, 30, 1); // KEY_A down
         send(&dev, EV_SYN, 0, 0);
         send(&dev, EV_KEY, 30, 0);
@@ -230,7 +228,7 @@ mod tests {
     #[test]
     fn buffers_are_recycled_indefinitely() {
         let dev = keyboard();
-        let mut input = VirtioInput::new(&dev.io, &dev.ram).unwrap();
+        let mut input = VirtioInput::new(dev.transport(), &dev.ram).unwrap();
         let mut total = 0;
         for round in 0..100u32 {
             for i in 0..40 {
@@ -246,7 +244,7 @@ mod tests {
     #[test]
     fn malformed_completions_are_dropped_and_counted() {
         let dev = keyboard();
-        let mut input = VirtioInput::new(&dev.io, &dev.ram).unwrap();
+        let mut input = VirtioInput::new(dev.transport(), &dev.ram).unwrap();
         assert!(dev.complete_next(EVENTQ, |_, _| 3));
         send(&dev, EV_KEY, 2, 1);
         let mut got = vec![];
@@ -260,7 +258,7 @@ mod tests {
     fn wrong_device_type_is_refused() {
         let dev = MockDevice::new(2, 0, &[8]);
         assert_eq!(
-            VirtioInput::new(&dev.io, &dev.ram).err(),
+            VirtioInput::new(dev.transport(), &dev.ram).err(),
             Some(Error::NotAnInputDevice(2))
         );
     }
