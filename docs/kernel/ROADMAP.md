@@ -494,7 +494,7 @@ passes; numbers are recorded, never estimated.
 
 | # | Milestone | Acceptance criteria |
 |---|---|---|
-| K9 (proposed) | **User-space foundations.** FP/SIMD context switching, PAN, a high-half kernel (TTBR1) so user tables no longer map it, and a compositor process that owns the mapped framebuffer instead of `fill_rect`. | User code built hard-float runs; a user access by the kernel without `copy_*_user` faults; `init`'s frames come from a mapped framebuffer; M2–M4 no worse than K8. |
+| K9 (in progress) | **User-space foundations.** *K9.1 done: FP/SIMD state is per thread (q0-q31, FPSR, FPCR, swapped in `switch_to`; user programs build hard-float; test `user-fp-state`). Remaining: PAN, high-half kernel, compositor.* FP/SIMD context switching, PAN, a high-half kernel (TTBR1) so user tables no longer map it, and a compositor process that owns the mapped framebuffer instead of `fill_rect`. | User code built hard-float runs; a user access by the kernel without `copy_*_user` faults; `init`'s frames come from a mapped framebuffer; M2–M4 no worse than K8. |
 
 ## Where this ends
 
