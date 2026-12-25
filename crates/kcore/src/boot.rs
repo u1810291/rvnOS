@@ -36,7 +36,7 @@ static BOOT_INFO: BootCell<BootInfo> = BootCell::new();
 #[unsafe(no_mangle)]
 extern "C" fn kcore_boot_main(dtb_phys: u64, entry_el: u64, t0: u64, load_base: u64) -> ! {
     // Only the address of the linker-script symbol is used, never its contents.
-    let image_end = &raw const __image_end as u64;
+    let image_end = crate::mm::virt_to_phys(&raw const __image_end as u64);
     let image_size = image_end - load_base;
     // SAFETY: MMU off (physical == virtual addresses), single CPU, and the bootloader placed
     // the DTB at `dtb_phys` per the boot protocol; `dtb_slice` validates what it can.
@@ -61,7 +61,7 @@ unsafe fn dtb_slice(pa: u64, image: core::ops::Range<u64>) -> Option<&'static [u
         return None;
     }
     // SAFETY: reading the 8-byte header the bootloader promised; caller's contract.
-    let head = unsafe { core::slice::from_raw_parts(pa as *const u8, 8) };
+    let head = unsafe { core::slice::from_raw_parts(crate::mm::phys_to_virt(pa) as *const u8, 8) };
     let magic = u32::from_be_bytes(head[0..4].try_into().ok()?);
     let size = u32::from_be_bytes(head[4..8].try_into().ok()?) as usize;
     if magic != 0xd00d_feed || !(40..=MAX_DTB_SIZE).contains(&size) {
@@ -72,5 +72,5 @@ unsafe fn dtb_slice(pa: u64, image: core::ops::Range<u64>) -> Option<&'static [u
         return None; // BSS zeroing would already have clobbered it
     }
     // SAFETY: size checked against the header; caller's contract covers the rest.
-    Some(unsafe { core::slice::from_raw_parts(pa as *const u8, size) })
+    Some(unsafe { core::slice::from_raw_parts(crate::mm::phys_to_virt(pa) as *const u8, size) })
 }

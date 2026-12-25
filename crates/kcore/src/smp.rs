@@ -76,7 +76,7 @@ pub fn start_cpu(
     let stack = crate::mm::alloc_frames(STACK_PAGES, 1).ok_or(StartError::NoMemory)?;
     let mut record = crate::mm::alloc_frames(1, 1).ok_or(StartError::NoMemory)?;
     let boot = SecondaryBoot {
-        stack_top: stack.phys() + (STACK_PAGES as u64) * mm::PAGE_SIZE,
+        stack_top: crate::mm::phys_to_virt(stack.phys()) + (STACK_PAGES as u64) * mm::PAGE_SIZE,
         ttbr0: read_sysreg!("ttbr0_el1"),
         tcr: read_sysreg!("tcr_el1"),
         mair: read_sysreg!("mair_el1"),
@@ -102,7 +102,7 @@ pub fn start_cpu(
     }
     crate::mm::clean_dcache(record.phys(), core::mem::size_of::<SecondaryBoot>() as u64);
 
-    let entry = kcore_secondary_entry as *const () as usize as u64;
+    let entry = crate::mm::virt_to_phys(kcore_secondary_entry as *const () as usize as u64);
     let status = psci::cpu_on(conduit, mpidr, entry, record.phys());
     if status != 0 {
         return Err(StartError::Psci(status)); // frames freed on drop: the CPU never started

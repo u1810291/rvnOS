@@ -19,6 +19,12 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod dma;
+
+/// Offset between a physical address and the virtual address the kernel reaches it at (the
+/// kernel's linear map). Register regions are described by physical address (device tree);
+/// every access adds this. Zero on the host, where tests use real pointers.
+pub const PHYS_OFFSET: usize = 0;
+
 #[cfg(any(test, feature = "mock"))]
 pub mod mock;
 
@@ -282,6 +288,7 @@ mod raw {
         use core::arch::asm;
 
         pub unsafe fn read8(addr: usize) -> u8 {
+            let addr = addr.wrapping_add(crate::PHYS_OFFSET);
             let value: u32;
             // SAFETY: caller guarantees `addr` is a valid device register.
             unsafe {
@@ -292,6 +299,7 @@ mod raw {
         }
 
         pub unsafe fn write8(addr: usize, value: u8) {
+            let addr = addr.wrapping_add(crate::PHYS_OFFSET);
             // SAFETY: caller guarantees `addr` is a valid device register.
             unsafe {
                 asm!("strb {v:w}, [{a}]", a = in(reg) addr, v = in(reg) u32::from(value),
@@ -300,6 +308,7 @@ mod raw {
         }
 
         pub unsafe fn read16(addr: usize) -> u16 {
+            let addr = addr.wrapping_add(crate::PHYS_OFFSET);
             let value: u32;
             // SAFETY: caller guarantees `addr` is a valid, aligned device register.
             unsafe {
@@ -310,6 +319,7 @@ mod raw {
         }
 
         pub unsafe fn write16(addr: usize, value: u16) {
+            let addr = addr.wrapping_add(crate::PHYS_OFFSET);
             // SAFETY: caller guarantees `addr` is a valid, aligned device register.
             unsafe {
                 asm!("strh {v:w}, [{a}]", a = in(reg) addr, v = in(reg) u32::from(value),
@@ -318,6 +328,7 @@ mod raw {
         }
 
         pub unsafe fn read32(addr: usize) -> u32 {
+            let addr = addr.wrapping_add(crate::PHYS_OFFSET);
             let value: u32;
             // SAFETY: caller guarantees `addr` is a valid, aligned device register.
             unsafe {
@@ -328,6 +339,7 @@ mod raw {
         }
 
         pub unsafe fn write32(addr: usize, value: u32) {
+            let addr = addr.wrapping_add(crate::PHYS_OFFSET);
             // SAFETY: caller guarantees `addr` is a valid, aligned device register.
             unsafe {
                 asm!("str {v:w}, [{a}]", a = in(reg) addr, v = in(reg) value,
@@ -336,6 +348,7 @@ mod raw {
         }
 
         pub unsafe fn read64(addr: usize) -> u64 {
+            let addr = addr.wrapping_add(crate::PHYS_OFFSET);
             let value: u64;
             // SAFETY: caller guarantees `addr` is a valid, aligned device register.
             unsafe {
@@ -346,6 +359,7 @@ mod raw {
         }
 
         pub unsafe fn write64(addr: usize, value: u64) {
+            let addr = addr.wrapping_add(crate::PHYS_OFFSET);
             // SAFETY: caller guarantees `addr` is a valid, aligned device register.
             unsafe {
                 asm!("str {v:x}, [{a}]", a = in(reg) addr, v = in(reg) value,
@@ -357,34 +371,42 @@ mod raw {
     #[cfg(not(target_arch = "aarch64"))]
     mod imp {
         pub unsafe fn read8(addr: usize) -> u8 {
+            let addr = addr.wrapping_add(crate::PHYS_OFFSET);
             // SAFETY: caller guarantees `addr` is a valid device register.
             unsafe { core::ptr::read_volatile(addr as *const u8) }
         }
         pub unsafe fn write8(addr: usize, value: u8) {
+            let addr = addr.wrapping_add(crate::PHYS_OFFSET);
             // SAFETY: caller guarantees `addr` is a valid device register.
             unsafe { core::ptr::write_volatile(addr as *mut u8, value) }
         }
         pub unsafe fn read16(addr: usize) -> u16 {
+            let addr = addr.wrapping_add(crate::PHYS_OFFSET);
             // SAFETY: caller guarantees `addr` is a valid, aligned device register.
             unsafe { core::ptr::read_volatile(addr as *const u16) }
         }
         pub unsafe fn write16(addr: usize, value: u16) {
+            let addr = addr.wrapping_add(crate::PHYS_OFFSET);
             // SAFETY: caller guarantees `addr` is a valid, aligned device register.
             unsafe { core::ptr::write_volatile(addr as *mut u16, value) }
         }
         pub unsafe fn read32(addr: usize) -> u32 {
+            let addr = addr.wrapping_add(crate::PHYS_OFFSET);
             // SAFETY: caller guarantees `addr` is a valid, aligned device register.
             unsafe { core::ptr::read_volatile(addr as *const u32) }
         }
         pub unsafe fn write32(addr: usize, value: u32) {
+            let addr = addr.wrapping_add(crate::PHYS_OFFSET);
             // SAFETY: caller guarantees `addr` is a valid, aligned device register.
             unsafe { core::ptr::write_volatile(addr as *mut u32, value) }
         }
         pub unsafe fn read64(addr: usize) -> u64 {
+            let addr = addr.wrapping_add(crate::PHYS_OFFSET);
             // SAFETY: caller guarantees `addr` is a valid, aligned device register.
             unsafe { core::ptr::read_volatile(addr as *const u64) }
         }
         pub unsafe fn write64(addr: usize, value: u64) {
+            let addr = addr.wrapping_add(crate::PHYS_OFFSET);
             // SAFETY: caller guarantees `addr` is a valid, aligned device register.
             unsafe { core::ptr::write_volatile(addr as *mut u64, value) }
         }

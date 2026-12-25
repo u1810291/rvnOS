@@ -50,7 +50,7 @@ impl DmaBuffer {
     #[track_caller]
     fn ptr(&self, offset: usize, len: usize, align: usize) -> *mut u8 {
         check_range(self.size, offset, len, align);
-        (self.frames.phys() as usize + offset) as *mut u8
+        (crate::mm::phys_to_virt(self.frames.phys()) as usize + offset) as *mut u8
     }
 }
 

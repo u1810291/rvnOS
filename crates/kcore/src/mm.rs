@@ -39,6 +39,19 @@ const SCTLR_C: u64 = 1 << 2;
 const SCTLR_I: u64 = 1 << 12;
 const SCTLR_WXN: u64 = 1 << 19;
 
+/// Offset of the kernel's linear map: virtual address = physical address + `PHYS_OFFSET`.
+pub const PHYS_OFFSET: u64 = mmio::PHYS_OFFSET as u64;
+
+/// Virtual address at which the kernel reaches physical address `pa`.
+pub const fn phys_to_virt(pa: u64) -> u64 {
+    pa + PHYS_OFFSET
+}
+
+/// Physical address behind a linear-map virtual address.
+pub const fn virt_to_phys(va: u64) -> u64 {
+    va - PHYS_OFFSET
+}
+
 unsafe extern "C" {
     static __image_start: u8;
     static __rodata_start: u8;
@@ -54,10 +67,10 @@ struct ImageLayout {
 }
 
 fn image_layout() -> ImageLayout {
-    let start = &raw const __image_start as u64;
-    let rodata = &raw const __rodata_start as u64;
-    let data = &raw const __data_start as u64;
-    let end = &raw const __image_end as u64;
+    let start = virt_to_phys(&raw const __image_start as u64);
+    let rodata = virt_to_phys(&raw const __rodata_start as u64);
+    let data = virt_to_phys(&raw const __data_start as u64);
+    let end = virt_to_phys(&raw const __image_end as u64);
     ImageLayout {
         whole: PhysRange { start, end },
         text: PhysRange { start, end: rodata },
@@ -95,13 +108,13 @@ impl<A: FnMut() -> Option<u64>> TableMemory for PhysTables<A> {
         assert!(index < ENTRIES && table.is_multiple_of(PAGE_SIZE));
         // SAFETY: `table` is a table frame owned by the translation tables (from `alloc` or a
         // descriptor written by `mm::paging`), accessible at its physical address.
-        unsafe { ptr::read_volatile((table as *const u64).add(index)) }
+        unsafe { ptr::read_volatile((phys_to_virt(table) as *const u64).add(index)) }
     }
 
     fn write(&mut self, table: u64, index: usize, value: u64) {
         assert!(index < ENTRIES && table.is_multiple_of(PAGE_SIZE));
         // SAFETY: as in `read`; nothing else holds references into table frames.
-        unsafe { ptr::write_volatile((table as *mut u64).add(index), value) }
+        unsafe { ptr::write_volatile((phys_to_virt(table) as *mut u64).add(index), value) }
     }
 }
 
@@ -263,8 +276,9 @@ fn dcache_line() -> u64 {
 
 fn invalidate_dcache(r: PhysRange) {
     let line = dcache_line();
-    let mut addr = r.start & !(line - 1);
-    while addr < r.end {
+    let mut addr = phys_to_virt(r.start) & !(line - 1);
+    let end = phys_to_virt(r.end);
+    while addr < end {
         // SAFETY: invalidating lines of memory the kernel owns and has written uncached.
         unsafe { asm!("dc ivac, {}", in(reg) addr, options(nostack, preserves_flags)) };
         addr += line;
@@ -277,8 +291,8 @@ fn invalidate_dcache(r: PhysRange) {
 /// device reading with caches off sees the current contents.
 pub(crate) fn clean_dcache(pa: u64, len: u64) {
     let line = dcache_line();
-    let mut addr = pa & !(line - 1);
-    while addr < pa + len {
+    let mut addr = phys_to_virt(pa) & !(line - 1);
+    while addr < phys_to_virt(pa) + len {
         // SAFETY: cleaning (write-back) lines of memory the kernel owns has no other effect.
         unsafe { asm!("dc cvac, {}", in(reg) addr, options(nostack, preserves_flags)) };
         addr += line;
@@ -327,7 +341,7 @@ fn init_frames(plan: &Plan, consumed: PhysRange) -> Result<(usize, usize), &'sta
             // memory released below, so this slice is its only owner from now on.
             let words = unsafe {
                 core::slice::from_raw_parts_mut(
-                    zone.storage.start as *mut u64,
+                    phys_to_virt(zone.storage.start) as *mut u64,
                     bitmap::words_for(zone.pages),
                 )
             };
@@ -407,14 +421,20 @@ impl OwnedFrames {
         // SAFETY: the frames are mapped RW normal memory (usable ⊆ mapped RAM) and owned
         // exclusively by `self` until drop; any byte value is a valid u8.
         unsafe {
-            core::slice::from_raw_parts(self.pa as *const u8, self.pages * PAGE_SIZE as usize)
+            core::slice::from_raw_parts(
+                phys_to_virt(self.pa) as *const u8,
+                self.pages * PAGE_SIZE as usize,
+            )
         }
     }
 
     pub fn as_bytes_mut(&mut self) -> &mut [u8] {
         // SAFETY: as in `as_bytes`, and `&mut self` makes the access unique.
         unsafe {
-            core::slice::from_raw_parts_mut(self.pa as *mut u8, self.pages * PAGE_SIZE as usize)
+            core::slice::from_raw_parts_mut(
+                phys_to_virt(self.pa) as *mut u8,
+                self.pages * PAGE_SIZE as usize,
+            )
         }
     }
 }
@@ -454,8 +474,8 @@ fn init_heap() -> Result<u64, &'static str> {
     let meta = alloc_pages_raw(meta_pages, 1).ok_or("no RAM for heap metadata")?;
     // SAFETY: freshly allocated, mapped RW frames that are never freed: this slice is their
     // only owner.
-    let storage = unsafe { core::slice::from_raw_parts_mut(meta as *mut u64, words) };
-    HEAP.with(|h| *h = Some(Heap::new(base, storage, units)));
+    let storage = unsafe { core::slice::from_raw_parts_mut(phys_to_virt(meta) as *mut u64, words) };
+    HEAP.with(|h| *h = Some(Heap::new(phys_to_virt(base), storage, units)));
     Ok(size)
 }
 
@@ -597,7 +617,7 @@ impl core::fmt::Debug for AddressSpace {
 
 fn zero_frame(pa: u64) {
     // SAFETY: `pa` is a frame just taken from the allocator, mapped RW and owned by the caller.
-    unsafe { core::ptr::write_bytes(pa as *mut u8, 0, PAGE_SIZE as usize) };
+    unsafe { core::ptr::write_bytes(phys_to_virt(pa) as *mut u8, 0, PAGE_SIZE as usize) };
 }
 
 impl AddressSpace {
@@ -710,7 +730,13 @@ impl AddressSpace {
             let n = in_page.min(bytes.len() - done);
             // SAFETY: `pa..pa + n` lies in one user page owned by this address space and
             // identity-mapped RW for the kernel; `bytes[done..done + n]` is in bounds.
-            unsafe { core::ptr::copy_nonoverlapping(bytes[done..].as_ptr(), pa as *mut u8, n) };
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    bytes[done..].as_ptr(),
+                    phys_to_virt(pa) as *mut u8,
+                    n,
+                )
+            };
             done += n;
         }
         Ok(())

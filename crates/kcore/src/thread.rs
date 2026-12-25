@@ -132,7 +132,7 @@ pub fn create(
     ctx.x19_x30[0] = entry as usize as u64; // x19
     ctx.x19_x30[1] = arg as u64; // x20
     ctx.x19_x30[11] = kcore_thread_trampoline as *const () as usize as u64; // x30 (return address)
-    ctx.sp = stack.phys() + (stack_pages as u64) * mm::PAGE_SIZE;
+    ctx.sp = crate::mm::phys_to_virt(stack.phys()) + (stack_pages as u64) * mm::PAGE_SIZE;
     Some(Arc::new(Thread {
         ctx: UnsafeCell::new(ctx),
         fp: aspace.is_some().then(|| {
