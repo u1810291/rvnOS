@@ -157,12 +157,13 @@ fn mmu_tests(r: &mut Results, console: Option<u64>) {
 
     let text_pa = kcore::mm::translate(text);
     r.check(
-        "mmu-identity",
+        "mmu-linear-map",
         kcore::mm::is_enabled()
-            && text_pa == Some(text)
-            && kcore::mm::translate(stack) == Some(stack),
+            && text >= mm::paging::UPPER_BASE
+            && text_pa == Some(kcore::mm::virt_to_phys(text))
+            && kcore::mm::translate(stack) == Some(kcore::mm::virt_to_phys(stack)),
         format_args!(
-            "MMU {}, text {text:#x} -> {text_pa:x?}",
+            "MMU {}, kernel at the high half: text {text:#x} -> {text_pa:x?}",
             if kcore::mm::is_enabled() { "on" } else { "off" }
         ),
     );
@@ -175,7 +176,7 @@ fn mmu_tests(r: &mut Results, console: Option<u64>) {
         !text_w && data_w && stack_w,
         format_args!("text writable {text_w}, data writable {data_w}, stack writable {stack_w}"),
     );
-    let device = console.map(|c| kcore::mm::translate(c) == Some(c));
+    let device = console.map(|c| kcore::mm::translate(kcore::mm::phys_to_virt(c)) == Some(c));
     r.check(
         "mmio-mapped",
         device == Some(true),
@@ -364,8 +365,10 @@ fn percpu_checks() -> u64 {
         fail |= 1 << 1;
     }
     let text = percpu_checks as fn() -> u64 as usize as u64;
-    if kcore::mm::translate(text) != Some(text) || kcore::mm::is_writable(text) {
-        fail |= 1 << 2; // identity map / W^X as seen by this CPU's MMU
+    if kcore::mm::translate(text) != Some(kcore::mm::virt_to_phys(text))
+        || kcore::mm::is_writable(text)
+    {
+        fail |= 1 << 2; // linear map / W^X as seen by this CPU's MMU
     }
     let before = BRK_HITS.load(Ordering::Relaxed);
     kcore::cpu::selftest_breakpoint();
@@ -832,6 +835,20 @@ fn user_tests(r: &mut Results) {
     } else {
         r.skip("user-pan", "CPU has no FEAT_PAN");
     }
+
+    // K9: a user address space contains nothing of the kernel. Its root has no entry outside
+    // the user range, and a user load from the kernel's own physical address (which the old
+    // identity map made reachable at EL1) takes a translation fault in that space.
+    let outside = kcore::mm::AddressSpace::new().map(|a| a.entries_outside_user());
+    let kernel_pa = kcore::mm::virt_to_phys(user_tests as *const () as usize as u64);
+    let s = run_user("fault-kernel-pa", other, FAULT_UNMAPPED, kernel_pa);
+    r.check(
+        "user-no-kernel-map",
+        outside == Some(0) && matches!(s, Some(Status::Killed { class: 36, .. })),
+        format_args!(
+            "user root entries outside the user range: {outside:?}; load from kernel PA {kernel_pa:#x}: {s:?}"
+        ),
+    );
 
     let unmapped = kcore::mm::USER_BASE + 0x4000_0000;
     let s = run_user("fault-unmapped", other, FAULT_UNMAPPED, unmapped);

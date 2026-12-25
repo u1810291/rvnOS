@@ -48,7 +48,8 @@ pub fn init(fdt: &Fdt, info: &BootInfo) -> Result<(), &'static str> {
         report.pa_bits
     );
     kprintln!(
-        "  mm         : identity map, W^X, {} leaf entries in {} early tables; {} of {} usable frames free; heap {} KiB",
+        "  mm         : linear map at {:#x} (TTBR1), W^X, {} leaf entries in {} early tables; {} of {} usable frames free; heap {} KiB",
+        kcore::mm::PHYS_OFFSET,
         report.mapped_entries,
         report.early_tables,
         report.frames_free,
