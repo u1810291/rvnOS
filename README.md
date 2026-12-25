@@ -26,7 +26,9 @@ crates/sched/            scheduler policy: priority run queues, slices, sleep/wa
 crates/elf/              ELF64 load plans for user programs (safe; host-tested, fuzzed)
 user/                    user-space workspace: ulib runtime + init (built and embedded by kernel/build.rs)
 crates/drivers/          pl011 · samsung-uart (GS101) · gic-v3 · amba · pl031 · pl061
-                         · virtio-mmio (transport, split virtqueues, device model for tests)
+                         · pci (ECAM, BARs, capabilities, host bridge from the DT)
+                         · smmu-v3 (stream table, stage-1 contexts, I/O page tables, queues)
+                         · virtio (split virtqueues, mmio + pci transports, device model)
                          · virtio-blk · virtio-gpu · virtio-input (all forbid(unsafe_code))
 scripts/                 build.sh · qemu.sh · test-qemu.sh · pixel-bootimg.sh
 tools/                   check-image.py · make-test-disk.py · check-qemu-output.py
@@ -42,12 +44,14 @@ Requires rustup (the toolchain is pinned in `rust-toolchain.toml` and installs i
 . "$HOME/.cargo/env"           # if rustup was installed with --no-modify-path
 cargo test                     # host: fdt (incl. real QEMU + Pixel DTs), mmio, drivers
 scripts/build.sh               # → target/kernel/release/Image (+ Image.lz4), header-checked
-scripts/test-qemu.sh           # acceptance (4 CPUs): {EL1,EL2} × {A55,A76} + HVF with virtio disk/GPU/keyboard,
+scripts/test-qemu.sh           # acceptance (4 CPUs): {EL1,EL2} × {A55,A76} + HVF with virtio-pci disk/GPU/keyboard
+                               # behind an SMMUv3 (DMA isolation), the same devices with direct DMA,
                                # memory layouts, device-graph fault isolation, virtio, RTC alarm IRQ, power key,
                                # key-injection session with screenshot (M2-M4), UP, crash, shell
 scripts/qemu.sh                # interactive: shell on the console (Ctrl-A x to quit)
 scripts/qemu.sh --devices      # + virtio disk, GPU and keyboard; in the QEMU monitor (Ctrl-A c):
                                # `sendkey a` types, `screendump out.ppm` captures the display
+scripts/qemu.sh --pci          # the same devices as PCI functions behind an SMMUv3 (--no-iommu: direct)
 scripts/qemu.sh --el2 --append "selftest"
 scripts/qemu.sh --hvf --smp 4 --append "selftest devgraph.verbose"   # real cores (Apple Silicon)
 ```
