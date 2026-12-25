@@ -10,6 +10,13 @@ use crate::PAGE_SIZE;
 
 pub const ENTRIES: usize = 512;
 pub const VA_BITS: u32 = 48;
+/// First address translated through TTBR1 (all of the top 16 bits set).
+pub const UPPER_BASE: u64 = !0 << VA_BITS;
+
+/// Whether `va` is a canonical 48-bit address of either half.
+pub const fn is_canonical(va: u64) -> bool {
+    va < 1 << VA_BITS || va >= UPPER_BASE
+}
 
 /// MAIR_EL1 value the descriptors assume: Attr0 = Normal, Inner/Outer Write-Back
 /// Read/Write-Allocate (0xff); Attr1 = Device-nGnRE (0x04).
@@ -171,7 +178,14 @@ pub fn map<M: TableMemory>(
         return Err(MapError::Unaligned);
     }
     let end = va.checked_add(size).ok_or(MapError::OutOfRange)?;
-    if end > 1 << VA_BITS
+    // Lower half (TTBR0): below 2^48. Upper half (TTBR1): 0xffff_0000_0000_0000 and up. A
+    // range may not straddle the non-canonical hole between them.
+    let in_range = if va >= UPPER_BASE {
+        true
+    } else {
+        end <= 1 << VA_BITS
+    };
+    if !in_range
         || pa
             .checked_add(size)
             .is_none_or(|e| e > ADDR_MASK + PAGE_SIZE)
@@ -246,7 +260,7 @@ fn map_one<M: TableMemory>(
 
 /// Software walk: physical address and attributes of `va`, or `None` if unmapped.
 pub fn translate<M: TableMemory>(mem: &M, root: u64, va: u64) -> Option<(u64, Attributes)> {
-    if va >= 1 << VA_BITS {
+    if !is_canonical(va) {
         return None;
     }
     let mut table = root;
@@ -309,6 +323,32 @@ mod tests {
 
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn upper_half_maps_and_translates() {
+        let mut m = FakeMemory::new(16);
+        let root = new_root(&mut m).unwrap();
+        let va = UPPER_BASE + 0x4020_0000;
+        map(
+            &mut m,
+            root,
+            va,
+            0x4020_0000,
+            2 * PAGE_SIZE,
+            Attributes::KERNEL_DATA,
+        )
+        .unwrap();
+        assert_eq!(
+            translate(&m, root, va + 0x1008),
+            Some((0x4020_1008, Attributes::KERNEL_DATA))
+        );
+        // The non-canonical hole is refused.
+        assert_eq!(
+            map(&mut m, root, 1 << 55, 0, PAGE_SIZE, Attributes::KERNEL_DATA),
+            Err(MapError::OutOfRange)
+        );
+        assert_eq!(translate(&m, root, 1 << 55), None);
+    }
 
     #[test]
     fn descriptor_encoding() {
