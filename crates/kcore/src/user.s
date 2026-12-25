@@ -72,6 +72,16 @@ kcore_copy_to_user:
 4:  mov     x0, #0
     ret
 
+// kcore_probe_read(addr) -> 0 if a privileged 32-bit load from addr succeeded, 1 if it
+// faulted. Test hook for PAN: lies between the copy routines and the fix-up, so a fault
+// resumes at the fix-up like a failed copy.
+.global kcore_probe_read
+kcore_probe_read:
+    mov     x2, #1
+    ldr     w3, [x0]
+    mov     x0, #0
+    ret
+
 .global kcore_user_copy_fixup
 kcore_user_copy_fixup:
     mov     x0, x2

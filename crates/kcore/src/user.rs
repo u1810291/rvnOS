@@ -12,6 +12,7 @@ unsafe extern "C" {
     fn kcore_enter_user(entry: u64, sp: u64, arg0: u64, arg1: u64) -> !;
     fn kcore_copy_from_user(dst: *mut u8, src: u64, len: usize) -> usize;
     fn kcore_copy_to_user(dst: u64, src: *const u8, len: usize) -> usize;
+    fn kcore_probe_read(addr: u64) -> u64;
     fn kcore_user_copy_fixup();
 }
 
@@ -63,4 +64,14 @@ pub(crate) fn fixup_copy_fault(frame: &mut TrapFrame) -> bool {
         return true;
     }
     false
+}
+
+/// Test hook for PAN: performs a privileged (ordinary `LDR`) load from `addr` and reports
+/// whether it faulted. Never use outside self-tests: it is exactly the access the kernel
+/// must not make.
+pub fn privileged_read_faults(addr: u64) -> bool {
+    // SAFETY: a fault (the expected outcome for user memory under PAN, or for an unmapped
+    // address) is recovered by `fixup_copy_fault`; a successful load reads 4 bytes the
+    // caller named and discards them.
+    unsafe { kcore_probe_read(addr) != 0 }
 }

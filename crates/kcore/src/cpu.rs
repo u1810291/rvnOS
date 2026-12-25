@@ -72,3 +72,31 @@ pub fn unhandled_breakpoint() {
     // SAFETY: raises a synchronous exception; kcore's vectors report it and panic.
     unsafe { asm!("brk #0xdead", options(nostack)) };
 }
+
+/// Whether the CPU implements FEAT_PAN (ID_AA64MMFR1_EL1.PAN, bits 23:20, Arm ARM D23.2.78).
+pub fn has_pan() -> bool {
+    (read_sysreg!("id_aa64mmfr1_el1") >> 20) & 0xf != 0
+}
+
+/// Turns on Privileged Access Never on this CPU (call after the MMU is on): from now on any
+/// privileged load or store to a page that EL0 can access faults, so the kernel cannot read
+/// or write user memory except through the unprivileged `LDTR`/`STTR` copies in `user.rs`.
+/// SCTLR_EL1.SPAN is cleared so every exception entry sets PAN again (the user-copy fix-up
+/// path and `eret` to EL0 restore the right value from SPSR). Returns false, changing
+/// nothing, if the CPU lacks PAN.
+pub fn enable_pan() -> bool {
+    if !has_pan() {
+        return false;
+    }
+    const SCTLR_SPAN: u64 = 1 << 23;
+    write_sysreg!("sctlr_el1", read_sysreg!("sctlr_el1") & !SCTLR_SPAN);
+    // SAFETY: `msr pan, #1` (encoded by hand: the soft-float target does not enable the
+    // feature in the assembler) only sets PSTATE.PAN.
+    unsafe { asm!(".inst 0xd500419f", "isb", options(nostack, preserves_flags)) };
+    true
+}
+
+/// Whether PSTATE.PAN is set on this CPU.
+pub fn pan_active() -> bool {
+    has_pan() && (read_sysreg!("s3_0_c4_c2_3") >> 22) & 1 == 1
+}
