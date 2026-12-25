@@ -1,6 +1,6 @@
 [package]
 name = "virtio"
-description = "virtio: split virtqueues, the transport interface, virtio-mmio (version 2) transport, and a device model for host tests"
+description = "virtio: split virtqueues, the transport interface, virtio-mmio (version 2) and modern virtio-pci transports, and a device model for host tests"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
@@ -11,6 +11,7 @@ mock = ["mmio/mock"]
 
 [dependencies]
 mmio.workspace = true
+pci.workspace = true
 
 [dev-dependencies]
 mmio = { workspace = true, features = ["mock"] }

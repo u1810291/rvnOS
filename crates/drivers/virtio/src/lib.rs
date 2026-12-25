@@ -1,5 +1,5 @@
 //! virtio: split virtqueues ([`queue`]), the [`Transport`] interface device drivers use, and
-//! the virtio-mmio version 2 transport ([`mmio`]). Device
+//! two transports: virtio-mmio version 2 ([`mmio`]) and modern virtio-pci ([`pci`]). Device
 //! IDs: Virtual I/O Device (VIRTIO) Version 1.2, §5 "Device Types". Device drivers (block,
 //! GPU, input) are separate crates on top of this one; [`mock`] (feature `mock`) is the
 //! virtio-mmio device model they are tested against.
@@ -12,10 +12,12 @@ extern crate alloc;
 pub mod mmio;
 #[cfg(any(test, feature = "mock"))]
 pub mod mock;
+pub mod pci;
 pub mod queue;
 pub mod transport;
 
 pub use mmio::MmioTransport;
+pub use pci::PciTransport;
 pub use queue::{Buffer, Used, Virtqueue};
 pub use transport::Transport;
 
@@ -51,6 +53,11 @@ pub enum Error {
     BadUsedId(u32),
     /// A multi-word config field kept changing while being read.
     ConfigUnstable,
+    /// virtio-pci: not a virtio function, or a transitional (legacy-capable) device ID.
+    NotModernPci,
+    /// virtio-pci: a required capability (common, notify, ISR, device) is missing or names
+    /// a range outside its BAR.
+    BadCapability,
 }
 
 impl Error {
@@ -70,6 +77,8 @@ impl Error {
             Error::QueueFull => "queue full",
             Error::BadUsedId(_) => "device returned an unknown request",
             Error::ConfigUnstable => "configuration kept changing",
+            Error::NotModernPci => "not a modern virtio-pci device",
+            Error::BadCapability => "virtio-pci capability missing or outside its BAR",
         }
     }
 }
