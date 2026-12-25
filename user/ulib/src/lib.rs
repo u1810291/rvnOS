@@ -16,6 +16,7 @@ pub mod sys {
     pub const READ_INPUT: u64 = 5;
     pub const DISPLAY_INFO: u64 = 6;
     pub const FILL_RECT: u64 = 7;
+    pub const PAN_PROBE: u64 = 0x100;
 
     pub const EIO: i64 = -5;
     pub const EFAULT: i64 = -14;
@@ -53,6 +54,12 @@ pub mod sys {
     /// `write` with an arbitrary address (to test the kernel's pointer checks).
     pub fn write_raw(addr: u64, len: u64) -> i64 {
         syscall(WRITE, 1, addr, len)
+    }
+
+    /// Self-test only: asks the kernel to read `addr` with an ordinary privileged load.
+    /// 1 = the load faulted (PAN), 0 = it succeeded.
+    pub fn pan_probe(addr: u64) -> i64 {
+        syscall(PAN_PROBE, addr, 0, 0)
     }
 
     pub fn yield_now() {

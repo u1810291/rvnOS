@@ -24,6 +24,9 @@ pub const SESSION: u64 = 8;
 /// Fills every vector register with a pattern unique to this process, yields to the other
 /// process doing the same, and checks nothing changed (FP/SIMD state is per thread, K9).
 pub const FP_STATE: u64 = 9;
+/// Asks the kernel to read this process's own memory with an ordinary load (must fault: PAN),
+/// and then the kernel address in `aux` (must succeed: proves the probe reads at all).
+pub const PAN: u64 = 10;
 
 /// Session colours (`0x00RRGGBB`), checked by scripts/test-qemu.sh in a screenshot.
 const STATUS_BAR: u32 = 0x0030_50a0;
@@ -90,6 +93,12 @@ fn main(mode: u64, aux: u64) -> i64 {
             session(pid)
         }
         FP_STATE => fp_state(pid),
+        PAN => {
+            let user = sys::pan_probe(core::ptr::addr_of!(MARK) as u64);
+            let kernel = sys::pan_probe(aux);
+            println!("[pid {pid}] privileged read: user page faulted={user}, kernel address faulted={kernel}");
+            i64::from(user != 1 || kernel != 0)
+        }
         _ => 2,
     }
 }

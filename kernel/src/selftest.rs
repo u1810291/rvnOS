@@ -756,6 +756,7 @@ const SPIN: u64 = 5;
 const PRIVILEGED_INSTRUCTION: u64 = 6;
 const SLEEP: u64 = 7;
 const FP_STATE: u64 = 9;
+const PAN: u64 = 10;
 
 fn run_user(name: &'static str, cpu: usize, mode: u64, aux: u64) -> Option<Status> {
     let pid = process::spawn(name, process::INIT_ELF, cpu, mode, aux).ok()?;
@@ -812,6 +813,25 @@ fn user_tests(r: &mut Results) {
             "q0-q31 and FPCR kept across 200 yields between two processes: {sa:?} / {sb:?}"
         ),
     );
+
+    // PAN (K9): an ordinary privileged load from a user page must fault; the same load from
+    // kernel memory must not (control: the probe really reads).
+    if kcore::cpu::has_pan() {
+        process::PAN_PROBE_ENABLED.store(true, core::sync::atomic::Ordering::Relaxed);
+        let kernel_addr = run_user as *const () as usize as u64;
+        let s = run_user("pan", other, PAN, kernel_addr);
+        process::PAN_PROBE_ENABLED.store(false, core::sync::atomic::Ordering::Relaxed);
+        r.check(
+            "user-pan",
+            s == Some(Status::Exited(0)) && kcore::cpu::pan_active(),
+            format_args!(
+                "privileged read of a user page faults, of kernel memory succeeds: {s:?}; PAN set on this CPU: {}",
+                kcore::cpu::pan_active()
+            ),
+        );
+    } else {
+        r.skip("user-pan", "CPU has no FEAT_PAN");
+    }
 
     let unmapped = kcore::mm::USER_BASE + 0x4000_0000;
     let s = run_user("fault-unmapped", other, FAULT_UNMAPPED, unmapped);
