@@ -243,6 +243,12 @@ impl<T: Transport, M: DmaMemory> VirtioGpu<T, M> {
         (x < d.width && y < d.height).then(|| d.fb.read32(d.offset(x, y)))
     }
 
+    /// The framebuffer memory with its width and height in pixels (4 bytes per pixel, rows
+    /// packed: stride = width * 4).
+    pub fn framebuffer(&self) -> Option<(&M, u32, u32)> {
+        self.display.as_ref().map(|d| (&d.fb, d.width, d.height))
+    }
+
     /// Bus address of the framebuffer (what the device was given).
     pub fn framebuffer_bus_address(&self) -> Option<u64> {
         self.display.as_ref().map(|d| d.fb.bus_address())

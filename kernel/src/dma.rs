@@ -23,6 +23,11 @@ impl Buffer {
         matches!(self, Buffer::Mapped(_))
     }
 
+    /// Physical address of the buffer's first byte (not the IOVA the device uses).
+    pub fn phys(&self) -> u64 {
+        self.mem().phys()
+    }
+
     fn mem(&self) -> &DmaBuffer {
         match self {
             Buffer::Direct(b) => b,
