@@ -25,7 +25,12 @@ sched.workspace = true
 elf.workspace = true
 pl031.workspace = true
 pl061.workspace = true
-virtio-mmio.workspace = true
+pci.workspace = true
+smmu-v3.workspace = true
+virtio.workspace = true
+virtio-blk.workspace = true
+virtio-gpu.workspace = true
+virtio-input.workspace = true
 
 [lints]
 workspace = true

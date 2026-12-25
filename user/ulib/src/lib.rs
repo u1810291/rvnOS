@@ -13,10 +13,19 @@ pub mod sys {
     pub const YIELD: u64 = 2;
     pub const SLEEP_MS: u64 = 3;
     pub const GETPID: u64 = 4;
+    pub const READ_INPUT: u64 = 5;
+    pub const DISPLAY_INFO: u64 = 6;
+    pub const FILL_RECT: u64 = 7;
 
+    pub const EIO: i64 = -5;
     pub const EFAULT: i64 = -14;
+    pub const ENODEV: i64 = -19;
     pub const EINVAL: i64 = -22;
     pub const ENOSYS: i64 = -38;
+
+    /// evdev event types (Linux `include/uapi/linux/input-event-codes.h`).
+    pub const EV_SYN: u16 = 0;
+    pub const EV_KEY: u16 = 1;
 
     #[inline(always)]
     pub fn syscall(nr: u64, a0: u64, a1: u64, a2: u64) -> i64 {
@@ -56,6 +65,56 @@ pub mod sys {
 
     pub fn getpid() -> u64 {
         syscall(GETPID, 0, 0, 0) as u64
+    }
+
+    /// One input event, as `read_input` delivers it.
+    #[derive(Debug, Clone, Copy, Default)]
+    pub struct InputEvent {
+        pub kind: u16,
+        pub code: u16,
+        pub value: u32,
+        /// Microseconds after kernel entry at which the kernel received it.
+        pub time_us: u64,
+    }
+
+    /// Fills `events` (at most 32 are used); blocks while none are queued. Returns the count
+    /// (possibly 0 after a wake-up) or a negative error (`ENODEV`: no input device).
+    pub fn read_input(events: &mut [InputEvent]) -> i64 {
+        let mut raw = [0u8; 16 * 32];
+        let max = events.len().min(32);
+        let n = syscall(READ_INPUT, raw.as_mut_ptr() as u64, max as u64, 0);
+        if n > 0 {
+            for (e, b) in events.iter_mut().zip(raw.chunks_exact(16)).take(n as usize) {
+                *e = InputEvent {
+                    kind: u16::from_le_bytes([b[0], b[1]]),
+                    code: u16::from_le_bytes([b[2], b[3]]),
+                    value: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+                    time_us: u64::from_le_bytes(b[8..16].try_into().unwrap_or_default()),
+                };
+            }
+        }
+        n
+    }
+
+    /// Whether an input device exists (does not block).
+    pub fn has_input() -> bool {
+        syscall(READ_INPUT, 0, 0, 0) >= 0
+    }
+
+    /// `(width, height)` of the display, if there is one.
+    pub fn display_info() -> Option<(u32, u32)> {
+        let r = syscall(DISPLAY_INFO, 0, 0, 0);
+        (r >= 0).then_some(((r as u64 >> 32) as u32, r as u32))
+    }
+
+    /// Fills a rectangle with `color` (`0x00RRGGBB`) and shows it.
+    pub fn fill_rect(x: u32, y: u32, width: u32, height: u32, color: u32) -> i64 {
+        syscall(
+            FILL_RECT,
+            u64::from(x) | u64::from(y) << 32,
+            u64::from(width) | u64::from(height) << 32,
+            u64::from(color),
+        )
     }
 }
 

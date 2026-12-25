@@ -164,6 +164,27 @@ pub fn register_irq(node: Node<'static>, index: usize, handler: fn()) -> Result<
     Ok(intid)
 }
 
+/// Decodes `spec`, a specifier for the interrupt controller `parent` (a routed PCI INTx
+/// pin), and installs `handler` for it. Refuses a line that already has a handler: shared
+/// lines are not supported. Returns the INTID.
+pub fn register_exclusive(
+    parent: Node<'static>,
+    spec: &[u32],
+    handler: fn(),
+) -> Result<u32, &'static str> {
+    let gic = GIC.get().ok_or("interrupt controller not ready")?;
+    if parent.prop_u32("phandle") != Some(gic.phandle) || spec.len() != gic.cells {
+        return Err("interrupt parent is not the GIC");
+    }
+    let (intid, trigger) =
+        gic_v3::decode_specifier(spec).ok_or("unsupported interrupt specifier")?;
+    if HANDLERS.with(|h| h.get(intid as usize).is_some_and(|h| h.is_some())) {
+        return Err("interrupt line already in use (sharing not supported)");
+    }
+    register(intid, trigger, handler)?;
+    Ok(intid)
+}
+
 /// Installs `handler` for `intid` and enables it: SGIs/PPIs on this CPU (and, through
 /// `LOCAL`, on every secondary started later), SPIs routed to this CPU.
 pub fn register(intid: u32, trigger: Trigger, handler: fn()) -> Result<(), &'static str> {

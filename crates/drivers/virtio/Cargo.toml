@@ -1,0 +1,20 @@
+[package]
+name = "virtio"
+description = "virtio: split virtqueues, the transport interface, virtio-mmio (version 2) and modern virtio-pci transports, and a device model for host tests"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+# Host-only device model for testing device drivers. Pulls in std.
+mock = ["mmio/mock"]
+
+[dependencies]
+mmio.workspace = true
+pci.workspace = true
+
+[dev-dependencies]
+mmio = { workspace = true, features = ["mock"] }
+
+[lints]
+workspace = true

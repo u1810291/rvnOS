@@ -44,6 +44,8 @@ const KERNEL_DRIVERS: &[DriverMatch] = &[
     required(&["arm,pl061"]),
     required(&["gpio-keys"]),
     required(&["virtio,mmio"]),
+    required(&["arm,smmu-v3"]),
+    required(&["pci-host-ecam-generic"]),
     required(&["arm,pl011"]),
     required(&["google,gs101-uart"]),
     required(&["arm,psci-1.0", "arm,psci-0.2", "arm,psci"]),
@@ -55,9 +57,11 @@ fn qemu_graph() {
     let g = dt::build(&fdt, KERNEL_DRIVERS);
     assert_eq!(
         g.graph.len(),
-        32 + 7,
-        "32 virtio slots + gic, timer, rtc, gpio, keys, uart, psci"
+        32 + 8,
+        "32 virtio slots + gic, timer, rtc, gpio, keys, uart, psci, pcie"
     );
+    // INTx pins route to the GIC through interrupt-map.
+    assert_eq!(deps(&g, "/pcie@10000000"), ["/intc@8000000"]);
     assert_eq!(deps(&g, "/gpio-keys"), ["/pl061@9030000"]);
     assert_eq!(deps(&g, "/pl061@9030000"), ["/intc@8000000"]);
     assert_eq!(deps(&g, "/timer"), ["/intc@8000000"]);
@@ -165,4 +169,24 @@ fn raven_bus_chain_matches_track2_dependency_graph() {
             .any(|u| u.supplier.path().to_string() == "/clock-1"),
         "oscclk"
     );
+}
+
+/// With `iommu=smmuv3` the PCIe host bridge waits for the SMMU (`iommu-map`): no PCI device
+/// is bound before its DMA can be confined.
+#[test]
+fn qemu_smmu_graph() {
+    let fdt = Fdt::new(include_bytes!(
+        "../../fdt/tests/fixtures/qemu-virt-gicv3-smmuv3.dtb"
+    ))
+    .unwrap();
+    let g = dt::build(&fdt, KERNEL_DRIVERS);
+    assert_eq!(g.graph.len(), 32 + 9, "the SMMU joins the graph");
+    assert_eq!(deps(&g, "/smmuv3@9050000"), ["/intc@8000000"]);
+    assert_eq!(
+        deps(&g, "/pcie@10000000"),
+        ["/smmuv3@9050000", "/intc@8000000"]
+    );
+    assert_eq!(wave(&g, "/smmuv3@9050000"), Some(1));
+    assert_eq!(wave(&g, "/pcie@10000000"), Some(2));
+    assert_eq!(g.graph.summary().cycle, 0);
 }

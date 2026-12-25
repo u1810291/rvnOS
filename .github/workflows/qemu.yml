@@ -1,0 +1,60 @@
+# The QEMU acceptance suite (scripts/test-qemu.sh) on Linux, TCG only: the hardware-accelerated
+# (HVF) rows need Apple Silicon and are skipped by the script elsewhere. Timings from a shared
+# runner say nothing about the Pixel: the suite is a pass/fail gate here.
+name: QEMU acceptance
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      repeat:
+        description: Boots per configuration
+        default: "3"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qemu-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  REPEAT: ${{ inputs.repeat || '3' }}
+
+jobs:
+  suite:
+    name: test-qemu.sh
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: qemu-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: qemu-${{ runner.os }}-
+      # The suite drives the QEMU monitor socket with tools/qmon.py (python3 is preinstalled).
+      - name: Install QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-arm
+          qemu-system-aarch64 --version | head -1
+      - name: Run the suite
+        run: scripts/test-qemu.sh
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-test-logs
+          path: target/qemu-test/
+          retention-days: 14
+          if-no-files-found: ignore

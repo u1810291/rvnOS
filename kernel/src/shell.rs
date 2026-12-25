@@ -1,4 +1,6 @@
-//! Minimal debug shell on the boot console (polled after each timer tick).
+//! Minimal debug shell on the boot console, polled once per timer tick. Once the scheduler
+//! runs, the shell sleeps between polls so that it does not hold its CPU (a thread woken on
+//! that CPU would otherwise wait for the shell's time slice to end).
 
 use fdt::Fdt;
 
@@ -8,7 +10,9 @@ pub fn run(fdt: &Fdt) -> ! {
     let mut len = 0;
     kprint!("> ");
     loop {
-        if crate::tick::running() {
+        if crate::sched::is_running() {
+            crate::sched::sleep_ms(10);
+        } else if crate::tick::running() {
             kcore::cpu::wait_for_interrupt();
         } else {
             core::hint::spin_loop(); // no timer to wake us: poll the console

@@ -1,0 +1,178 @@
+//! Input: the first virtio input device (virtio-mmio or virtio-pci), delivered to user
+//! space.
+//!
+//! The interrupt handler drains the device's events into a bounded queue, stamped with the
+//! counter at interrupt time, and wakes the reader. One process reads at a time (the
+//! `read_input` system call); when the queue is full, new events are dropped and counted.
+//!
+//! Metric M4 in QEMU (key press → response on screen): when a key press is handed to user
+//! space, its interrupt time is kept until the next frame user space flushes, and the
+//! difference is printed as `METRIC M4`. On the Pixel the same path starts at a touch-down.
+
+use alloc::collections::VecDeque;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use kcore::sync::{BootCell, IrqCell};
+use virtio_input::{EV_KEY, Event, VirtioInput};
+
+use crate::dma::Buffer;
+use crate::sched::{self, Tid};
+use crate::virtio::{Device, Transport};
+
+type Input = VirtioInput<Transport, Buffer>;
+
+const QUEUE_CAP: usize = 256;
+/// Key value of a press (evdev: 0 release, 1 press, 2 repeat).
+const PRESS: u32 = 1;
+
+#[derive(Debug, Clone, Copy)]
+pub struct Stamped {
+    pub event: Event,
+    /// Counter value when the interrupt delivered it.
+    pub counter: u64,
+}
+
+struct Queue {
+    events: VecDeque<Stamped>,
+    reader: Option<Tid>,
+    delivered: u64,
+    dropped: u64,
+}
+
+static DEV: BootCell<&'static Device> = BootCell::new();
+static DEVICE: IrqCell<Option<Input>> = IrqCell::new(None);
+static QUEUE: IrqCell<Queue> = IrqCell::new(Queue {
+    events: VecDeque::new(),
+    reader: None,
+    delivered: 0,
+    dropped: 0,
+});
+/// Counter value of the oldest key press given to user space and not yet answered by a
+/// frame (0 = none).
+static PENDING_PRESS: AtomicU64 = AtomicU64::new(0);
+
+pub fn bind(dev: &'static Device) -> Result<(), &'static str> {
+    if DEV.get().is_some() {
+        return Err("only one input device is supported");
+    }
+    DEV.set(dev);
+    let dma = dev.dma()?;
+    dev.set_bus_master(true);
+    let input = dev
+        .transport()
+        .and_then(|t| Input::new(t, &dma).map_err(|e| e.as_str()));
+    let input = match input {
+        Ok(input) => input,
+        Err(e) => {
+            dev.set_bus_master(false);
+            if let Some(domain) = dma.domain() {
+                let _ = crate::iommu::detach(domain);
+            }
+            return Err(e);
+        }
+    };
+    kprintln!(
+        "  input      : {} {} event buffers posted{}",
+        dev.label,
+        input.posted(),
+        match dma.domain() {
+            Some(d) => alloc::format!(", DMA through IOMMU stream {:#x}", d.stream()),
+            None => alloc::string::String::new(),
+        }
+    );
+    DEVICE.with(|d| *d = Some(input));
+    dev.register_irq(on_irq)?;
+    Ok(())
+}
+
+fn on_irq() {
+    if let Some(dev) = DEV.get() {
+        dev.ack_interrupt();
+    }
+    let now = kcore::timer::counter();
+    let mut drained = 0;
+    DEVICE.with(|d| {
+        if let Some(input) = d {
+            // A device error leaves the remaining events in the ring; the next interrupt
+            // retries.
+            drained = input
+                .drain(|event| {
+                    QUEUE.with(|q| {
+                        if q.events.len() < QUEUE_CAP {
+                            q.events.push_back(Stamped {
+                                event,
+                                counter: now,
+                            });
+                        } else {
+                            q.dropped += 1;
+                        }
+                    })
+                })
+                .unwrap_or(0);
+        }
+    });
+    if drained > 0
+        && let Some(tid) = QUEUE.with(|q| q.reader.take())
+    {
+        sched::unpark(tid);
+    }
+}
+
+pub fn is_present() -> bool {
+    DEVICE.with(|d| d.is_some())
+}
+
+/// Moves up to `max` queued events into `out`. With none queued, sleeps until one arrives
+/// (or a wake-up such as a kill) and returns what is there then, possibly nothing.
+pub fn read(out: &mut Vec<Stamped>, max: usize) -> Result<usize, &'static str> {
+    if !is_present() {
+        return Err("no input device");
+    }
+    if max == 0 {
+        return Ok(0);
+    }
+    for attempt in 0..2 {
+        let me = sched::current();
+        let n = QUEUE.with(|q| {
+            let n = q.events.len().min(max);
+            out.extend(q.events.drain(..n));
+            q.delivered += n as u64;
+            if n == 0 {
+                q.reader = me;
+            }
+            n
+        });
+        if n > 0 || attempt == 1 || me.is_none() {
+            for s in &out[out.len() - n..] {
+                if s.event.kind == EV_KEY && s.event.value == PRESS {
+                    let _ = PENDING_PRESS.compare_exchange(
+                        0,
+                        s.counter,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    );
+                }
+            }
+            return Ok(n);
+        }
+        sched::park();
+    }
+    Ok(0)
+}
+
+/// User space finished a frame: reports M4 if it answers a key press.
+pub fn frame_presented() {
+    let press = PENDING_PRESS.swap(0, Ordering::Relaxed);
+    if press != 0 {
+        let freq = kcore::timer::frequency();
+        let us = kcore::timer::ticks_to_us(kcore::timer::counter().saturating_sub(press), freq);
+        kprintln!("METRIC M4 key-press-to-frame {us} us");
+    }
+}
+
+/// `(posted buffers, delivered, dropped)`.
+pub fn stats() -> Option<(u16, u64, u64)> {
+    let posted = DEVICE.with(|d| d.as_ref().map(|i| i.posted()))?;
+    Some(QUEUE.with(|q| (posted, q.delivered, q.dropped)))
+}

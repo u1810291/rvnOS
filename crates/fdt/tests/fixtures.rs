@@ -298,3 +298,54 @@ fn cpus_in_both_trees() {
         ]
     );
 }
+
+/// QEMU 8.2.0 `-M virt,gic-version=3,iommu=smmuv3` (`qemu-virt-gicv3-smmuv3.dtb`): the PCIe
+/// host bridge routes INTx pins through `interrupt-map` and Requester IDs to the SMMU
+/// through `iommu-map`. Expected values from `dtc -I dtb -O dts` of the fixture.
+#[test]
+fn qemu_virt_pcie_interrupt_and_iommu_maps() {
+    let fdt = Fdt::new(include_bytes!("fixtures/qemu-virt-gicv3-smmuv3.dtb")).unwrap();
+    let pcie = fdt
+        .find_compatible(&["pci-host-ecam-generic"])
+        .expect("pcie node");
+    let smmu = fdt.find_compatible(&["arm,smmu-v3"]).expect("smmu node");
+    let gic = fdt.find_compatible(&["arm,gic-v3"]).unwrap();
+
+    let map: Vec<_> = pcie.interrupt_map().expect("interrupt-map").collect();
+    assert_eq!(map.len(), 16, "4 slots x 4 pins");
+    assert!(map.iter().all(|e| e.parent.offset() == gic.offset()));
+    let mask = pcie.interrupt_map_mask();
+    assert_eq!(mask[..4], [0x1800, 0, 0, 7]);
+    // Device 1 (phys.hi = 1 << 11), INTA (pin 1) -> SPI 4, level high: the standard swizzle
+    // (slot + pin - 1) mod 4 on SPIs 3..6.
+    let route = |dev: u32, pin: u32| {
+        let key = [dev << 11, 0, 0, pin];
+        map.iter()
+            .find(|e| e.matches(&key, &mask))
+            .map(|e| e.parent_spec.cells().to_vec())
+    };
+    assert_eq!(route(1, 1), Some(vec![0, 4, 4]));
+    assert_eq!(route(2, 1), Some(vec![0, 5, 4]));
+    assert_eq!(route(3, 1), Some(vec![0, 6, 4]));
+    assert_eq!(route(4, 1), Some(vec![0, 3, 4]), "mask keeps 2 device bits");
+    assert_eq!(route(1, 2), Some(vec![0, 5, 4]));
+
+    let ids: Vec<_> = pcie.id_map("iommu-map").collect();
+    assert_eq!(ids.len(), 1);
+    assert_eq!(ids[0].phandle, smmu.prop_u32("phandle").unwrap());
+    assert_eq!(ids[0].map(0x0008), Some(0x0008), "RID 00:01.0 -> stream 8");
+    assert_eq!(ids[0].map(0xffff), Some(0xffff));
+    assert_eq!(ids[0].map(0x1_0000), None);
+
+    let mut suppliers = vec![];
+    pcie.for_each_supplier(&|p| fdt.find_phandle(p), &mut |prop, node| {
+        suppliers.push((prop, node.name()))
+    });
+    assert_eq!(
+        suppliers,
+        [
+            ("iommu-map", "smmuv3@9050000"),
+            ("interrupt-map", "intc@8000000")
+        ]
+    );
+}

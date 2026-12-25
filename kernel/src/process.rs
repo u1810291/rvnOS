@@ -4,10 +4,14 @@
 //! A process is one thread for now. The kernel never dereferences user pointers: syscalls
 //! copy through `kcore::user::copy_*_user`, which check EL0 permissions and turn faults into
 //! `EFAULT`. Any other exception from EL0 kills only the faulting process.
+//!
+//! Devices (K7) are reached through three calls for now: `read_input` (blocking, evdev-style
+//! events), `display_info` and `fill_rect`.
 
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU64, Ordering};
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use kcore::exception::{Esr, TrapFrame};
 use kcore::mm::{AddressSpace, USER_BASE, USER_TOP};
@@ -18,6 +22,9 @@ use crate::sched::{self, Tid};
 
 /// The first user program (user/init), built and embedded by kernel/build.rs.
 pub static INIT_ELF: &[u8] = include_bytes!(env!("USER_INIT_ELF"));
+/// init's mode at boot: greet, then echo input to the screen while devices exist (keep in
+/// sync with user/init/src/main.rs).
+pub const INIT_SESSION: u64 = 8;
 
 pub type Pid = u64;
 
@@ -31,10 +38,25 @@ pub mod sys {
     pub const YIELD: u64 = 2;
     pub const SLEEP_MS: u64 = 3;
     pub const GETPID: u64 = 4;
+    /// read_input(buf, max): up to `max` 16-byte events (le16 type, le16 code, le32 value,
+    /// le64 microseconds since kernel entry); blocks while there are none. Returns the
+    /// count (0 after a wake-up without events).
+    pub const READ_INPUT: u64 = 5;
+    /// display_info(): `width << 32 | height`.
+    pub const DISPLAY_INFO: u64 = 6;
+    /// fill_rect(x | y << 32, width | height << 32, 0x00RRGGBB): fills and shows a rectangle.
+    pub const FILL_RECT: u64 = 7;
+    pub const EIO: i64 = -5;
     pub const EFAULT: i64 = -14;
+    pub const ENODEV: i64 = -19;
     pub const EINVAL: i64 = -22;
     pub const ENOSYS: i64 = -38;
 }
+
+/// Events copied out per `read_input` call at most.
+const MAX_INPUT_EVENTS: usize = 32;
+const INPUT_EVENT_SIZE: usize = 16;
+static FIRST_USER: AtomicBool = AtomicBool::new(true);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
@@ -172,6 +194,14 @@ fn user_thread(pid: usize) {
     if let Some(tid) = sched::current() {
         BY_TID.with(|m| m.insert(tid, pid));
     }
+    if FIRST_USER.swap(false, Ordering::Relaxed) {
+        crate::timeline::mark("first-user");
+        kprintln!(
+            "boot: first user process ({}) entering EL0 {} us after kernel entry (M2)",
+            PROCS.with(|p| p.get(&pid).map_or("?", |p| p.name)),
+            crate::timeline::since_entry_us("first-user")
+        );
+    }
     kcore::user::enter_user(entry, STACK_TOP, a0, a1)
 }
 
@@ -219,6 +249,11 @@ fn syscall(frame: &mut TrapFrame) {
             0
         }
         sys::GETPID => current_pid().map_or(sys::EINVAL, |p| p as i64),
+        sys::READ_INPUT => read_input(a0, a1),
+        sys::DISPLAY_INFO => crate::display::size().map_or(sys::ENODEV, |(w, h)| {
+            (u64::from(w) << 32 | u64::from(h)) as i64
+        }),
+        sys::FILL_RECT => fill_rect(a0, a1, a2),
         _ => sys::ENOSYS,
     };
     frame.x[0] = result as u64;
@@ -247,6 +282,52 @@ fn write(fd: u64, buf: u64, len: u64) -> i64 {
         });
     }
     done as i64
+}
+
+fn read_input(buf: u64, max: u64) -> i64 {
+    let max = (max as usize).min(MAX_INPUT_EVENTS);
+    let mut events = Vec::new();
+    if crate::input::read(&mut events, max).is_err() {
+        return sys::ENODEV;
+    }
+    if events.is_empty() {
+        return 0; // also the presence check: read_input(NULL, 0)
+    }
+    let freq = kcore::timer::frequency();
+    let t0 = crate::timeline::entry_counter();
+    let mut bytes = Vec::with_capacity(events.len() * INPUT_EVENT_SIZE);
+    for s in &events {
+        bytes.extend_from_slice(&s.event.kind.to_le_bytes());
+        bytes.extend_from_slice(&s.event.code.to_le_bytes());
+        bytes.extend_from_slice(&s.event.value.to_le_bytes());
+        let us = kcore::timer::ticks_to_us(s.counter.saturating_sub(t0), freq);
+        bytes.extend_from_slice(&us.to_le_bytes());
+    }
+    // Events already taken from the queue are lost if the copy faults, like a bad read()
+    // buffer on Linux.
+    match kcore::user::copy_to_user(buf, &bytes) {
+        Ok(()) => events.len() as i64,
+        Err(_) => sys::EFAULT,
+    }
+}
+
+fn fill_rect(xy: u64, size: u64, color: u64) -> i64 {
+    let rect = crate::display::Rect::new(
+        xy as u32,
+        (xy >> 32) as u32,
+        size as u32,
+        (size >> 32) as u32,
+    );
+    if crate::display::size().is_none() {
+        return sys::ENODEV;
+    }
+    match crate::display::fill(rect, color as u32) {
+        Ok(()) => {
+            crate::input::frame_presented();
+            0
+        }
+        Err(_) => sys::EIO,
+    }
 }
 
 fn user_fault(frame: &mut TrapFrame) -> ! {

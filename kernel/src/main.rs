@@ -4,11 +4,13 @@
 //! 0. kernel entry (T0, counter read by the first instruction in `entry.s`)
 //! 1. DTB → console (stdout-path) → banner
 //! 2. memory plan → page tables → MMU + caches on → frames → heap
-//! 3. device graph from the DT (GIC, timer, RTC, GPIO, keys, virtio, ...), each probe after
-//!    its suppliers → IRQs on → scheduler (boot context becomes a thread) → secondary
-//!    CPUs (PSCI CPU_ON, each adopting its context as its idle thread) → `ready`
-//! 5. the first user process, `init` (user/init, embedded), runs at EL0
-//! 4. optional self-test (`selftest` on the command line), then the debug shell.
+//! 3. device graph from the DT (GIC, timer, RTC, GPIO, keys, virtio disk/display/input, ...),
+//!    each probe after its suppliers; the display probe shows the first frame → IRQs on →
+//!    scheduler (boot context becomes a thread) → secondary CPUs (PSCI CPU_ON, each adopting
+//!    its context as its idle thread) → `ready`
+//! 4. optional self-test (`selftest` on the command line)
+//! 5. the first user process, `init` (user/init, embedded), runs at EL0, then the debug
+//!    shell.
 //!
 //! No hard-coded board addresses: the same binary discovers QEMU `virt` and the Pixel 6 Pro
 //! (GS101) from the device tree the bootloader passes.
@@ -28,12 +30,18 @@ macro_rules! kprintln {
     ($($arg:tt)*) => { $crate::console::print(format_args!("{}\n", format_args!($($arg)*))) };
 }
 
+mod block;
 mod cmdline;
 mod console;
 mod devices;
+mod display;
+mod dma;
 mod gpio;
+mod input;
 mod interrupts;
+mod iommu;
 mod memory;
+mod pci;
 mod power;
 mod process;
 mod rtc;
@@ -44,6 +52,7 @@ mod smp;
 mod tick;
 mod timeline;
 mod virtio;
+mod wait;
 
 use fdt::Fdt;
 use kcore::boot::BootInfo;
@@ -129,7 +138,7 @@ fn boot(info: &'static BootInfo) -> ! {
         power::off();
     }
     if sched::is_running() && !cmdline.has("noinit") {
-        match process::spawn("init", process::INIT_ELF, 0, 0, 0) {
+        match process::spawn("init", process::INIT_ELF, 0, process::INIT_SESSION, 0) {
             Ok(pid) => kprintln!("boot: started init (pid {pid})"),
             Err(e) => kprintln!("boot: cannot start init: {e}"),
         }

@@ -107,6 +107,7 @@ pub fn run(fdt: &Fdt, info: Option<&BootInfo>, slow: bool) -> bool {
     smp_tests(&mut r);
     sched_tests(&mut r, slow);
     user_tests(&mut r);
+    device_tests(&mut r);
 
     kprintln!("selftest: {}/{} passed", r.passed, r.total);
     r.passed == r.total
@@ -128,8 +129,11 @@ fn timer_test(r: &mut Results) {
         kcore::irq::without_interrupts(|| (crate::tick::ticks(), kcore::timer::counter()));
     let elapsed = end - start;
     let got = end_ticks - start_ticks;
-    // The first tick may land anywhere in the current period, so the floor is TICKS - 1.
-    let ok = got >= TICKS && elapsed >= (TICKS - 1) * period && elapsed <= 3 * TICKS * period;
+    // The first tick may land anywhere in the current period, so the floor is TICKS - 1. A tick
+    // that fired while interrupts were masked for the start sample is handled just after it and
+    // still counts, so allow a quarter period of interrupt latency below that floor.
+    let floor = (TICKS - 1) * period - period / 4;
+    let ok = got >= TICKS && elapsed >= floor && elapsed <= 3 * TICKS * period;
     r.check(
         "timer-irq",
         ok,
@@ -861,9 +865,263 @@ fn user_tests(r: &mut Results) {
     // Every address space (pages, tables, root, ASID) and kernel stack is returned.
     let back = wait_until(3000, || kcore::mm::frame_stats().0 == frames_before);
     let (frames_after, _) = kcore::mm::frame_stats();
+    let orphans = sched::orphan_contexts();
     r.check(
         "user-cleanup",
-        back,
-        format_args!("free frames {frames_before} -> {frames_after} after 9 processes"),
+        back && orphans == 0,
+        format_args!(
+            "free frames {frames_before} -> {frames_after} after 9 processes; {orphans} orphaned thread contexts"
+        ),
+    );
+}
+
+/// Byte `j` of sector `sector` on the disk tools/make-test-disk.py writes.
+fn disk_pattern(sector: u64, j: usize) -> u8 {
+    (sector as usize * 7 + j) as u8
+}
+
+/// What `virtio-blk-write` stores in the last sector (scripts/test-qemu.sh checks the image).
+pub const DISK_WRITE_TAG: &[u8] = b"K7 virtio-blk write test";
+
+fn device_tests(r: &mut Results) {
+    match crate::block::capacity() {
+        Some(capacity) if capacity >= 2 => block_tests(r, capacity),
+        Some(_) => r.check(
+            "virtio-blk",
+            false,
+            format_args!("disk smaller than 2 sectors"),
+        ),
+        None => r.skip("virtio-blk", "no virtio disk"),
+    }
+    match crate::display::size() {
+        Some((w, h)) => display_test(r, w, h),
+        None => r.skip("virtio-gpu", "no virtio GPU"),
+    }
+    match crate::input::stats() {
+        Some((posted, _, dropped)) => r.check(
+            "virtio-input",
+            posted > 0 && dropped == 0,
+            format_args!("{posted} event buffers posted, {dropped} events dropped"),
+        ),
+        None => r.skip("virtio-input", "no virtio input device"),
+    }
+    iommu_tests(r);
+}
+
+/// DMA isolation (K8): what the disk can and cannot reach through its IOMMU domain, and
+/// what unbinding gives back.
+fn iommu_tests(r: &mut Results) {
+    use crate::block::SECTOR_SIZE;
+    use crate::iommu::{self, IOVA_BASE};
+    use mmio::dma::{DmaAllocator, DmaMemory};
+
+    let Some(start) = iommu::stats() else {
+        r.skip("iommu", "no IOMMU");
+        return;
+    };
+    let disk = crate::block::domain();
+    if disk.is_none() && crate::block::capacity().is_none() {
+        r.skip("iommu", "an IOMMU but no disk bound through it");
+        return;
+    }
+    let fb = crate::display::framebuffer_bus_address();
+    r.check(
+        "iommu-domains",
+        disk.is_some() && fb.is_some_and(|a| a >= IOVA_BASE) && start.faults == 0 && !start.broken,
+        format_args!(
+            "{} domains, {} pages mapped in {} tables ({} us mapping); disk on stream {:x?}; framebuffer at bus address {fb:x?}; {} faults",
+            start.domains,
+            start.mapped_pages,
+            start.tables,
+            start.map_us,
+            disk.map(|d| d.stream()),
+            start.faults
+        ),
+    );
+    let Some(disk) = disk else {
+        r.skip("iommu-isolation", "the disk is not behind the IOMMU");
+        return;
+    };
+
+    // A buffer mapped in the disk's own domain: the device reads into it directly.
+    let own = crate::block::allocator().alloc(SECTOR_SIZE);
+    let (result, back) = match own {
+        Some(buf) => crate::block::read_into(3, buf),
+        None => (Err("out of memory"), None),
+    };
+    let mut data = [0u8; SECTOR_SIZE];
+    if let Some(b) = &back {
+        b.read_bytes(0, &mut data);
+    }
+    let pattern_ok = data
+        .iter()
+        .enumerate()
+        .all(|(j, &b)| b == disk_pattern(3, j));
+    r.check(
+        "iommu-own-buffer",
+        result.is_ok() && pattern_ok && back.as_ref().is_some_and(|b| b.is_translated()),
+        format_args!(
+            "zero-copy read of sector 3 into IOVA {:x?}: {result:?}, data correct {pattern_ok}",
+            back.as_ref().map(|b| b.bus_address())
+        ),
+    );
+    drop(back);
+
+    // A buffer mapped for a different stream: the disk must not be able to write it.
+    const MARK: u8 = 0x5a;
+    let scratch = iommu::attach_scratch();
+    let foreign = scratch.ok().and_then(|d| d.alloc(SECTOR_SIZE, SECTOR_SIZE));
+    let Some(foreign) = foreign else {
+        r.check(
+            "iommu-blocked",
+            false,
+            format_args!("no scratch domain: {scratch:?}"),
+        );
+        return;
+    };
+    foreign.memory().fill(0, SECTOR_SIZE, MARK);
+    let iova = foreign.iova();
+    let faults_before = start.faults;
+    let (result, back) = crate::block::read_into(3, crate::dma::Buffer::Mapped(foreign));
+    let reported = wait_until(500, || {
+        iommu::stats().is_some_and(|s| s.faults > faults_before)
+    });
+    let faults = iommu::stats().map_or(0, |s| s.faults) - faults_before;
+    let log = iommu::faults();
+    let fault = log.last().copied();
+    // Every fault recorded is the disk writing inside the foreign buffer.
+    let attributed = !log.is_empty()
+        && log.iter().all(|f| {
+            f.sid == disk.stream() && !f.read && (iova..iova + SECTOR_SIZE as u64).contains(&f.iova)
+        });
+    let mut data = [0u8; SECTOR_SIZE];
+    if let Some(b) = &back {
+        b.read_bytes(0, &mut data);
+    }
+    let untouched = data.iter().all(|&b| b == MARK);
+    let disk_out = crate::block::read(0, &mut [0u8; SECTOR_SIZE]);
+    // Whether the request then fails is the device's business (QEMU's virtio-blk reports
+    // success after its blocked write-back); what matters is that nothing landed.
+    r.check(
+        "iommu-blocked",
+        reported && attributed && untouched && back.is_some() && disk_out.is_ok(),
+        format_args!(
+            "disk told to write IOVA {iova:#x} (mapped for stream {:#x} only): request {result:?}; {faults} faults reported, all by the disk inside that buffer {attributed} (last {fault:x?}); buffer untouched {untouched}; disk afterwards {disk_out:?}",
+            scratch.map_or(0, |d| d.stream())
+        ),
+    );
+    drop(back);
+    if let Ok(d) = scratch {
+        let _ = iommu::detach(d);
+    }
+
+    // Unbind: the device is reset and cut off, its buffers and tables freed; rebind works.
+    let (frames_bound, _) = kcore::mm::frame_stats();
+    let tables_bound = iommu::stats().map_or(0, |s| s.tables);
+    let unbound = crate::block::unbind();
+    let (frames_unbound, _) = kcore::mm::frame_stats();
+    let after_unbind = iommu::stats();
+    let stale = iommu::mapped_pages(disk);
+    let rebound = crate::block::rebind();
+    let mut sector = [0u8; SECTOR_SIZE];
+    let read = crate::block::read(5, &mut sector);
+    let read_ok = read.is_ok()
+        && sector
+            .iter()
+            .enumerate()
+            .all(|(j, &b)| b == disk_pattern(5, j));
+    let (frames_rebound, _) = kcore::mm::frame_stats();
+    let end = iommu::stats();
+    let tables_rebound = end.map_or(0, |s| s.tables);
+    // The new binding holds what the old one did, up to the number of page-table pages
+    // (its IOVAs are fresh, so the tables may split differently).
+    let balanced =
+        frames_bound as i64 - frames_rebound as i64 == tables_rebound as i64 - tables_bound as i64;
+    r.check(
+        "iommu-rebind",
+        unbound.is_ok()
+            && frames_unbound > frames_bound
+            && stale == 0
+            && rebound.is_ok()
+            && read_ok
+            && balanced
+            && end.is_some_and(|s| s.leaked_pages == 0 && !s.broken && s.domains == start.domains),
+        format_args!(
+            "unbind {unbound:?} freed {} frames (domains {:?}); old domain maps {stale} pages; rebind {rebound:?}, read {read:?} correct {read_ok}; frames balanced {balanced}; {:?}",
+            frames_unbound as i64 - frames_bound as i64,
+            after_unbind.map(|s| s.domains),
+            end
+        ),
+    );
+}
+
+fn block_tests(r: &mut Results, capacity: u64) {
+    use crate::block::{self, SECTOR_SIZE};
+    // 256 sectors: two requests (the driver carries at most 128 per request).
+    let sectors = 256.min(capacity - 1);
+    let mut buf = alloc::vec![0u8; sectors as usize * SECTOR_SIZE];
+    let freq = kcore::timer::frequency();
+    let start = kcore::timer::counter();
+    let read = block::read(0, &mut buf);
+    let us = kcore::timer::ticks_to_us(kcore::timer::counter() - start, freq);
+    let mismatch = buf.chunks(SECTOR_SIZE).enumerate().find_map(|(i, sector)| {
+        let i = i as u64;
+        sector
+            .iter()
+            .enumerate()
+            .position(|(j, &b)| b != disk_pattern(i, j))
+            .map(|j| (i, j))
+    });
+    r.check(
+        "virtio-blk-read",
+        read.is_ok() && mismatch.is_none(),
+        format_args!(
+            "{sectors} sectors ({} KiB) in {us} us, result {read:?}, first mismatch (sector, byte) {mismatch:?}",
+            sectors as usize * SECTOR_SIZE / 1024
+        ),
+    );
+
+    let last = capacity - 1;
+    let mut data = [0u8; SECTOR_SIZE];
+    for (j, b) in data.iter_mut().enumerate() {
+        *b = j as u8 ^ 0xa5;
+    }
+    data[..DISK_WRITE_TAG.len()].copy_from_slice(DISK_WRITE_TAG);
+    let written = block::write(last, &data).and_then(|()| block::flush());
+    let mut back = [0u8; SECTOR_SIZE];
+    let reread = block::read(last, &mut back);
+    r.check(
+        "virtio-blk-write",
+        written.is_ok() && reread.is_ok() && back == data,
+        format_args!(
+            "sector {last}: write+flush {written:?}, read back {reread:?}, equal {}",
+            back == data
+        ),
+    );
+
+    let beyond = block::read(capacity, &mut back);
+    let partial = block::read(0, &mut back[..100]);
+    r.check(
+        "virtio-blk-refusals",
+        beyond.is_err() && partial.is_err(),
+        format_args!("read past the end -> {beyond:?}; partial sector -> {partial:?}"),
+    );
+}
+
+fn display_test(r: &mut Results, w: u32, h: u32) {
+    const PROBE: u32 = 0x0012_3456;
+    let first_frame = crate::timeline::since_entry_us("first-frame");
+    let rect = crate::display::Rect::new(0, h - 8, 8, 8);
+    let freq = kcore::timer::frequency();
+    let start = kcore::timer::counter();
+    let filled = crate::display::fill(rect, PROBE);
+    let us = kcore::timer::ticks_to_us(kcore::timer::counter() - start, freq);
+    let pixel = crate::display::pixel(7, h - 1);
+    r.check(
+        "virtio-gpu-frame",
+        first_frame > 0 && filled.is_ok() && pixel == Some(PROBE),
+        format_args!(
+            "{w}x{h}, first frame at {first_frame} us; 8x8 fill+flush {filled:?} in {us} us, pixel {pixel:x?}"
+        ),
     );
 }

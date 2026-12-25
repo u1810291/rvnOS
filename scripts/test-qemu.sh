@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
-# QEMU acceptance matrix and boot-time baseline (milestones K1-K6).
+# QEMU acceptance matrix and boot-time baseline (milestones K1-K8).
 #
 # For each configuration (entry EL x CPU model) boots REPEAT times with "selftest poweroff"
-# and requires: QEMU exits 0 (PSCI SYSTEM_OFF), "SELFTEST: PASS", no panic. Then checks the
-# failure path (crashtest must print a register dump and power off) and the interactive path
-# (shell prompt appears). Writes logs and a summary to target/qemu-test/.
+# and the virtio disk, GPU and keyboard attached as PCI functions behind the SMMUv3 (each run
+# gets a fresh test disk, and the self-test's write must be in the image afterwards), and
+# requires: QEMU exits 0 (PSCI SYSTEM_OFF), "SELFTEST: PASS" (including the DMA isolation
+# tests), no panic. The same devices on virtio-mmio (direct DMA, K7) and on PCI without an
+# IOMMU are checked separately. Then checks the failure path (crashtest must print
+# a register dump and power off), the interactive path (shell prompt appears) and the device
+# session (keys injected through the QEMU monitor reach init, which draws them; checked in a
+# screenshot), which also measures metrics M2-M4. Writes logs and a summary to
+# target/qemu-test/.
 #
 # Timings are QEMU TCG wall-clock-driven numbers: use them to catch regressions between
 # commits on the same host, never to compare with the Pixel or with Linux.
@@ -18,7 +24,7 @@ mkdir -p "$OUT"
 fail=0
 summary="$OUT/summary.txt"
 : > "$summary"
-printf "%-6s %-11s %-5s %-7s %-10s %-10s %-10s %-10s\n" entry cpu runs result console_us mmu_on_us devices_us ready_us | tee -a "$summary"
+printf "%-6s %-11s %-5s %-7s %-10s %-10s %-10s %-12s %-10s\n" entry cpu runs result console_us mmu_on_us devices_us first_frame ready_us | tee -a "$summary"
 
 median() { sort -n | awk '{a[NR]=$1} END {if (NR==0) print "-"; else print a[int((NR+1)/2)]}'; }
 
@@ -32,15 +38,20 @@ for config in "${CONFIGS[@]}"; do
     : > "$OUT/times.$el.$cpu"
     for i in $(seq 1 "$REPEAT"); do
       log="$OUT/$el-$cpu-$i.log"
-      args=(--cpu "$cpu" --smp 4 --append "selftest poweroff" --timeout 60)
+      disk="$OUT/disk.img"
+      python3 tools/make-test-disk.py "$disk"
+      args=(--cpu "$cpu" --smp 4 --pci --disk "$disk" --append "selftest poweroff" --timeout 60)
       [[ $el == el2 ]] && args+=(--el2)
-      [[ $el == hvf ]] && args=(--hvf --smp 4 --append "selftest poweroff" --timeout 60)
+      [[ $el == hvf ]] && args=(--hvf --smp 4 --pci --disk "$disk" --append "selftest poweroff" --timeout 60)
       status=0
       scripts/qemu.sh "${args[@]}" </dev/null >"$log" 2>&1 || status=$?
       if [[ $status -eq 0 ]] && grep -q "SELFTEST: PASS" "$log" && ! grep -q "KERNEL PANIC" "$log" && grep -q "4/4 CPUs ready" "$log" \
+         && grep -q "TEST virtio-blk-write: PASS" "$log" && grep -q "TEST virtio-gpu-frame: PASS" "$log" \
+         && grep -q "TEST virtio-input: PASS" "$log" && grep -q "TEST iommu-blocked: PASS" "$log" \
+         && grep -q "TEST iommu-rebind: PASS" "$log" && python3 tools/check-qemu-output.py disk "$disk" \
          && { [[ $el == hvf ]] || grep -q "entry EL   : EL${el#el}" "$log"; }; then
         ok=$((ok + 1))
-        awk '/^TIMELINE/ {t[$2]=$3} END {print t["console"], t["mmu-on"], t["devices"], t["ready"]}' "$log" >> "$OUT/times.$el.$cpu"
+        awk '/^TIMELINE/ {t[$2]=$3} END {print t["console"], t["mmu-on"], t["devices"], t["ready"], t["first-frame"]}' "$log" >> "$OUT/times.$el.$cpu"
       else
         echo "FAILED: $log (exit $status)"; fail=1
       fi
@@ -49,8 +60,9 @@ for config in "${CONFIGS[@]}"; do
     m=$(cut -d' ' -f2 "$OUT/times.$el.$cpu" | median)
     g=$(cut -d' ' -f3 "$OUT/times.$el.$cpu" | median)
     r=$(cut -d' ' -f4 "$OUT/times.$el.$cpu" | median)
+    f=$(cut -d' ' -f5 "$OUT/times.$el.$cpu" | median)
     res=PASS; [[ $ok -eq $REPEAT ]] || res=FAIL
-    printf "%-6s %-11s %-5s %-7s %-10s %-10s %-10s %-10s\n" "$el" "$cpu" "$ok/$REPEAT" "$res" "$c" "$m" "$g" "$r" | tee -a "$summary"
+    printf "%-6s %-11s %-5s %-7s %-10s %-10s %-10s %-12s %-10s\n" "$el" "$cpu" "$ok/$REPEAT" "$res" "$c" "$m" "$g" "$f" "$r" | tee -a "$summary"
   }
 done
 
@@ -87,7 +99,82 @@ check "devgraph fault isolation (pl061 timeout -> gpio-keys skipped)" \
 log="$OUT/devgraph-virtio.log"; status=0
 scripts/qemu.sh --append "selftest poweroff" --timeout 30 -- -device virtio-rng-device </dev/null >"$log" 2>&1 || status=$?
 check "virtio-mmio identification (virtio-rng -> entropy device)" \
-  '[[ $status -eq 0 ]] && grep -q "virtio     : .* entropy device (ID 4)" "$log" && grep -q "6 bound" "$log" && grep -q "SELFTEST: PASS" "$log"'
+  '[[ $status -eq 0 ]] && grep -q "virtio     : .* entropy device (ID 4)" "$log" && grep -q "7 bound" "$log" && grep -q "SELFTEST: PASS" "$log"'
+
+# virtio devices offered only through the legacy (version 1) transport are refused, and the
+# rest of the system is unaffected: the only failing self-test is devgraph, which reports the
+# three failed probes.
+log="$OUT/virtio-legacy.log"; status=0
+scripts/qemu.sh --devices --disk "$OUT/disk.img" --append "selftest poweroff" --timeout 30 -- -global virtio-mmio.force-legacy=true </dev/null >"$log" 2>&1 || status=$?
+check "virtio legacy transport refused (3 probes failed, everything else passes)" \
+  '[[ $status -eq 0 ]] && [[ $(grep -c "FAILED   virtio-mmio.*legacy transport" "$log") -eq 3 ]] && grep -q "TEST virtio-blk: SKIP" "$log" && [[ $(grep -c "^TEST .*: FAIL" "$log") -eq 1 ]] && grep -q "TEST devgraph: FAIL" "$log"'
+
+# The same devices without the SMMU: on virtio-mmio slots (K7) and as PCI functions, both
+# with direct DMA (physical bus addresses). Device tests pass; the IOMMU tests skip.
+for config in "virtio-mmio --devices" "pci-direct --pci --no-iommu"; do
+  read -r name args <<<"$config"
+  log="$OUT/direct-$name.log"; status=0
+  python3 tools/make-test-disk.py "$OUT/disk.img"
+  # shellcheck disable=SC2086
+  scripts/qemu.sh --smp 4 $args --disk "$OUT/disk.img" --append "selftest poweroff" --timeout 60 </dev/null >"$log" 2>&1 || status=$?
+  check "devices with direct DMA ($name)" \
+    '[[ $status -eq 0 ]] && grep -q "SELFTEST: PASS" "$log" && grep -q "TEST virtio-blk-write: PASS" "$log" && grep -q "TEST virtio-gpu-frame: PASS" "$log" && grep -q "TEST iommu: SKIP (no IOMMU)" "$log" && python3 tools/check-qemu-output.py disk "$OUT/disk.img"'
+done
+
+# A device behind the SMMU that does not use it (no VIRTIO_F_ACCESS_PLATFORM: it would take
+# IOVAs for physical addresses) is refused; nothing else is affected.
+log="$OUT/iommu-bypass.log"; status=0
+scripts/qemu.sh --smp 4 --pci --iommu-bypass --disk "$OUT/disk.img" --append "selftest poweroff" --timeout 60 </dev/null >"$log" 2>&1 || status=$?
+check "devices that bypass their IOMMU refused (3 functions, everything else passes)" \
+  '[[ $status -eq 0 ]] && [[ $(grep -c "FAILED (device bypasses its IOMMU" "$log") -eq 3 ]] && grep -q "TEST virtio-blk: SKIP" "$log" && grep -q "SELFTEST: PASS" "$log"'
+
+# Device session (K7 acceptance, K8 through the IOMMU): a normal boot with the disk, GPU and keyboard. init greets,
+# paints its status bar and waits for input; keys sent through the QEMU monitor must reach it
+# ("key N pressed/released") and be drawn (screenshot: init's status bar, the kernel's splash,
+# and the colour init gives key 30 'a'). Measures M2 (kernel entry -> init at EL0), M3
+# (kernel entry -> first frame) and M4 (key press interrupt -> init's frame flushed).
+session() { # name, device option, qemu.sh args...
+  local name=$1 devices=$2; shift 2
+  local log="$OUT/session-$name.log" shot="$OUT/session-$name.ppm" status=0
+  local sock; sock="$(mktemp -u "${TMPDIR:-/tmp}/qemu-mon.XXXXXX").sock"
+  python3 tools/make-test-disk.py "$OUT/disk.img"
+  rm -f "$shot"
+  scripts/qemu.sh "$devices" --disk "$OUT/disk.img" --timeout 60 "$@" -- -monitor "unix:$sock,server,nowait" </dev/null >"$log" 2>&1 &
+  local qpid=$!
+  for _ in $(seq 1 300); do grep -q "waiting for input" "$log" 2>/dev/null && break; sleep 0.1; done
+  for key in b a; do
+    echo "sendkey $key" | python3 tools/qmon.py "$sock" >/dev/null 2>&1 || true
+    sleep 0.5
+  done
+  for _ in $(seq 1 50); do [[ $(grep -c "key .* released" "$log") -ge 2 ]] && break; sleep 0.1; done
+  echo "screendump $shot" | python3 tools/qmon.py "$sock" >/dev/null 2>&1 || true
+  for _ in $(seq 1 50); do [[ -s $shot ]] && break; sleep 0.1; done
+  sleep 0.5
+  echo quit | python3 tools/qmon.py "$sock" >/dev/null 2>&1 || true
+  wait "$qpid" || status=$?
+  rm -f "$sock"
+  if grep -q "\[pid 1\] key 48 pressed" "$log" && grep -q "\[pid 1\] key 30 released" "$log" \
+     && ! grep -q "KERNEL PANIC" "$log" && [[ -s $shot ]] \
+     && python3 tools/check-qemu-output.py screen "$shot" 0,0=3050a0 -1,-1=101828 640,400=f0f0f0 >/dev/null; then
+    awk '/\(M2\)/ {for (i=1;i<=NF;i++) if ($i=="us") m2=$(i-1)} /\(M3\)/ {for (i=1;i<=NF;i++) if ($i=="frame") m3=$(i+1)}
+         /^METRIC M4/ {m4=m4 (m4==""?"":",") $(NF-1)} END {print m2, m3, m4}' "$log" >> "$OUT/metrics.$name"
+    return 0
+  fi
+  echo "FAILED: $log (exit $status)"
+  return 1
+}
+for config in "tcg-pci --pci --cpu cortex-a76 --smp 4" "hvf-pci --pci --hvf --smp 4" \
+              "tcg-mmio --devices --cpu cortex-a76 --smp 4" "hvf-mmio --devices --hvf --smp 4"; do
+  read -r name devices args <<<"$config"
+  [[ $name == hvf* && "$(sysctl -n kern.hv_support 2>/dev/null)" != 1 ]] && continue
+  : > "$OUT/metrics.$name"; ok=0
+  # shellcheck disable=SC2086
+  for i in $(seq 1 3); do session "$name" "$devices" $args && ok=$((ok + 1)); done
+  m2=$(cut -d' ' -f1 "$OUT/metrics.$name" | median); m3=$(cut -d' ' -f2 "$OUT/metrics.$name" | median)
+  m4=$(cut -d' ' -f3 "$OUT/metrics.$name" | tr ',' '\n' | median)
+  res=PASS; [[ $ok -eq 3 ]] || { res=FAIL; fail=1; }
+  echo "device session $name: $res ($ok/3; keys reached init and were drawn; median M2 ${m2} us, M3 ${m3} us, M4 ${m4} us)" | tee -a "$summary"
+done
 
 # SPI interrupt path end to end: PL031 alarm (SPI) -> GIC distributor -> handler; the same
 # slow run does the 1,000,000-round lost-wake-up test (K5 acceptance).
@@ -98,11 +185,11 @@ check "no lost wake-ups across 1,000,000 cross-CPU park/unpark hand-offs" '[[ $s
 
 # Power button: QEMU system_powerdown pulses PL061 GPIO 3 -> gpio-keys -> orderly power-off.
 log="$OUT/power-key.log"; status=0
-sock="$(mktemp -u -t qemu-mon).sock"
+sock="$(mktemp -u "${TMPDIR:-/tmp}/qemu-mon.XXXXXX").sock"
 scripts/qemu.sh --timeout 30 -- -monitor "unix:$sock,server,nowait" </dev/null >"$log" 2>&1 &
 qpid=$!
 for _ in $(seq 1 100); do grep -q "shell: type" "$log" 2>/dev/null && break; sleep 0.1; done
-echo system_powerdown | nc -U "$sock" >/dev/null 2>&1 || true
+echo system_powerdown | python3 tools/qmon.py "$sock" >/dev/null 2>&1 || true
 wait "$qpid" || status=$?
 rm -f "$sock"
 check "power key (system_powerdown -> GPIO 3 -> PSCI off)" \

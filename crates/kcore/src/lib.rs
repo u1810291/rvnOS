@@ -41,6 +41,7 @@ macro_rules! write_sysreg {
 
 pub mod boot;
 pub mod cpu;
+pub mod dma;
 pub mod exception;
 pub mod gic_cpu;
 pub mod irq;

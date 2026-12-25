@@ -8,10 +8,17 @@
 //! * [`mock::MockIo`] (feature `mock`): a recording register file for host unit tests.
 //!
 //! Every access is bounds- and alignment-checked against the region, so a driver bug becomes a
-//! panic with a register offset instead of a stray write to some other device.
+//! panic with a register offset instead of a stray write to some other device. Most devices
+//! take 32- and 64-bit accesses only; 8- and 16-bit accesses exist for register files that
+//! require their natural width (PCI configuration space, virtio-pci structures: VIRTIO 1.2
+//! §4.1.3.1).
+//!
+//! Memory shared with devices (DMA) has the same shape: the [`dma::DmaMemory`] trait, with
+//! the real buffers in `kcore::dma` and a fake RAM in [`mock::MockRam`].
 
 #![cfg_attr(not(test), no_std)]
 
+pub mod dma;
 #[cfg(any(test, feature = "mock"))]
 pub mod mock;
 
@@ -19,6 +26,10 @@ pub mod mock;
 pub trait Io {
     /// Size of the window in bytes.
     fn size(&self) -> usize;
+    fn read8(&self, offset: usize) -> u8;
+    fn write8(&self, offset: usize, value: u8);
+    fn read16(&self, offset: usize) -> u16;
+    fn write16(&self, offset: usize, value: u16);
     fn read32(&self, offset: usize) -> u32;
     fn write32(&self, offset: usize, value: u32);
     fn read64(&self, offset: usize) -> u64;
@@ -28,6 +39,18 @@ pub trait Io {
 impl<T: Io + ?Sized> Io for &T {
     fn size(&self) -> usize {
         (**self).size()
+    }
+    fn read8(&self, offset: usize) -> u8 {
+        (**self).read8(offset)
+    }
+    fn write8(&self, offset: usize, value: u8) {
+        (**self).write8(offset, value)
+    }
+    fn read16(&self, offset: usize) -> u16 {
+        (**self).read16(offset)
+    }
+    fn write16(&self, offset: usize, value: u16) {
+        (**self).write16(offset, value)
     }
     fn read32(&self, offset: usize) -> u32 {
         (**self).read32(offset)
@@ -155,6 +178,34 @@ impl Io for MmioView<'_> {
         // SAFETY: as in `read32`.
         unsafe { raw::write64(self.base + offset, value) }
     }
+
+    #[track_caller]
+    fn read8(&self, offset: usize) -> u8 {
+        check_access(self.size, offset, 1);
+        // SAFETY: as in `read32`.
+        unsafe { raw::read8(self.base + offset) }
+    }
+
+    #[track_caller]
+    fn write8(&self, offset: usize, value: u8) {
+        check_access(self.size, offset, 1);
+        // SAFETY: as in `read32`.
+        unsafe { raw::write8(self.base + offset, value) }
+    }
+
+    #[track_caller]
+    fn read16(&self, offset: usize) -> u16 {
+        check_access(self.size, offset, 2);
+        // SAFETY: as in `read32`.
+        unsafe { raw::read16(self.base + offset) }
+    }
+
+    #[track_caller]
+    fn write16(&self, offset: usize, value: u16) {
+        check_access(self.size, offset, 2);
+        // SAFETY: as in `read32`.
+        unsafe { raw::write16(self.base + offset, value) }
+    }
 }
 
 impl Io for MmioRegion {
@@ -190,6 +241,34 @@ impl Io for MmioRegion {
         // SAFETY: as in `read32`.
         unsafe { raw::write64(self.base + offset, value) }
     }
+
+    #[track_caller]
+    fn read8(&self, offset: usize) -> u8 {
+        check_access(self.size, offset, 1);
+        // SAFETY: as in `read32`.
+        unsafe { raw::read8(self.base + offset) }
+    }
+
+    #[track_caller]
+    fn write8(&self, offset: usize, value: u8) {
+        check_access(self.size, offset, 1);
+        // SAFETY: as in `read32`.
+        unsafe { raw::write8(self.base + offset, value) }
+    }
+
+    #[track_caller]
+    fn read16(&self, offset: usize) -> u16 {
+        check_access(self.size, offset, 2);
+        // SAFETY: as in `read32`.
+        unsafe { raw::read16(self.base + offset) }
+    }
+
+    #[track_caller]
+    fn write16(&self, offset: usize, value: u16) {
+        check_access(self.size, offset, 2);
+        // SAFETY: as in `read32`.
+        unsafe { raw::write16(self.base + offset, value) }
+    }
 }
 
 /// Single-instruction accessors.
@@ -201,6 +280,42 @@ mod raw {
     #[cfg(target_arch = "aarch64")]
     mod imp {
         use core::arch::asm;
+
+        pub unsafe fn read8(addr: usize) -> u8 {
+            let value: u32;
+            // SAFETY: caller guarantees `addr` is a valid device register.
+            unsafe {
+                asm!("ldrb {v:w}, [{a}]", a = in(reg) addr, v = out(reg) value,
+                     options(nostack, preserves_flags))
+            };
+            value as u8
+        }
+
+        pub unsafe fn write8(addr: usize, value: u8) {
+            // SAFETY: caller guarantees `addr` is a valid device register.
+            unsafe {
+                asm!("strb {v:w}, [{a}]", a = in(reg) addr, v = in(reg) u32::from(value),
+                     options(nostack, preserves_flags))
+            };
+        }
+
+        pub unsafe fn read16(addr: usize) -> u16 {
+            let value: u32;
+            // SAFETY: caller guarantees `addr` is a valid, aligned device register.
+            unsafe {
+                asm!("ldrh {v:w}, [{a}]", a = in(reg) addr, v = out(reg) value,
+                     options(nostack, preserves_flags))
+            };
+            value as u16
+        }
+
+        pub unsafe fn write16(addr: usize, value: u16) {
+            // SAFETY: caller guarantees `addr` is a valid, aligned device register.
+            unsafe {
+                asm!("strh {v:w}, [{a}]", a = in(reg) addr, v = in(reg) u32::from(value),
+                     options(nostack, preserves_flags))
+            };
+        }
 
         pub unsafe fn read32(addr: usize) -> u32 {
             let value: u32;
@@ -241,6 +356,22 @@ mod raw {
 
     #[cfg(not(target_arch = "aarch64"))]
     mod imp {
+        pub unsafe fn read8(addr: usize) -> u8 {
+            // SAFETY: caller guarantees `addr` is a valid device register.
+            unsafe { core::ptr::read_volatile(addr as *const u8) }
+        }
+        pub unsafe fn write8(addr: usize, value: u8) {
+            // SAFETY: caller guarantees `addr` is a valid device register.
+            unsafe { core::ptr::write_volatile(addr as *mut u8, value) }
+        }
+        pub unsafe fn read16(addr: usize) -> u16 {
+            // SAFETY: caller guarantees `addr` is a valid, aligned device register.
+            unsafe { core::ptr::read_volatile(addr as *const u16) }
+        }
+        pub unsafe fn write16(addr: usize, value: u16) {
+            // SAFETY: caller guarantees `addr` is a valid, aligned device register.
+            unsafe { core::ptr::write_volatile(addr as *mut u16, value) }
+        }
         pub unsafe fn read32(addr: usize) -> u32 {
             // SAFETY: caller guarantees `addr` is a valid, aligned device register.
             unsafe { core::ptr::read_volatile(addr as *const u32) }

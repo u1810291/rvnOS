@@ -230,17 +230,24 @@ fn reap_exited() {
         exited.into_iter().filter(|&t| s.reap(t)).collect()
     });
     for tid in dead {
-        // A context still marked running is being switched away from on another path;
-        // keep it until the next reap.
+        // A CPU may still be switching away from this thread: it holds its own reference
+        // (kcore::thread `LAST`) and frees the thread when it lets go. Keeping ours instead
+        // would leak it, since the scheduler has already forgotten the thread and no later
+        // reap would find it.
         let ctx = CONTEXTS.with(|c| c.remove(&tid));
-        if let Some(ctx) = ctx
-            && ctx.is_running()
-        {
-            CONTEXTS.with(|c| c.insert(tid, ctx));
-            continue;
-        }
         NAMES.with(|n| n.remove(&tid));
+        drop(ctx); // outside the lock: may free the stack and address space
     }
+}
+
+/// Contexts whose thread the scheduler no longer knows (always 0 unless reaping leaks).
+pub fn orphan_contexts() -> usize {
+    let tids: Vec<Tid> = CONTEXTS.with(|c| c.keys().copied().collect());
+    SCHED.with(|s| {
+        s.as_ref().map_or(0, |s| {
+            tids.iter().filter(|&&t| s.thread(t).is_none()).count()
+        })
+    })
 }
 
 /// Gives the CPU to another runnable thread of the same or higher priority, if any.
@@ -253,6 +260,19 @@ pub fn park() {
     let cpu = kcore::cpu::id();
     kcore::irq::without_interrupts(|| {
         if SCHED.with(|s| s.as_mut().map(|s| s.block_current(cpu))) == Some(Ok(true)) {
+            reschedule();
+        }
+    });
+}
+
+/// [`park`] with a deadline: returns after an [`unpark`] or once at least `ms` milliseconds
+/// have passed (rounded up to ticks, as in [`sleep_ms`]). Callers re-check their condition.
+pub fn park_timeout(ms: u64) {
+    let cpu = kcore::cpu::id();
+    let ticks = (ms * crate::tick::HZ).div_ceil(1000).max(1);
+    let until = crate::tick::ticks_on(cpu) + ticks + 1;
+    kcore::irq::without_interrupts(|| {
+        if SCHED.with(|s| s.as_mut().map(|s| s.block_current_until(cpu, until))) == Some(Ok(true)) {
             reschedule();
         }
     });

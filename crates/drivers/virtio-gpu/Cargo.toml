@@ -1,0 +1,17 @@
+[package]
+name = "virtio-gpu"
+description = "virtio GPU driver: 2D scanout from a guest framebuffer"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+mmio.workspace = true
+virtio.workspace = true
+
+[dev-dependencies]
+mmio = { workspace = true, features = ["mock"] }
+virtio = { workspace = true, features = ["mock"] }
+
+[lints]
+workspace = true
