@@ -52,6 +52,7 @@ mod shell;
 mod smp;
 mod tick;
 mod timeline;
+mod trace;
 mod virtio;
 mod wait;
 
@@ -98,6 +99,7 @@ fn boot(info: &'static BootInfo) -> ! {
             || cmdline.has("bench")
             || cmdline.has("benchsleep"),
     );
+    trace::set_enabled(cmdline.value("trace") != Some("off"));
     kcore::exception::set_sync_handler(selftest::sync_hook);
 
     if let Err(e) = memory::init(&fdt, info) {
