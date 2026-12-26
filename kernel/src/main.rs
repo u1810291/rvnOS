@@ -36,6 +36,7 @@ mod cmdline;
 mod console;
 mod devices;
 mod display;
+mod fatal;
 mod dma;
 mod gpio;
 mod input;
@@ -100,6 +101,7 @@ fn boot(info: &'static BootInfo) -> ! {
             || cmdline.has("benchsleep"),
     );
     trace::set_enabled(cmdline.value("trace") != Some("off"));
+    fatal::init(cmdline.value("panic"));
     kcore::exception::set_sync_handler(selftest::sync_hook);
 
     if let Err(e) = memory::init(&fdt, info) {
@@ -248,6 +250,5 @@ fn banner(info: &BootInfo, fdt: &Fdt) {
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     kcore::irq::disable();
-    kprintln!("\nKERNEL PANIC: {info}");
-    power::panic_action()
+    fatal::fatal(info)
 }
