@@ -29,3 +29,4 @@ graphify-out/.pending_full
 
 # Linux comparison program build output
 /tools/linux-bench/target
+__pycache__/
