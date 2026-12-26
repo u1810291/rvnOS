@@ -630,10 +630,23 @@ fn idle_wakeup_test(r: &mut Results) {
         .map(|c| crate::tick::fires_on(c) - before[c])
         .collect();
     let us = kcore::timer::ticks_to_us(elapsed, kcore::timer::frequency());
+    // Tickless: the only timer interrupt allowed is the boot thread's own sleep deadline (CPU 0),
+    // plus a little slack for a tick that was already armed when a CPU went idle. With
+    // `tick=periodic` the row only reports the baseline (about HZ per second per CPU).
+    const TICKLESS_LIMIT: u64 = 3;
+    let ok =
+        elapsed > 0 && (!crate::tick::tickless() || fires.iter().all(|&f| f <= TICKLESS_LIMIT));
     r.check(
         "idle-wakeups",
-        elapsed > 0,
-        format_args!("timer interrupts per CPU in {us} us idle: {fires:?}"),
+        ok,
+        format_args!(
+            "timer interrupts per CPU in {us} us idle: {fires:?} ({})",
+            if crate::tick::tickless() {
+                "tickless"
+            } else {
+                "periodic"
+            }
+        ),
     );
 }
 
