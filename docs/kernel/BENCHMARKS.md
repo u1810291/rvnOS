@@ -121,3 +121,33 @@ What this shows:
 
 What this does not show: accuracy on the Pixel, the cost of the wake-up path itself, or any
 comparison with Linux (the Linux side of the sweep is not implemented yet).
+
+### After the fix: absolute counter deadlines
+
+`sleep_ms` and `park_timeout` now register an absolute deadline in counter ticks
+(`CNTVCT_EL0` + the requested time, rounded up) and the virtual timer is armed for the earliest
+sleeper on the CPU (`tick::arm_wake`), not only for the 10 ms tick. A sleeper therefore wakes
+when its deadline passes: never early, and later only by interrupt and scheduling latency.
+`sleep_ms(0)` just yields. The scheduler crate gained `wake_due` (wake the due sleepers without
+charging a time slice) and `next_wake` (the earliest deadline on a CPU).
+
+The table above is the behaviour **before** this change. Same sweep afterwards (this Mac, 100
+samples per case, 2,800 samples per run):
+
+| Run | Samples shorter than requested | Excess over the requested time |
+|---|---|---|
+| QEMU TCG, deterministic (`-icount shift=0,sleep=off`) | 0 | every sample `ms` + 2 us (0 us for `ms` = 0), independent of the phase of the tick |
+| QEMU TCG, wall-clock time | 0 (was 11) | median 0.61 ms, p99 1.56 ms, max 67.7 ms (5 samples above one tick: host stalls) |
+
+- The unchanged v1 benchmark `sleep_10ms` takes 10.3 ms per sleep (three runs: 51.5-51.7 ms for
+  five), against 19.0 ms per sleep on the previous kernel on the same host. The 1.87 ratio against
+  Linux in the first GitHub run was this effect; it has not been re-measured against Linux.
+- `scripts/test-qemu.sh` row `sleep-sweep` now checks `[ms, ms + 1 ms]` strictly under
+  deterministic time. The kernel prints `sleep=deadline` in the `BENCH2 tick` line so
+  `tools/sleep-analyze.py` picks the matching model; logs without the token still use the old
+  tick model.
+- New self-test rows: `sched-sleep-subtick` (median of five 1 ms sleeps below 5 ms; zero sleeps
+  return at once) and `sched-sleep-order` (sleepers of 30, 10 and 20 ms wake in that deadline
+  order, none early).
+- Not shown by this: the real timer on the Pixel, and whether the extra timer interrupts matter
+  on battery (one interrupt per distinct earliest deadline).
