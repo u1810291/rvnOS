@@ -212,6 +212,17 @@ else
   echo "crashtest: FAIL ($log, exit $status)" | tee -a "$summary"; fail=1
 fi
 
+# TMR-001 (docs/kernel/TEST-PLAN.md): the sleep sweep under QEMU's deterministic, instruction-counted
+# time, where host timing cannot move a sample. Every sleep must last at least the requested time,
+# and (k*P, k*P + P] with k = max(1, ceil(ms / P)) for the tick period P (tools/sleep-analyze.py).
+log="$OUT/sleep-sweep.log"; status=0
+scripts/qemu.sh --append "benchsleep=20" --timeout 180 -- -icount shift=0,sleep=off </dev/null >"$log" 2>&1 || status=$?
+if [[ $status -eq 0 ]] && grep -q "^bench: done" "$log" && python3 tools/sleep-analyze.py --strict-model "$log" >"$OUT/sleep-sweep.txt" 2>&1; then
+  echo "sleep-sweep: PASS (560 samples inside the tick model, none shorter than requested)" | tee -a "$summary"
+else
+  echo "sleep-sweep: FAIL ($log, $OUT/sleep-sweep.txt, exit $status)" | tee -a "$summary"; fail=1
+fi
+
 # Interactive path: no flags -> shell prompt; QEMU is stopped by the timeout (exit 142).
 log="$OUT/shell.log"; status=0
 scripts/qemu.sh --timeout 5 </dev/null >"$log" 2>&1 || status=$?

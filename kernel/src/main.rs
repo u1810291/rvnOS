@@ -93,7 +93,10 @@ fn boot(info: &'static BootInfo) -> ! {
     kprintln!("  cmdline    : \"{}\"", cmdline.as_str());
     power::init(
         &fdt,
-        cmdline.has("selftest") || cmdline.has("poweroff") || cmdline.has("bench"),
+        cmdline.has("selftest")
+            || cmdline.has("poweroff")
+            || cmdline.has("bench")
+            || cmdline.has("benchsleep"),
     );
     kcore::exception::set_sync_handler(selftest::sync_hook);
 
@@ -144,6 +147,14 @@ fn boot(info: &'static BootInfo) -> ! {
     }
     if cmdline.has("bench") {
         bench::run();
+        power::off();
+    }
+    if cmdline.has("benchsleep") {
+        let samples = cmdline
+            .value("benchsleep")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(100);
+        bench::run_sleep(samples);
         power::off();
     }
     if cmdline.has("crashtest") {
