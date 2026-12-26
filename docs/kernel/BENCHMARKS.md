@@ -75,3 +75,49 @@ unverified and not implemented:
   ratio near 1.0. A ratio far from 1.0 there points at a measurement problem, not at the kernel.
 - Real performance claims need the same scenarios on the phone (stock kernel against this
   kernel, same cores and clock). That is not possible until the kernel boots there.
+
+## Sleep sweep (TMR-001)
+
+Why: the v1 benchmark `sleep_10ms` reported 19.7 ms for a 10 ms sleep (ratio 1.87 against
+Linux). The v1 numbers stay as recorded; this adds a separate measurement
+(`docs/kernel/TEST-PLAN.md`, section 2 and scenario TMR-001).
+
+Run: `scripts/bench-sleep.sh [--samples N] [--icount] [--hvf]`. The kernel prints every sample
+(`BENCH2 sleep_sweep ... us=...`); `tools/sleep-analyze.py` checks them. Fourteen lengths
+(0 to 100 ms, around the 10 ms tick), each measured back to back and after a random pause of up
+to one tick (a fixed seed, so every phase of the tick is covered).
+
+The model, derived from `kernel/src/sched.rs::sleep_ms` (`until = ticks_now + max(1, ceil(ms/10)) + 1`):
+with `k = max(1, ceil(ms / 10))` a sleep lasts `(10k, 10k + 10]` ms, depending on where in the
+tick it starts.
+
+Measured on this Mac, 100 samples per case (2,800 samples per run), kernel at the commit that
+added this section:
+
+| Run | Samples shorter than requested | Samples at or below the model's lower edge | Samples above the model's upper edge (max excess) |
+|---|---|---|---|
+| QEMU TCG, wall-clock time | 11 (worst 1.58 ms short) | 31 | 852 (median 0.48 ms, max 86.9 ms) |
+| QEMU TCG, `-icount shift=0,sleep=off` (deterministic) | 0 | 0 | 0 |
+| QEMU HVF, wall-clock time (60 samples per case, 1,680 samples) | 0 | 0 | 568 (median 0.42 ms, max 4.7 ms) |
+
+What this shows:
+- **The 19.7 ms is the design, not a measurement artefact.** Under deterministic time every one of
+  the 2,800 samples is inside the model window. A back-to-back `sleep_ms(ms)` for `ms` 0 to 10
+  takes 19.95-20.00 ms (the first sample of a case can be shorter), because each sleep starts just
+  after a tick. With a random phase the durations spread across (10, 20] ms.
+- **`sleep_ms(0)` and `sleep_ms(1)` take 10-20 ms**, and `sleep_ms(11)` takes 20-30 ms: sleeps are
+  rounded up to whole ticks and one more tick is added. The comment in `sched.rs` ("the wake-up
+  lands within one tick after `ms`") holds only for multiples of 10 ms; the analysis counts the
+  samples that break it (1,571 of 2,800 in the deterministic run).
+- **Early returns appear only with wall-clock time** (11 of 2,800 on TCG, all at multiples of the
+  tick: 10, 20 and 100 ms; none on HVF's 1,680 samples; none in the deterministic run), so host
+  timing matters. A possible mechanism, **not yet verified**: when a tick is delivered late and
+  the next one arrives on the original schedule, the tick count advances faster than the wall
+  clock, shortening sleeps counted in ticks. TMR-002 (tick lateness against sleep shortfall) is
+  the test that would confirm or refute it. If it holds, `sleep_ms` can return before the requested
+  time under interrupt delays on hardware too.
+- The deterministic row in `scripts/test-qemu.sh` (`sleep-sweep`, 20 samples per case) therefore
+  asserts the model strictly: it is repeatable because host timing cannot enter.
+
+What this does not show: accuracy on the Pixel, the cost of the wake-up path itself, or any
+comparison with Linux (the Linux side of the sweep is not implemented yet).
