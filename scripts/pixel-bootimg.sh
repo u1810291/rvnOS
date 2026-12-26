@@ -2,10 +2,11 @@
 # Packages the kernel for Pixel 6 Pro (raven) as boot.img + vendor_boot.img, header v4.
 # This is the payload for experiment E3 (does ABL start a non-Linux arm64 Image; at which EL).
 #
-# NOT YET RUN. It downloads AOSP mkbootimg (Apache-2.0, pinned commit below) and executes it
-# with python3; review before running. It only BUILDS images and never talks to a device.
+# Run on the host 2026-12-26: both images build and unpack (see docs/kernel/PIXEL-FIRST-BOOT.md).
+# It downloads AOSP mkbootimg (Apache-2.0, pinned commit below) and executes it with python3;
+# review before running. It only BUILDS images and never talks to a device.
 # The procedure to try them is in docs/kernel/ROADMAP.md (V3/E3) and uses `fastboot stage` +
-# `fastboot boot` (RAM boot, no flash writes). UNTESTED ON HARDWARE.
+# `fastboot boot` (RAM boot, no flash writes). UNTESTED ON HARDWARE: ABL's acceptance is E3.
 #
 # Format facts:
 # * header v4, LZ4 ramdisk, 64 MiB partitions; the base/offset/pagesize lines are commented
@@ -60,4 +61,5 @@ python3 "$TOOLS/unpack_bootimg.py" --boot_img "$OUT/boot.img" --out "$OUT/unpack
 python3 "$TOOLS/unpack_bootimg.py" --boot_img "$OUT/vendor_boot.img" --out "$OUT/unpacked-vendor_boot" \
   | grep -E "boot magic|header version|page size|vendor ramdisk total size|vendor command line|dtb size"
 cmp -s "$OUT/unpacked-vendor_boot/dtb" "$DTB" && echo "dtb round-trip: identical"
+cmp -s "$OUT/unpacked-boot/kernel" "$OUT/Image.lz4" && echo "kernel round-trip: identical"
 ls -l "$OUT"/*.img
