@@ -71,6 +71,20 @@ pub struct Scheduler {
     slice: u32,
 }
 
+/// The counter value the CPU's timer must fire at next, or `None` for no timer at all.
+///
+/// While a thread runs, the scheduling tick is due at `tick_deadline` and a sleeper may be due
+/// earlier, so the timer is armed for whichever comes first. While the CPU is `idle` there is
+/// nothing to charge, so the tick is skipped and only a sleeper's deadline can need the timer
+/// (`None` when there is none: any other interrupt wakes the CPU).
+pub fn timer_target(idle: bool, tick_deadline: u64, next_wake: Option<u64>) -> Option<u64> {
+    match (idle, next_wake) {
+        (true, wake) => wake,
+        (false, Some(wake)) => Some(wake.min(tick_deadline)),
+        (false, None) => Some(tick_deadline),
+    }
+}
+
 /// What the caller must do after `schedule`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Switch {
@@ -624,6 +638,22 @@ mod tests {
         assert_eq!(s.schedule(1).unwrap().next, t);
         assert_eq!(s.add(2, 1, false, false), Err(Error::BadCpu));
         assert_eq!(s.add(0, 9, false, false), Err(Error::BadPriority));
+    }
+
+    #[test]
+    fn timer_target_is_the_earlier_of_tick_and_sleeper_while_running() {
+        assert_eq!(timer_target(false, 100, None), Some(100));
+        assert_eq!(timer_target(false, 100, Some(40)), Some(40));
+        assert_eq!(timer_target(false, 100, Some(250)), Some(100));
+        assert_eq!(timer_target(false, 100, Some(100)), Some(100));
+    }
+
+    #[test]
+    fn timer_target_skips_the_tick_while_idle() {
+        // No sleeper: no timer at all. A sleeper: exactly its deadline, never the tick.
+        assert_eq!(timer_target(true, 100, None), None);
+        assert_eq!(timer_target(true, 100, Some(250)), Some(250));
+        assert_eq!(timer_target(true, 100, Some(40)), Some(40));
     }
 
     #[test]
