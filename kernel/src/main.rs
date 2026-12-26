@@ -97,6 +97,14 @@ fn boot(info: &'static BootInfo) -> ! {
         panic!("memory: {e}");
     }
     timeline::mark("memory");
+    kprintln!(
+        "  pan        : {}",
+        if kcore::cpu::enable_pan() {
+            "enabled (kernel cannot touch user pages except via LDTR/STTR copies)"
+        } else {
+            "not implemented by this CPU"
+        }
+    );
 
     let devices = devices::probe_all(fdt, &cmdline);
     timeline::mark("devices");

@@ -1,9 +1,10 @@
 //! The display: the first virtio GPU (virtio-mmio or virtio-pci), showing one framebuffer.
 //!
 //! The probe draws the boot splash and flushes it; that flush completing is the `first-frame`
-//! timeline mark (metric M3: kernel entry → first frame). User space draws with the
-//! `fill_rect` system call for now; mapping the framebuffer into a compositor process comes
-//! with the display service.
+//! timeline mark (metric M3: kernel entry → first frame). The framebuffer is
+//! mapped into one process at a time (the compositor, K9): it draws into the pixels directly
+//! and asks for a flush. The `fill_rect` system call remains for processes that are not the
+//! compositor, and is refused while one owns the framebuffer.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -11,6 +12,8 @@ use kcore::sync::BootCell;
 use virtio_gpu::VirtioGpu;
 
 pub use virtio_gpu::Rect;
+
+use mmio::dma::DmaMemory;
 
 use crate::dma::Buffer;
 use crate::virtio::{Device, Transport};
@@ -92,6 +95,40 @@ pub fn size() -> Option<(u32, u32)> {
 pub fn fill(rect: Rect, color: u32) -> Result<(), &'static str> {
     let mut gpu = GPU.lock().ok_or("no display")?;
     gpu.fill_rect(rect, color);
+    WAITER.arm();
+    let deadline = deadline_ms(TIMEOUT_MS);
+    gpu.flush(rect, &mut || WAITER.step(deadline))
+        .map_err(|e| e.as_str())
+}
+
+/// Where the framebuffer lives, for mapping into a process.
+#[derive(Debug, Clone, Copy)]
+pub struct Framebuffer {
+    pub phys: u64,
+    pub bytes: usize,
+    pub width: u32,
+}
+
+impl Framebuffer {
+    /// Bytes per row (4 bytes per pixel, rows packed).
+    pub fn stride(&self) -> u32 {
+        self.width * 4
+    }
+}
+
+pub fn framebuffer() -> Option<Framebuffer> {
+    let gpu = GPU.lock()?;
+    let (mem, width, _height) = gpu.framebuffer()?;
+    Some(Framebuffer {
+        phys: mem.phys(),
+        bytes: mem.size(),
+        width,
+    })
+}
+
+/// Shows `rect` (clipped) of the framebuffer, which a process has drawn into directly.
+pub fn flush(rect: Rect) -> Result<(), &'static str> {
+    let mut gpu = GPU.lock().ok_or("no display")?;
     WAITER.arm();
     let deadline = deadline_ms(TIMEOUT_MS);
     gpu.flush(rect, &mut || WAITER.step(deadline))

@@ -2,8 +2,8 @@
 //! refuses ranges that overlap RAM or an earlier claim. This is what makes `MmioRegion`'s
 //! "exclusive" contract hold.
 //!
-//! The kernel uses an identity map, so the returned region's addresses are physical both
-//! before and after the MMU is enabled. Claims made before `mm::enable` are mapped as
+//! Register regions are described by physical address; `mmio` adds the kernel's linear-map
+//! offset on every access, so the same region works with the early tables and with the real ones. Claims made before `mm::enable` are mapped as
 //! Device memory when the tables are built; later claims are mapped here, on demand.
 
 use mmio::MmioRegion;
@@ -110,8 +110,8 @@ pub fn claim_mmio(base: u64, size: u64) -> Result<MmioRegion, ClaimError> {
         });
         return Err(ClaimError::MapFailed);
     }
-    // SAFETY: the range is accessible at this address (MMU off, or identity-mapped as Device
-    // memory just above); it is not RAM the kernel knows about, and the registry has recorded
+    // SAFETY: the range is accessible at this physical address through the linear map (early
+    // device block, or mapped as Device memory just above); it is not RAM the kernel knows about, and the registry has recorded
     // it as owned by this region alone, so no other MmioRegion covers any byte of it.
     Ok(unsafe { MmioRegion::new(r.start as usize, size as usize) })
 }

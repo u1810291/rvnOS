@@ -14,7 +14,7 @@ fn main() {
     let root = dir.parent().unwrap();
     let user = root.join("user");
     let target_dir = root.join("target/user");
-    let target = "aarch64-unknown-none-softfloat";
+    let target = "aarch64-unknown-none"; // hard-float: EL0 may use FP/SIMD
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let status = Command::new(cargo)
         .current_dir(&user) // so cargo finds the repository's .cargo/config.toml

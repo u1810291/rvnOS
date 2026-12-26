@@ -39,11 +39,26 @@ const SCTLR_C: u64 = 1 << 2;
 const SCTLR_I: u64 = 1 << 12;
 const SCTLR_WXN: u64 = 1 << 19;
 
+/// Offset of the kernel's linear map: virtual address = physical address + `PHYS_OFFSET`.
+pub const PHYS_OFFSET: u64 = mmio::PHYS_OFFSET as u64;
+
+/// Virtual address at which the kernel reaches physical address `pa`.
+pub const fn phys_to_virt(pa: u64) -> u64 {
+    pa + PHYS_OFFSET
+}
+
+/// Physical address behind a linear-map virtual address.
+pub const fn virt_to_phys(va: u64) -> u64 {
+    va - PHYS_OFFSET
+}
+
 unsafe extern "C" {
     static __image_start: u8;
     static __rodata_start: u8;
     static __data_start: u8;
     static __image_end: u8;
+    /// Early translation tables (entry.s): the all-zero level 0 sits 12 KiB in.
+    static kcore_early_pt: u8;
 }
 
 struct ImageLayout {
@@ -54,10 +69,10 @@ struct ImageLayout {
 }
 
 fn image_layout() -> ImageLayout {
-    let start = &raw const __image_start as u64;
-    let rodata = &raw const __rodata_start as u64;
-    let data = &raw const __data_start as u64;
-    let end = &raw const __image_end as u64;
+    let start = virt_to_phys(&raw const __image_start as u64);
+    let rodata = virt_to_phys(&raw const __rodata_start as u64);
+    let data = virt_to_phys(&raw const __data_start as u64);
+    let end = virt_to_phys(&raw const __image_end as u64);
     ImageLayout {
         whole: PhysRange { start, end },
         text: PhysRange { start, end: rodata },
@@ -95,17 +110,18 @@ impl<A: FnMut() -> Option<u64>> TableMemory for PhysTables<A> {
         assert!(index < ENTRIES && table.is_multiple_of(PAGE_SIZE));
         // SAFETY: `table` is a table frame owned by the translation tables (from `alloc` or a
         // descriptor written by `mm::paging`), accessible at its physical address.
-        unsafe { ptr::read_volatile((table as *const u64).add(index)) }
+        unsafe { ptr::read_volatile((phys_to_virt(table) as *const u64).add(index)) }
     }
 
     fn write(&mut self, table: u64, index: usize, value: u64) {
         assert!(index < ENTRIES && table.is_multiple_of(PAGE_SIZE));
         // SAFETY: as in `read`; nothing else holds references into table frames.
-        unsafe { ptr::write_volatile((table as *mut u64).add(index), value) }
+        unsafe { ptr::write_volatile((phys_to_virt(table) as *mut u64).add(index), value) }
     }
 }
 
-fn map_identity<M: TableMemory>(
+/// Maps physical range `r` at its linear-map address (`phys_to_virt`).
+fn map_linear<M: TableMemory>(
     mem: &mut M,
     root: u64,
     r: PhysRange,
@@ -114,11 +130,7 @@ fn map_identity<M: TableMemory>(
     if r.is_empty() {
         return Ok(0);
     }
-    if r.end > USER_BASE {
-        // Every address space shares only level-0 entry 0 with the kernel.
-        return Err("kernel mapping above 512 GiB would collide with user space");
-    }
-    paging::map(mem, root, r.start, r.start, r.len(), attrs).map_err(|e| match e {
+    paging::map(mem, root, phys_to_virt(r.start), r.start, r.len(), attrs).map_err(|e| match e {
         MapError::Unaligned => "page map: unaligned range",
         MapError::OutOfRange => "page map: address beyond 48 bits",
         MapError::WritableAndExecutable => "page map: W^X violation",
@@ -158,8 +170,10 @@ pub struct Report {
     pub heap_bytes: u64,
 }
 
+/// Whether the kernel's real tables are installed (the MMU itself is on from the first
+/// instructions, with the early 1 GiB blocks; see `entry.s`).
 pub fn is_enabled() -> bool {
-    read_sysreg!("sctlr_el1") & SCTLR_M != 0
+    ROOT.with(|r| r.is_some())
 }
 
 /// Builds the kernel's address space from `plan` and enables the MMU, frames and heap.
@@ -204,19 +218,19 @@ pub fn enable(plan: &Plan) -> Result<Report, &'static str> {
     let root = paging::new_root(&mut tables).map_err(|_| "page map: no root table")?;
     let image = image_layout();
     let mut mapped = 0;
-    mapped += map_identity(&mut tables, root, image.text, Attributes::KERNEL_TEXT)?;
-    mapped += map_identity(&mut tables, root, image.rodata, Attributes::KERNEL_RODATA)?;
-    mapped += map_identity(&mut tables, root, image.data, Attributes::KERNEL_DATA)?;
+    mapped += map_linear(&mut tables, root, image.text, Attributes::KERNEL_TEXT)?;
+    mapped += map_linear(&mut tables, root, image.rodata, Attributes::KERNEL_RODATA)?;
+    mapped += map_linear(&mut tables, root, image.data, Attributes::KERNEL_DATA)?;
     let mut ram: RangeSet<{ mm::plan::MAX_RANGES }> = plan.map;
     ram.remove(image.whole)
         .map_err(|_| "memory map: too many ranges")?;
     for r in ram.as_slice() {
-        mapped += map_identity(&mut tables, root, *r, Attributes::KERNEL_DATA)?;
+        mapped += map_linear(&mut tables, root, *r, Attributes::KERNEL_DATA)?;
     }
     let mut device_result = Ok(0);
     crate::resources::for_each_claim(|r| {
         if device_result.is_ok() {
-            device_result = map_identity(
+            device_result = map_linear(
                 &mut tables,
                 root,
                 r.align_outward(PAGE_SIZE),
@@ -237,7 +251,7 @@ pub fn enable(plan: &Plan) -> Result<Report, &'static str> {
     invalidate_dcache(consumed);
     // SAFETY: the tables identity-map the running code, its stack and data with the right
     // permissions, MAIR/TCR match the descriptor format, and the D-cache was invalidated.
-    unsafe { enable_mmu(root, pa_range) };
+    unsafe { enable_mmu(root) };
     let mmu_on_at = crate::timer::counter();
     crate::sync::enable_atomics();
     ROOT.with(|r| *r = Some(root));
@@ -263,8 +277,9 @@ fn dcache_line() -> u64 {
 
 fn invalidate_dcache(r: PhysRange) {
     let line = dcache_line();
-    let mut addr = r.start & !(line - 1);
-    while addr < r.end {
+    let mut addr = phys_to_virt(r.start) & !(line - 1);
+    let end = phys_to_virt(r.end);
+    while addr < end {
         // SAFETY: invalidating lines of memory the kernel owns and has written uncached.
         unsafe { asm!("dc ivac, {}", in(reg) addr, options(nostack, preserves_flags)) };
         addr += line;
@@ -277,8 +292,8 @@ fn invalidate_dcache(r: PhysRange) {
 /// device reading with caches off sees the current contents.
 pub(crate) fn clean_dcache(pa: u64, len: u64) {
     let line = dcache_line();
-    let mut addr = pa & !(line - 1);
-    while addr < pa + len {
+    let mut addr = phys_to_virt(pa) & !(line - 1);
+    while addr < phys_to_virt(pa) + len {
         // SAFETY: cleaning (write-back) lines of memory the kernel owns has no other effect.
         unsafe { asm!("dc cvac, {}", in(reg) addr, options(nostack, preserves_flags)) };
         addr += line;
@@ -287,20 +302,15 @@ pub(crate) fn clean_dcache(pa: u64, len: u64) {
     unsafe { asm!("dsb ish", options(nostack, preserves_flags)) };
 }
 
+/// Switches the kernel's mappings (TTBR1) from the early 1 GiB blocks to `root` and turns on
+/// the data cache and write-xor-execute enforcement.
+///
 /// # Safety
-/// `root` must identity-map everything the CPU touches across this call.
-unsafe fn enable_mmu(root: u64, ips: u64) {
-    let tcr = 16                // T0SZ: 48-bit VA
-        | (1 << 8)              // IRGN0: walks Write-Back Write-Allocate
-        | (1 << 10)             // ORGN0: same
-        | (3 << 12)             // SH0: inner shareable
-        | (16 << 16)            // T1SZ (TTBR1 unused but kept valid)
-        | (1 << 23)             // EPD1: no TTBR1 walks
-        | (2 << 30)             // TG1: 4 KiB
-        | (ips << 32); // IPS
-    write_sysreg!("mair_el1", paging::MAIR_VALUE);
-    write_sysreg!("tcr_el1", tcr);
-    write_sysreg!("ttbr0_el1", root);
+/// `root` must map everything the CPU touches across this call (the running code, stack and
+/// data) at the same virtual addresses as the early tables, and the data cache must have been
+/// invalidated for memory written with it off. TCR_EL1 and MAIR_EL1 were set by entry.s.
+unsafe fn enable_mmu(root: u64) {
+    write_sysreg!("ttbr1_el1", root);
     // SAFETY: barriers and local TLB invalidation only.
     unsafe {
         asm!(
@@ -327,7 +337,7 @@ fn init_frames(plan: &Plan, consumed: PhysRange) -> Result<(usize, usize), &'sta
             // memory released below, so this slice is its only owner from now on.
             let words = unsafe {
                 core::slice::from_raw_parts_mut(
-                    zone.storage.start as *mut u64,
+                    phys_to_virt(zone.storage.start) as *mut u64,
                     bitmap::words_for(zone.pages),
                 )
             };
@@ -407,14 +417,20 @@ impl OwnedFrames {
         // SAFETY: the frames are mapped RW normal memory (usable ⊆ mapped RAM) and owned
         // exclusively by `self` until drop; any byte value is a valid u8.
         unsafe {
-            core::slice::from_raw_parts(self.pa as *const u8, self.pages * PAGE_SIZE as usize)
+            core::slice::from_raw_parts(
+                phys_to_virt(self.pa) as *const u8,
+                self.pages * PAGE_SIZE as usize,
+            )
         }
     }
 
     pub fn as_bytes_mut(&mut self) -> &mut [u8] {
         // SAFETY: as in `as_bytes`, and `&mut self` makes the access unique.
         unsafe {
-            core::slice::from_raw_parts_mut(self.pa as *mut u8, self.pages * PAGE_SIZE as usize)
+            core::slice::from_raw_parts_mut(
+                phys_to_virt(self.pa) as *mut u8,
+                self.pages * PAGE_SIZE as usize,
+            )
         }
     }
 }
@@ -454,8 +470,8 @@ fn init_heap() -> Result<u64, &'static str> {
     let meta = alloc_pages_raw(meta_pages, 1).ok_or("no RAM for heap metadata")?;
     // SAFETY: freshly allocated, mapped RW frames that are never freed: this slice is their
     // only owner.
-    let storage = unsafe { core::slice::from_raw_parts_mut(meta as *mut u64, words) };
-    HEAP.with(|h| *h = Some(Heap::new(base, storage, units)));
+    let storage = unsafe { core::slice::from_raw_parts_mut(phys_to_virt(meta) as *mut u64, words) };
+    HEAP.with(|h| *h = Some(Heap::new(phys_to_virt(base), storage, units)));
     Ok(size)
 }
 
@@ -496,7 +512,7 @@ pub(crate) fn map_device(r: PhysRange) -> Result<(), &'static str> {
             alloc: || alloc_pages_raw(1, 1),
             allocated: 0,
         };
-        map_identity(
+        map_linear(
             &mut tables,
             root,
             r.align_outward(PAGE_SIZE),
@@ -549,15 +565,16 @@ pub fn probe_unmapped(va: u64) -> Result<(), &'static str> {
 
 // ---- User address spaces (K6) ----
 
-/// User mappings live in `USER_BASE..USER_TOP`: level-0 entry 1 (512 GiB). The kernel's
-/// identity map lives entirely in level-0 entry 0 (all RAM and MMIO below 512 GiB on QEMU
-/// virt and GS101), which every address space shares, EL1-only.
+/// User mappings live in `USER_BASE..USER_TOP`: level-0 entry 1 (512 GiB) of TTBR0. The
+/// kernel lives in TTBR1 (the linear map at `PHYS_OFFSET`), so a user table maps nothing of
+/// it.
 pub const USER_BASE: u64 = 0x0000_0080_0000_0000;
 pub const USER_TOP: u64 = 0x0000_0100_0000_0000;
 
-/// TTBR0 value of the kernel-only address space (ASID 0).
+/// TTBR0 value of the kernel-only address space (ASID 0): an all-zero level 0, so nothing
+/// below 2^48 is mapped. Kernel threads run on it; the kernel itself lives in TTBR1.
 pub fn kernel_ttbr0() -> u64 {
-    ROOT.with(|r| r.unwrap_or(0))
+    virt_to_phys(&raw const kcore_early_pt as u64) + 3 * PAGE_SIZE
 }
 
 /// ASIDs 1..=255 (8-bit ASIDs, TCR_EL1.AS = 0); 0 is the kernel's.
@@ -581,8 +598,8 @@ struct UserFrames {
     pages: alloc::vec::Vec<u64>,
 }
 
-/// A user address space: a root table sharing the kernel's level-0 entry, plus private
-/// tables and zero-filled pages for `USER_BASE..USER_TOP`, all freed on drop.
+/// A user address space: a private root table plus private tables and zero-filled pages for
+/// `USER_BASE..USER_TOP`, all freed on drop. It contains no kernel mapping.
 pub struct AddressSpace {
     root: u64,
     asid: u16,
@@ -597,24 +614,18 @@ impl core::fmt::Debug for AddressSpace {
 
 fn zero_frame(pa: u64) {
     // SAFETY: `pa` is a frame just taken from the allocator, mapped RW and owned by the caller.
-    unsafe { core::ptr::write_bytes(pa as *mut u8, 0, PAGE_SIZE as usize) };
+    unsafe { core::ptr::write_bytes(phys_to_virt(pa) as *mut u8, 0, PAGE_SIZE as usize) };
 }
 
 impl AddressSpace {
     pub fn new() -> Option<alloc::sync::Arc<Self>> {
-        let kroot = ROOT.with(|r| *r)?;
+        ROOT.with(|r| *r)?; // the kernel's tables exist (MMU enabled)
         let asid = alloc_asid()?;
         let Some(root) = alloc_pages_raw(1, 1) else {
             free_asid(asid);
             return None;
         };
         zero_frame(root);
-        let mut tables = PhysTables {
-            alloc: || None,
-            allocated: 0,
-        };
-        let kernel_l0 = tables.read(kroot, 0);
-        tables.write(root, 0, kernel_l0);
         Some(alloc::sync::Arc::new(Self {
             root,
             asid,
@@ -685,6 +696,46 @@ impl AddressSpace {
         Ok(())
     }
 
+    /// Maps `pages` existing frames starting at physical address `pa` at `va`. The frames stay
+    /// owned by whoever allocated them and are not freed with this address space, so they
+    /// must outlive it (the display's framebuffer does). `pa` must be RAM the caller owns.
+    pub fn map_shared(
+        &self,
+        va: u64,
+        pa: u64,
+        pages: usize,
+        attrs: Attributes,
+    ) -> Result<(), &'static str> {
+        let len = (pages as u64)
+            .checked_mul(PAGE_SIZE)
+            .ok_or("mapping too large")?;
+        if !attrs.user
+            || !(va | pa).is_multiple_of(PAGE_SIZE)
+            || va < USER_BASE
+            || va.checked_add(len).is_none_or(|e| e > USER_TOP)
+        {
+            return Err("not a page-aligned user range with user attributes");
+        }
+        let mut new_tables = alloc::vec::Vec::new();
+        let result = {
+            let mut tables = PhysTables {
+                alloc: || {
+                    let t = alloc_pages_raw(1, 1)?;
+                    new_tables.push(t);
+                    Some(t)
+                },
+                allocated: 0,
+            };
+            paging::map(&mut tables, self.root, va, pa, len, attrs)
+        };
+        self.frames
+            .with(|f| f.tables.extend_from_slice(&new_tables));
+        result.map_err(|_| "user mapping conflicts or out of page tables")?;
+        // SAFETY: barrier only.
+        unsafe { asm!("dsb ishst", options(nostack, preserves_flags)) };
+        Ok(())
+    }
+
     /// Physical address and attributes of user address `va`, if mapped for EL0.
     pub fn translate(&self, va: u64) -> Option<(u64, Attributes)> {
         if !(USER_BASE..USER_TOP).contains(&va) {
@@ -710,10 +761,30 @@ impl AddressSpace {
             let n = in_page.min(bytes.len() - done);
             // SAFETY: `pa..pa + n` lies in one user page owned by this address space and
             // identity-mapped RW for the kernel; `bytes[done..done + n]` is in bounds.
-            unsafe { core::ptr::copy_nonoverlapping(bytes[done..].as_ptr(), pa as *mut u8, n) };
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    bytes[done..].as_ptr(),
+                    phys_to_virt(pa) as *mut u8,
+                    n,
+                )
+            };
             done += n;
         }
         Ok(())
+    }
+
+    /// Number of level-0 entries of this address space's root that are not the user range's.
+    /// Zero means the table maps nothing but user memory (in particular, nothing of the
+    /// kernel, which lives in TTBR1).
+    pub fn entries_outside_user(&self) -> usize {
+        let tables = PhysTables {
+            alloc: || None,
+            allocated: 0,
+        };
+        let user_index = ((USER_BASE >> 39) & 0x1ff) as usize;
+        (0..ENTRIES)
+            .filter(|&i| i != user_index && tables.read(self.root, i) != 0)
+            .count()
     }
 
     /// Pages currently mapped (for tests and accounting).

@@ -3,7 +3,8 @@
 //! The boot CPU allocates a stack and a one-page [`SecondaryBoot`] record holding its own
 //! MMU configuration, cleans the record to the point of coherency (the new CPU reads it with
 //! caches off), and calls CPU_ON with `kcore_secondary_entry` (entry.s) as the entry point.
-//! The secondary drops from EL2 if needed, turns on the MMU with the shared identity map,
+//! The secondary drops from EL2 if needed, turns on the MMU with the boot CPU's kernel tables (TTBR1) and the early identity map
+//! of the image's GiB (only to reach the high half),
 //! sets its stack and TPIDR_EL1, and calls the kernel's `kernel_secondary_main(cpu)`.
 
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -18,7 +19,7 @@ const STACK_PAGES: usize = 16;
 #[repr(C)]
 struct SecondaryBoot {
     stack_top: u64, // 0
-    ttbr0: u64,     // 8
+    ttbr1: u64,     // 8
     tcr: u64,       // 16
     mair: u64,      // 24
     sctlr: u64,     // 32
@@ -76,8 +77,8 @@ pub fn start_cpu(
     let stack = crate::mm::alloc_frames(STACK_PAGES, 1).ok_or(StartError::NoMemory)?;
     let mut record = crate::mm::alloc_frames(1, 1).ok_or(StartError::NoMemory)?;
     let boot = SecondaryBoot {
-        stack_top: stack.phys() + (STACK_PAGES as u64) * mm::PAGE_SIZE,
-        ttbr0: read_sysreg!("ttbr0_el1"),
+        stack_top: crate::mm::phys_to_virt(stack.phys()) + (STACK_PAGES as u64) * mm::PAGE_SIZE,
+        ttbr1: read_sysreg!("ttbr1_el1"),
         tcr: read_sysreg!("tcr_el1"),
         mair: read_sysreg!("mair_el1"),
         sctlr: read_sysreg!("sctlr_el1"),
@@ -85,7 +86,7 @@ pub fn start_cpu(
     };
     let fields = [
         boot.stack_top,
-        boot.ttbr0,
+        boot.ttbr1,
         boot.tcr,
         boot.mair,
         boot.sctlr,
@@ -102,7 +103,7 @@ pub fn start_cpu(
     }
     crate::mm::clean_dcache(record.phys(), core::mem::size_of::<SecondaryBoot>() as u64);
 
-    let entry = kcore_secondary_entry as *const () as usize as u64;
+    let entry = crate::mm::virt_to_phys(kcore_secondary_entry as *const () as usize as u64);
     let status = psci::cpu_on(conduit, mpidr, entry, record.phys());
     if status != 0 {
         return Err(StartError::Psci(status)); // frames freed on drop: the CPU never started

@@ -157,12 +157,13 @@ fn mmu_tests(r: &mut Results, console: Option<u64>) {
 
     let text_pa = kcore::mm::translate(text);
     r.check(
-        "mmu-identity",
+        "mmu-linear-map",
         kcore::mm::is_enabled()
-            && text_pa == Some(text)
-            && kcore::mm::translate(stack) == Some(stack),
+            && text >= mm::paging::UPPER_BASE
+            && text_pa == Some(kcore::mm::virt_to_phys(text))
+            && kcore::mm::translate(stack) == Some(kcore::mm::virt_to_phys(stack)),
         format_args!(
-            "MMU {}, text {text:#x} -> {text_pa:x?}",
+            "MMU {}, kernel at the high half: text {text:#x} -> {text_pa:x?}",
             if kcore::mm::is_enabled() { "on" } else { "off" }
         ),
     );
@@ -175,7 +176,7 @@ fn mmu_tests(r: &mut Results, console: Option<u64>) {
         !text_w && data_w && stack_w,
         format_args!("text writable {text_w}, data writable {data_w}, stack writable {stack_w}"),
     );
-    let device = console.map(|c| kcore::mm::translate(c) == Some(c));
+    let device = console.map(|c| kcore::mm::translate(kcore::mm::phys_to_virt(c)) == Some(c));
     r.check(
         "mmio-mapped",
         device == Some(true),
@@ -364,8 +365,10 @@ fn percpu_checks() -> u64 {
         fail |= 1 << 1;
     }
     let text = percpu_checks as fn() -> u64 as usize as u64;
-    if kcore::mm::translate(text) != Some(text) || kcore::mm::is_writable(text) {
-        fail |= 1 << 2; // identity map / W^X as seen by this CPU's MMU
+    if kcore::mm::translate(text) != Some(kcore::mm::virt_to_phys(text))
+        || kcore::mm::is_writable(text)
+    {
+        fail |= 1 << 2; // linear map / W^X as seen by this CPU's MMU
     }
     let before = BRK_HITS.load(Ordering::Relaxed);
     kcore::cpu::selftest_breakpoint();
@@ -755,6 +758,11 @@ const ISOLATION: u64 = 4;
 const SPIN: u64 = 5;
 const PRIVILEGED_INSTRUCTION: u64 = 6;
 const SLEEP: u64 = 7;
+const FP_STATE: u64 = 9;
+const PAN: u64 = 10;
+const FB_HOLD: u64 = 11;
+const FB_CONTEND: u64 = 12;
+const FB_MARKER: u32 = 0x0012_3456; // keep in sync with user/init
 
 fn run_user(name: &'static str, cpu: usize, mode: u64, aux: u64) -> Option<Status> {
     let pid = process::spawn(name, process::INIT_ELF, cpu, mode, aux).ok()?;
@@ -793,6 +801,88 @@ fn user_tests(r: &mut Results) {
         sa == Some(Status::Exited(0)) && sb == Some(Status::Exited(0)),
         format_args!(
             "two processes, same virtual address, 200 yields each on cpu{other}: {sa:?} / {sb:?}"
+        ),
+    );
+
+    // FP/SIMD state is per thread (K9): two processes load different values into all 32
+    // vector registers and FPCR, yield to each other 200 times and check nothing changed.
+    let a = process::spawn("fp-a", process::INIT_ELF, other, FP_STATE, 0).ok();
+    let b = process::spawn("fp-b", process::INIT_ELF, other, FP_STATE, 0).ok();
+    let (sa, sb) = (
+        a.and_then(|p| process::wait(p, 5000)),
+        b.and_then(|p| process::wait(p, 5000)),
+    );
+    r.check(
+        "user-fp-state",
+        sa == Some(Status::Exited(0)) && sb == Some(Status::Exited(0)),
+        format_args!(
+            "q0-q31 and FPCR kept across 200 yields between two processes: {sa:?} / {sb:?}"
+        ),
+    );
+
+    // PAN (K9): an ordinary privileged load from a user page must fault; the same load from
+    // kernel memory must not (control: the probe really reads).
+    if kcore::cpu::has_pan() {
+        process::PAN_PROBE_ENABLED.store(true, core::sync::atomic::Ordering::Relaxed);
+        let kernel_addr = run_user as *const () as usize as u64;
+        let s = run_user("pan", other, PAN, kernel_addr);
+        process::PAN_PROBE_ENABLED.store(false, core::sync::atomic::Ordering::Relaxed);
+        r.check(
+            "user-pan",
+            s == Some(Status::Exited(0)) && kcore::cpu::pan_active(),
+            format_args!(
+                "privileged read of a user page faults, of kernel memory succeeds: {s:?}; PAN set on this CPU: {}",
+                kcore::cpu::pan_active()
+            ),
+        );
+    } else {
+        r.skip("user-pan", "CPU has no FEAT_PAN");
+    }
+
+    // Compositor (K9): one process owns the mapped framebuffer, draws into it directly and
+    // flushes; a second process is refused; the kernel sees the first one's pixel; the
+    // framebuffer is free again after the owner exits.
+    if crate::display::size().is_some() {
+        let owner = process::spawn("compositor", process::INIT_ELF, other, FB_HOLD, 0).ok();
+        for _ in 0..200 {
+            if process::framebuffer_owner().is_some() {
+                break;
+            }
+            sched::sleep_ms(10);
+        }
+        let owned = owner.is_some() && process::framebuffer_owner() == owner;
+        let contender = run_user("contender", other, FB_CONTEND, 0);
+        let hold = owner.and_then(|p| process::wait(p, 5000));
+        let marker = crate::display::pixel(3, 2);
+        let freed = process::framebuffer_owner().is_none();
+        let again = run_user("compositor2", other, FB_HOLD, 0);
+        r.check(
+            "user-compositor",
+            owned
+                && contender == Some(Status::Exited(0))
+                && hold == Some(Status::Exited(0))
+                && marker == Some(FB_MARKER)
+                && freed
+                && again == Some(Status::Exited(0)),
+            format_args!(
+                "owner holds the mapped framebuffer {owned}; second process refused {contender:?}; pixel drawn by user space {marker:x?}; released on exit {freed}; next owner {again:?}"
+            ),
+        );
+    } else {
+        r.skip("user-compositor", "no display");
+    }
+
+    // K9: a user address space contains nothing of the kernel. Its root has no entry outside
+    // the user range, and a user load from the kernel's own physical address (which the old
+    // identity map made reachable at EL1) takes a translation fault in that space.
+    let outside = kcore::mm::AddressSpace::new().map(|a| a.entries_outside_user());
+    let kernel_pa = kcore::mm::virt_to_phys(user_tests as *const () as usize as u64);
+    let s = run_user("fault-kernel-pa", other, FAULT_UNMAPPED, kernel_pa);
+    r.check(
+        "user-no-kernel-map",
+        outside == Some(0) && matches!(s, Some(Status::Killed { class: 36, .. })),
+        format_args!(
+            "user root entries outside the user range: {outside:?}; load from kernel PA {kernel_pa:#x}: {s:?}"
         ),
     );
 

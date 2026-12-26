@@ -28,6 +28,12 @@ pub struct DmaBuffer {
 }
 
 impl DmaBuffer {
+    /// Physical address of the first byte (what a process mapping this buffer needs; devices
+    /// behind an IOMMU use an IOVA instead, see `bus_address` of the wrapping type).
+    pub fn phys(&self) -> u64 {
+        self.frames.phys()
+    }
+
     /// `None` before the MMU is on or when no contiguous run of frames is free.
     pub fn new(size: usize) -> Option<Self> {
         Self::new_aligned(size, ::mm::PAGE_SIZE as usize)
@@ -50,7 +56,7 @@ impl DmaBuffer {
     #[track_caller]
     fn ptr(&self, offset: usize, len: usize, align: usize) -> *mut u8 {
         check_range(self.size, offset, len, align);
-        (self.frames.phys() as usize + offset) as *mut u8
+        (crate::mm::phys_to_virt(self.frames.phys()) as usize + offset) as *mut u8
     }
 }
 
@@ -68,7 +74,7 @@ impl DmaAllocator for FrameDma {
 }
 
 // SAFETY (for every access below): `ptr` checked that the range lies inside this buffer's
-// frames and is aligned for the access width. The frames are identity-mapped RW Normal
+// frames and is aligned for the access width. The frames are RW Normal, reached through the linear map,
 // memory owned by `self` until drop. Fixed-width accesses are volatile because the device
 // may write the same bytes concurrently; byte copies are used only on ranges the driver
 // protocol keeps away from the device at that moment.

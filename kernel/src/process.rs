@@ -46,7 +46,20 @@ pub mod sys {
     pub const DISPLAY_INFO: u64 = 6;
     /// fill_rect(x | y << 32, width | height << 32, 0x00RRGGBB): fills and shows a rectangle.
     pub const FILL_RECT: u64 = 7;
+    /// fb_map(va): maps the framebuffer read-write at page-aligned user address `va` and makes
+    /// the caller the compositor. Returns the row stride in bytes; `EBUSY` if another process
+    /// owns the framebuffer, `ENODEV` without a display. Pixels are 0x00RRGGBB little-endian
+    /// u32s, `width * 4` bytes per row (see display_info). Released when the process ends.
+    pub const FB_MAP: u64 = 8;
+    /// fb_flush(x | y << 32, width | height << 32): shows that rectangle of the framebuffer
+    /// (compositor only).
+    pub const FB_FLUSH: u64 = 9;
+    /// pan_probe(addr): self-test only (refused unless the self-test enabled it). Makes the
+    /// kernel read `addr` with an ordinary load; returns 1 if that faulted (PAN working), 0
+    /// if it succeeded.
+    pub const PAN_PROBE: u64 = 0x100;
     pub const EIO: i64 = -5;
+    pub const EBUSY: i64 = -16;
     pub const EFAULT: i64 = -14;
     pub const ENODEV: i64 = -19;
     pub const EINVAL: i64 = -22;
@@ -56,6 +69,8 @@ pub mod sys {
 /// Events copied out per `read_input` call at most.
 const MAX_INPUT_EVENTS: usize = 32;
 const INPUT_EVENT_SIZE: usize = 16;
+/// Set by the self-test around the PAN check; the probe syscall is refused otherwise.
+pub static PAN_PROBE_ENABLED: AtomicBool = AtomicBool::new(false);
 static FIRST_USER: AtomicBool = AtomicBool::new(true);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,6 +228,7 @@ fn current_pid() -> Option<Pid> {
 /// Records the final status of the current process and ends its thread.
 fn finish(status: Status) -> ! {
     if let Some(pid) = current_pid() {
+        release_framebuffer(pid);
         let name = PROCS.with(|p| {
             p.get_mut(&pid).map(|proc_| {
                 proc_.status = status;
@@ -254,6 +270,11 @@ fn syscall(frame: &mut TrapFrame) {
             (u64::from(w) << 32 | u64::from(h)) as i64
         }),
         sys::FILL_RECT => fill_rect(a0, a1, a2),
+        sys::FB_MAP => fb_map(a0),
+        sys::FB_FLUSH => fb_flush(a0, a1),
+        sys::PAN_PROBE if PAN_PROBE_ENABLED.load(Ordering::Relaxed) => {
+            i64::from(kcore::user::privileged_read_faults(a0))
+        }
         _ => sys::ENOSYS,
     };
     frame.x[0] = result as u64;
@@ -311,7 +332,68 @@ fn read_input(buf: u64, max: u64) -> i64 {
     }
 }
 
+/// Process that owns the framebuffer (0: none).
+static FB_OWNER: AtomicU64 = AtomicU64::new(0);
+
+/// The compositor, if any.
+pub fn framebuffer_owner() -> Option<Pid> {
+    Some(FB_OWNER.load(Ordering::Acquire)).filter(|&p| p != 0)
+}
+
+fn release_framebuffer(pid: Pid) {
+    let _ = FB_OWNER.compare_exchange(pid, 0, Ordering::AcqRel, Ordering::Relaxed);
+}
+
+fn fb_map(va: u64) -> i64 {
+    let Some(pid) = current_pid() else {
+        return sys::EINVAL;
+    };
+    let Some(fb) = crate::display::framebuffer() else {
+        return sys::ENODEV;
+    };
+    if FB_OWNER
+        .compare_exchange(0, pid, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return sys::EBUSY;
+    }
+    let pages = fb.bytes.div_ceil(mm::PAGE_SIZE as usize);
+    let mapped = kcore::thread::current()
+        .and_then(|t| t.address_space().cloned())
+        .is_some_and(|a| {
+            a.map_shared(va, fb.phys, pages, Attributes::USER_DATA)
+                .is_ok()
+        });
+    if !mapped {
+        release_framebuffer(pid);
+        return sys::EINVAL;
+    }
+    i64::from(fb.stride())
+}
+
+fn fb_flush(xy: u64, size: u64) -> i64 {
+    if current_pid() != framebuffer_owner() {
+        return sys::EBUSY;
+    }
+    let rect = crate::display::Rect::new(
+        xy as u32,
+        (xy >> 32) as u32,
+        size as u32,
+        (size >> 32) as u32,
+    );
+    match crate::display::flush(rect) {
+        Ok(()) => {
+            crate::input::frame_presented();
+            0
+        }
+        Err(_) => sys::EIO,
+    }
+}
+
 fn fill_rect(xy: u64, size: u64, color: u64) -> i64 {
+    if framebuffer_owner().is_some() {
+        return sys::EBUSY; // the compositor draws the screen
+    }
     let rect = crate::display::Rect::new(
         xy as u32,
         (xy >> 32) as u32,

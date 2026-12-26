@@ -6,8 +6,8 @@
 //! interface, PSCI calls), boot-time synchronisation cells, and issuing [`mmio::MmioRegion`]
 //! capabilities so that no two drivers own the same registers.
 //!
-//! Execution model (milestone K4): the boot CPU runs alone with the MMU off until
-//! `mm::enable` (identity map, caches on, atomics legal); then `smp::start_cpu` brings up the
+//! Execution model (milestone K4): the boot CPU runs alone, on the early 1 GiB-block
+//! tables with caches off, until `mm::enable` (linear map in TTBR1, caches on, atomics legal); then `smp::start_cpu` brings up the
 //! secondaries through PSCI. `sync` documents the two locking phases.
 
 #![no_std]
@@ -58,3 +58,4 @@ core::arch::global_asm!(include_str!("entry.s"));
 core::arch::global_asm!(include_str!("vectors.s"));
 core::arch::global_asm!(include_str!("switch.s"));
 core::arch::global_asm!(include_str!("user.s"));
+core::arch::global_asm!(include_str!("fp.s"));
