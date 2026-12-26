@@ -333,6 +333,25 @@ pub fn exit() -> ! {
     panic!("sched: exited thread was scheduled again");
 }
 
+/// Where a thread's kernel stack is: lowest and one-past-highest address, and the unmapped guard
+/// range below it (`None` with `kstack=linear`).
+#[derive(Debug, Clone, Copy)]
+pub struct StackInfo {
+    pub bottom: u64,
+    pub top: u64,
+    pub guard: Option<(u64, u64)>,
+}
+
+pub fn stack_info(tid: Tid) -> Option<StackInfo> {
+    let ctx = CONTEXTS.with(|c| c.get(&tid).cloned())?;
+    let stack = ctx.stack()?;
+    Some(StackInfo {
+        bottom: stack.bottom(),
+        top: stack.top(),
+        guard: stack.guard(),
+    })
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ThreadInfo {
     pub tid: Tid,
