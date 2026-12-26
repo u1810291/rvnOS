@@ -1,0 +1,9 @@
+[package]
+name = "benchcore"
+description = "Benchmark workloads and result format shared by the kernel's user program and the Linux comparison program, so both run identical code"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
