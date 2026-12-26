@@ -1,0 +1,22 @@
+# The Linux side of the kernel comparison (docs/kernel/BENCHMARKS.md): the same scenarios as
+# kernel/src/bench.rs and user/init, as one static program run as /init in a Linux guest.
+# Its own workspace (not part of the kernel build); built for aarch64-unknown-linux-musl.
+[package]
+name = "linux-bench"
+description = "Benchmark scenarios for the Linux side of the kernel comparison"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+benchcore = { path = "../../crates/benchcore" }
+
+# Same optimisation settings as the user workspace (user/Cargo.toml), so both sides run code
+# compiled the same way.
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
