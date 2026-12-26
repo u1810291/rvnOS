@@ -19,6 +19,7 @@ pub mod sys {
     pub const FILL_RECT: u64 = 7;
     pub const FB_MAP: u64 = 8;
     pub const FB_FLUSH: u64 = 9;
+    pub const CLOCK: u64 = 10;
     pub const PAN_PROBE: u64 = 0x100;
 
     pub const EIO: i64 = -5;
@@ -90,6 +91,16 @@ pub mod sys {
         syscall(SLEEP_MS, ms, 0, 0);
     }
 
+    /// The virtual counter, in ticks of `clock_frequency`.
+    pub fn clock_ticks() -> u64 {
+        syscall(CLOCK, 0, 0, 0) as u64
+    }
+
+    /// Frequency of `clock_ticks`, in Hz.
+    pub fn clock_frequency() -> u64 {
+        syscall(CLOCK, 1, 0, 0) as u64
+    }
+
     pub fn getpid() -> u64 {
         syscall(GETPID, 0, 0, 0) as u64
     }
@@ -149,7 +160,11 @@ pub struct Console;
 
 impl fmt::Write for Console {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        if sys::write(s.as_bytes()) < 0 { Err(fmt::Error) } else { Ok(()) }
+        if sys::write(s.as_bytes()) < 0 {
+            Err(fmt::Error)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -195,12 +210,19 @@ pub mod fb {
 
         /// Fills a rectangle (clipped to the screen) with `0x00RRGGBB`. Call `flush` to show it.
         pub fn fill_rect(&mut self, x: u32, y: u32, w: u32, h: u32, color: u32) {
-            let (x1, y1) = (x.saturating_add(w).min(self.width), y.saturating_add(h).min(self.height));
+            let (x1, y1) = (
+                x.saturating_add(w).min(self.width),
+                y.saturating_add(h).min(self.height),
+            );
             for row in y..y1 {
                 for col in x..x1 {
                     // SAFETY: (col, row) is inside the width x height pixels the kernel
                     // mapped read-write at `base`, rows `stride_px` apart.
-                    unsafe { self.base.add(row as usize * self.stride_px + col as usize).write_volatile(color) };
+                    unsafe {
+                        self.base
+                            .add(row as usize * self.stride_px + col as usize)
+                            .write_volatile(color)
+                    };
                 }
             }
         }
@@ -208,7 +230,9 @@ pub mod fb {
         pub fn pixel(&self, x: u32, y: u32) -> Option<u32> {
             // SAFETY: bounds checked against the mapped width and height.
             (x < self.width && y < self.height).then(|| unsafe {
-                self.base.add(y as usize * self.stride_px + x as usize).read_volatile()
+                self.base
+                    .add(y as usize * self.stride_px + x as usize)
+                    .read_volatile()
             })
         }
 
