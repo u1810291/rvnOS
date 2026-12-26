@@ -333,6 +333,12 @@ pub fn sleep_ms(ms: u64) {
     });
 }
 
+/// Panics while holding the scheduler lock (fault injection: the panic report must not wait
+/// for, or assert on, a lock its own CPU holds).
+pub fn crashtest_panic_in_lock() -> ! {
+    SCHED.with(|_| panic!("crashtest: panic while holding the scheduler lock"))
+}
+
 /// Ends the calling thread.
 pub fn exit() -> ! {
     let cpu = kcore::cpu::id();
