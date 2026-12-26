@@ -50,6 +50,7 @@ mod sched;
 mod selftest;
 mod shell;
 mod smp;
+mod stackcrash;
 mod tick;
 mod timeline;
 mod virtio;
@@ -161,6 +162,9 @@ fn boot(info: &'static BootInfo) -> ! {
     if cmdline.has("crashtest") {
         kprintln!("crashtest: raising an unhandled exception");
         kcore::cpu::unhandled_breakpoint();
+    }
+    if cmdline.has("stackcrash") {
+        stackcrash::run();
     }
     if cmdline.has("poweroff") {
         power::off();
