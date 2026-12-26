@@ -145,6 +145,7 @@ pub fn secondary_main(cpu: usize) -> ! {
     kcore::irq::enable();
     loop {
         run_mailbox(cpu);
+        crate::tick::idle_enter();
         kcore::cpu::wait_for_interrupt();
     }
 }
@@ -158,6 +159,8 @@ fn on_ping() {
 fn run_mailbox(cpu: usize) {
     let pending = MAILBOX[cpu].with(|m| (m.seq != m.done).then_some((m.seq, m.func)));
     if let Some((seq, Some(f))) = pending {
+        // A job is work, not idleness: it may wait on ticks (the per-CPU timer check does).
+        crate::tick::idle_leave();
         let result = f();
         MAILBOX[cpu].with(|m| {
             m.result = result;

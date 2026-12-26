@@ -1,5 +1,7 @@
 //! Periodic tick from the EL1 virtual timer, on every CPU (the timer PPI is banked).
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use devgraph::ProbeError;
 use kcore::smp::MAX_CPUS;
 use kcore::sync::{BootCell, IrqCell};
@@ -15,8 +17,15 @@ struct State {
     programmed: u64,
     ticks: u64,
     late: u64,
+    /// Every timer interrupt, whatever its cause (scheduling tick or sleeper deadline).
+    fires: u64,
+    /// The CPU is running its idle thread and the periodic tick is suspended: `deadline` is
+    /// stale and the timer is armed only for a sleeper (or not at all).
+    idle: bool,
 }
 
+/// `tick=periodic` on the command line: keep the tick running while idle (the old behaviour).
+static PERIODIC: AtomicBool = AtomicBool::new(false);
 static PERIOD: BootCell<u64> = BootCell::new();
 static FREQUENCY: BootCell<u64> = BootCell::new();
 static STATE: [IrqCell<State>; MAX_CPUS] = [const {
@@ -25,8 +34,71 @@ static STATE: [IrqCell<State>; MAX_CPUS] = [const {
         programmed: 0,
         ticks: 0,
         late: 0,
+        fires: 0,
+        idle: false,
     })
 }; MAX_CPUS];
+
+/// Reads the `tick=` boot argument: `periodic` keeps the tick running while idle.
+pub fn init(arg: Option<&str>) {
+    PERIODIC.store(arg == Some("periodic"), Ordering::Relaxed);
+}
+
+/// Whether idle CPUs suspend the periodic tick (the default; `tick=periodic` turns it off).
+pub fn tickless() -> bool {
+    !PERIODIC.load(Ordering::Relaxed)
+}
+
+/// Programs the timer for `target` (a counter value), or switches it off for `None`.
+fn program(s: &mut State, target: Option<u64>) {
+    match target {
+        Some(t) => {
+            s.programmed = t;
+            kcore::timer::set_virtual_deadline(t);
+        }
+        None => {
+            s.programmed = u64::MAX;
+            kcore::timer::stop_virtual_timer();
+        }
+    }
+}
+
+/// The calling CPU is about to wait in its idle thread: stop the periodic tick and leave the
+/// timer armed only for the earliest sleeper. Idempotent; call it before each wait.
+pub fn idle_enter() {
+    if !tickless() || !running() || !crate::sched::current_is_idle() {
+        return;
+    }
+    let cpu = kcore::cpu::id();
+    STATE[cpu].with(|s| {
+        if s.idle {
+            return;
+        }
+        s.idle = true;
+        program(
+            s,
+            sched::timer_target(true, s.deadline, crate::sched::next_wake(cpu)),
+        );
+    });
+}
+
+/// The calling CPU is switching to a thread that is not idle: restart the periodic tick one
+/// period from now, or at an earlier sleeper's deadline. A no-op if the tick never stopped.
+pub fn idle_leave() {
+    let cpu = kcore::cpu::id();
+    let period = period();
+    STATE[cpu].with(|s| {
+        if !s.idle {
+            return;
+        }
+        s.idle = false;
+        s.deadline = kcore::timer::counter() + period;
+        program(
+            s,
+            sched::timer_target(false, s.deadline, crate::sched::next_wake(cpu)),
+        );
+    });
+}
 
 fn arm_first_tick() {
     let period = period();
@@ -75,8 +147,9 @@ fn on_tick() {
     let cpu = kcore::cpu::id();
     let now = kcore::timer::counter();
     let tick_due = STATE[cpu].with(|s| {
-        if now < s.deadline {
-            return false; // woken early for a sleeper
+        s.fires += 1;
+        if s.idle || now < s.deadline {
+            return false; // idle (tick suspended), or woken early for a sleeper
         }
         let mut next = s.deadline + period;
         if next <= now {
@@ -92,9 +165,9 @@ fn on_tick() {
     STATE[cpu].with(|s| {
         // Every sleeper left has a deadline in the future (the due ones were just woken).
         // Writing a future compare value de-asserts the level-triggered interrupt before EOI.
-        let next = crate::sched::next_wake(cpu).map_or(s.deadline, |d| d.min(s.deadline));
-        s.programmed = next;
-        kcore::timer::set_virtual_deadline(next);
+        // Stopping the timer (idle, no sleeper) de-asserts the interrupt as well.
+        let target = sched::timer_target(s.idle, s.deadline, crate::sched::next_wake(cpu));
+        program(s, target);
     });
 }
 
@@ -117,6 +190,11 @@ pub fn ticks() -> u64 {
 
 pub fn ticks_on(cpu: usize) -> u64 {
     STATE.get(cpu).map_or(0, |s| s.with(|s| s.ticks))
+}
+
+/// Timer interrupts taken on `cpu` so far, of either cause.
+pub fn fires_on(cpu: usize) -> u64 {
+    STATE.get(cpu).map_or(0, |s| s.with(|s| s.fires))
 }
 
 /// Late ticks on the calling CPU.

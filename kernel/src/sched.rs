@@ -80,6 +80,7 @@ pub fn init_secondary(cpu: usize) -> Result<(), &'static str> {
 
 fn idle_main(_: usize) {
     loop {
+        crate::tick::idle_enter();
         kcore::cpu::wait_for_interrupt();
     }
 }
@@ -203,6 +204,16 @@ pub fn on_timer(cpu: usize, now: u64, tick: bool) {
     }
 }
 
+/// Whether the calling CPU is running its idle thread.
+pub fn current_is_idle() -> bool {
+    let cpu = kcore::cpu::id();
+    SCHED.with(|s| {
+        s.as_ref()
+            .and_then(|s| s.current(cpu).and_then(|t| s.thread(t)))
+            .is_some_and(|t| t.idle)
+    })
+}
+
 /// The earliest counter value at which a sleeper on `cpu` is due, if any.
 pub fn next_wake(cpu: usize) -> Option<u64> {
     SCHED.with(|s| s.as_ref().and_then(|s| s.next_wake(cpu)))
@@ -229,6 +240,13 @@ fn reschedule() {
     let Some(switch) = SCHED.with(|s| s.as_mut().and_then(|s| s.schedule(cpu))) else {
         return;
     };
+    // Leaving idle for a thread that runs: the periodic tick resumes before it does.
+    if !SCHED.with(|s| {
+        s.as_ref()
+            .is_some_and(|s| s.thread(switch.next).is_some_and(|t| t.idle))
+    }) {
+        crate::tick::idle_leave();
+    }
     let Some(next) = CONTEXTS.with(|c| c.get(&switch.next).cloned()) else {
         panic!("sched: thread {} has no context", switch.next);
     };

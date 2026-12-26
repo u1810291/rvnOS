@@ -113,6 +113,7 @@ fn boot(info: &'static BootInfo) -> ! {
         }
     );
 
+    tick::init(cmdline.value("tick"));
     let devices = devices::probe_all(fdt, &cmdline);
     timeline::mark("devices");
     if interrupts::is_ready() {
