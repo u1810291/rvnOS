@@ -229,6 +229,11 @@ fn reschedule() {
     let Some(switch) = SCHED.with(|s| s.as_mut().and_then(|s| s.schedule(cpu))) else {
         return;
     };
+    crate::trace::event(
+        crate::trace::Event::Switch,
+        switch.next as u64,
+        switch.prev.map_or(u64::MAX, |p| p as u64),
+    );
     let Some(next) = CONTEXTS.with(|c| c.get(&switch.next).cloned()) else {
         panic!("sched: thread {} has no context", switch.next);
     };
@@ -302,6 +307,7 @@ pub fn park_timeout(ms: u64) {
 }
 
 pub fn unpark(tid: Tid) {
+    crate::trace::event(crate::trace::Event::Wake, tid as u64, 0);
     if let Some(Ok(Some(cpu))) = SCHED.with(|s| s.as_mut().map(|s| s.wake(tid))) {
         poke(cpu);
         preempt_now_if_needed(cpu);
@@ -319,11 +325,18 @@ pub fn sleep_ms(ms: u64) {
     let cpu = kcore::cpu::id();
     kcore::irq::without_interrupts(|| {
         let until = deadline_in(ms);
+        crate::trace::event(crate::trace::Event::Sleep, ms, until);
         if SCHED.with(|s| s.as_mut().map(|s| s.sleep_current(cpu, until))) == Some(Ok(())) {
             crate::tick::arm_wake(until);
             reschedule();
         }
     });
+}
+
+/// Panics while holding the scheduler lock (fault injection: the panic report must not wait
+/// for, or assert on, a lock its own CPU holds).
+pub fn crashtest_panic_in_lock() -> ! {
+    SCHED.with(|_| panic!("crashtest: panic while holding the scheduler lock"))
 }
 
 /// Ends the calling thread.
@@ -333,6 +346,71 @@ pub fn exit() -> ! {
     let _ = SCHED.with(|s| s.as_mut().map(|s| s.exit_current(cpu)));
     reschedule();
     panic!("sched: exited thread was scheduled again");
+}
+
+/// One thread as the panic report shows it.
+#[derive(Debug, Clone, Copy)]
+pub struct PanicThread {
+    pub tid: Tid,
+    pub name: &'static str,
+    pub cpu: usize,
+    pub priority: u8,
+    pub state: State,
+    pub runtime: u64,
+    pub switches: u64,
+}
+
+/// The scheduler as the panic report shows it: a bounded list of threads, no allocation.
+pub struct PanicView {
+    pub threads: [Option<PanicThread>; PANIC_THREADS],
+    pub total: usize,
+    pub current: [Option<Tid>; MAX_CPUS],
+}
+
+pub const PANIC_THREADS: usize = 16;
+
+impl PanicView {
+    pub fn shown(&self) -> usize {
+        self.threads.iter().flatten().count()
+    }
+}
+
+/// Reads the scheduler for the panic report without waiting for any lock: `None` if the
+/// scheduler lock is held, including by this CPU (the panic happened inside it). Names are
+/// "?" if their table is locked.
+pub fn panic_view() -> Option<PanicView> {
+    let mut view = PanicView {
+        threads: [None; PANIC_THREADS],
+        total: 0,
+        current: [None; MAX_CPUS],
+    };
+    SCHED.try_with(|s| {
+        let s = s.as_ref()?;
+        for (cpu, slot) in view.current.iter_mut().enumerate() {
+            *slot = s.current(cpu);
+        }
+        for (tid, t) in s.threads() {
+            if view.total < PANIC_THREADS {
+                view.threads[view.total] = Some(PanicThread {
+                    tid,
+                    name: "?",
+                    cpu: t.cpu,
+                    priority: t.priority,
+                    state: t.state,
+                    runtime: t.runtime,
+                    switches: t.switches,
+                });
+            }
+            view.total += 1;
+        }
+        Some(())
+    })??;
+    for t in view.threads.iter_mut().flatten() {
+        if let Some(Some(name)) = NAMES.try_with(|n| n.get(&t.tid).copied()) {
+            t.name = name;
+        }
+    }
+    Some(view)
 }
 
 #[derive(Debug, Clone, Copy)]

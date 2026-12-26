@@ -227,6 +227,7 @@ fn dispatch(_frame: &mut TrapFrame) {
         if intid >= gic_v3::FIRST_SPECIAL_INTID {
             break;
         }
+        crate::trace::event(crate::trace::Event::Irq, u64::from(intid), 0);
         // Copy the handler out so it may itself use HANDLERS (e.g. register another IRQ).
         match HANDLERS.with(|h| h[intid as usize]) {
             Some(handler) => handler(),

@@ -256,6 +256,7 @@ fn finish(status: Status) -> ! {
 
 fn syscall(frame: &mut TrapFrame) {
     let (nr, a0, a1, a2) = (frame.x[8], frame.x[0], frame.x[1], frame.x[2]);
+    crate::trace::event(crate::trace::Event::Syscall, nr, a0);
     let result: i64 = match nr {
         sys::EXIT => finish(Status::Exited(a0 as i64)),
         sys::WRITE => write(a0, a1, a2),
@@ -422,6 +423,11 @@ fn fill_rect(xy: u64, size: u64, color: u64) -> i64 {
 
 fn user_fault(frame: &mut TrapFrame) -> ! {
     let esr = Esr(frame.esr);
+    crate::trace::event(
+        crate::trace::Event::UserFault,
+        u64::from(esr.class()),
+        frame.far,
+    );
     finish(Status::Killed {
         reason: esr.class_name(),
         class: esr.class(),

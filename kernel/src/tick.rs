@@ -1,5 +1,7 @@
 //! Periodic tick from the EL1 virtual timer, on every CPU (the timer PPI is banked).
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use devgraph::ProbeError;
 use kcore::smp::MAX_CPUS;
 use kcore::sync::{BootCell, IrqCell};
@@ -7,6 +9,13 @@ use kcore::sync::{BootCell, IrqCell};
 use crate::devices::Probe;
 
 pub const HZ: u64 = 100;
+
+/// Fault injection (`crashtest=tick`): the next tick handler panics.
+static CRASH_IN_TICK: AtomicBool = AtomicBool::new(false);
+
+pub fn crashtest_panic_in_next_tick() {
+    CRASH_IN_TICK.store(true, Ordering::Relaxed);
+}
 
 struct State {
     /// Counter value of the next scheduling tick.
@@ -96,6 +105,9 @@ fn on_tick() {
         s.programmed = next;
         kcore::timer::set_virtual_deadline(next);
     });
+    if CRASH_IN_TICK.load(Ordering::Relaxed) {
+        panic!("crashtest: panic inside the tick handler");
+    }
 }
 
 /// Makes the timer fire at counter value `deadline` if that is earlier than what it is armed

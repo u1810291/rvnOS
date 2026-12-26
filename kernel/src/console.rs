@@ -59,6 +59,22 @@ pub fn write_bytes(bytes: &[u8]) {
     }
 }
 
+/// Releases the output lock whoever holds it. **Panic path only**, after the other CPUs were
+/// told to stop: one of them may have halted in the middle of a print.
+pub fn force_unlock() {
+    OUTPUT.force_unlock();
+}
+
+/// Takes the output lock and never lets go, with interrupts masked (fault injection for the
+/// panic report: a CPU that cannot be stopped and holds the console).
+pub fn crashtest_hold_forever() -> ! {
+    OUTPUT.with(|| {
+        loop {
+            core::hint::spin_loop();
+        }
+    })
+}
+
 /// Prints atomically with respect to other CPUs and this CPU's interrupt handlers. A panic
 /// while this CPU is printing still gets its message out (re-entrant path).
 pub fn print(args: fmt::Arguments<'_>) {

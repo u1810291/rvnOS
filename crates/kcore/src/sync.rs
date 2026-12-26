@@ -136,6 +136,58 @@ impl SpinLock {
         }
     }
 
+    /// Takes the lock only if it is free right now; never spins and never asserts, so it is safe
+    /// to call from a path that may already hold the lock (the panic report). Call with IRQs
+    /// masked.
+    fn try_acquire(&self) -> bool {
+        if !atomics_enabled() {
+            if self.owner.load(Ordering::Relaxed) != 0 {
+                return false;
+            }
+            self.owner.store(1, Ordering::Relaxed);
+            return true;
+        }
+        let serving = self.serving.load(Ordering::Acquire);
+        // The lock is free exactly when no ticket is outstanding (`next == serving`).
+        if self
+            .next
+            .compare_exchange(
+                serving,
+                serving.wrapping_add(1),
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+        {
+            self.owner.store(Self::me(), Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Like [`Self::with`], but returns `None` at once if the lock is taken (by this CPU or
+    /// another) instead of waiting.
+    pub fn try_with<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
+        crate::irq::without_interrupts(|| {
+            if !self.try_acquire() {
+                return None;
+            }
+            let result = f();
+            self.release();
+            Some(result)
+        })
+    }
+
+    /// Forgets the current holder and any waiters. **Panic path only**, after the other CPUs
+    /// were told to stop: a stopped CPU may have died holding the lock, and the report must
+    /// still be able to print.
+    pub fn force_unlock(&self) {
+        let next = self.next.load(Ordering::Relaxed);
+        self.serving.store(next, Ordering::Release);
+        self.owner.store(0, Ordering::Relaxed);
+    }
+
     fn release(&self) {
         self.owner.store(0, Ordering::Relaxed);
         if atomics_enabled() {
@@ -193,5 +245,13 @@ impl<T> IrqCell<T> {
     pub fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
         // SAFETY: the lock gives this closure exclusive access to the value.
         self.lock.with(|| f(unsafe { &mut *self.value.get() }))
+    }
+
+    /// [`Self::with`] that gives up at once (`None`) if the lock is held, by this CPU or
+    /// another. For reports from paths that may run inside a critical section of this very
+    /// cell, such as the panic dump.
+    pub fn try_with<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
+        // SAFETY: as in `with`: the closure runs only while the lock is held.
+        self.lock.try_with(|| f(unsafe { &mut *self.value.get() }))
     }
 }

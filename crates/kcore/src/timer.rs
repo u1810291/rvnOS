@@ -15,6 +15,12 @@ pub fn counter() -> u64 {
     read_sysreg!("cntvct_el0")
 }
 
+/// CNTVCT_EL0 without the instruction barrier of [`counter`]: it may be read slightly early
+/// relative to nearby instructions. Enough for timestamps in logs, not for measurements.
+pub fn counter_unordered() -> u64 {
+    read_sysreg!("cntvct_el0")
+}
+
 pub fn ticks_to_us(ticks: u64, frequency: u64) -> u64 {
     if frequency == 0 {
         return 0;

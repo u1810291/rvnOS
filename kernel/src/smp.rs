@@ -84,7 +84,14 @@ pub fn start(fdt: &Fdt<'static>) {
         return;
     }
     let ipis = crate::interrupts::register(IPI_CALL, Trigger::Edge, on_call)
-        .and_then(|()| crate::interrupts::register(IPI_PING, Trigger::Edge, on_ping));
+        .and_then(|()| crate::interrupts::register(IPI_PING, Trigger::Edge, on_ping))
+        .and_then(|()| {
+            crate::interrupts::register(
+                crate::fatal::IPI_STOP,
+                Trigger::Edge,
+                crate::fatal::on_stop_ipi,
+            )
+        });
     let conduit = crate::power::conduit();
     kcore::irq::without_interrupts(|| CPUS.set(list));
     let (Ok(()), Some(conduit)) = (ipis, conduit) else {
