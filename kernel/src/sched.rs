@@ -186,11 +186,33 @@ fn on_resched_ipi() {
     }
 }
 
-/// From the timer tick (IRQ context).
-pub fn on_tick(cpu: usize, now: u64) {
-    if SCHED.with(|s| s.as_mut().is_some_and(|s| s.tick(cpu, now))) {
+/// From the timer interrupt (IRQ context) at counter value `now`. `tick` is true when a
+/// scheduling tick is due (charge the running thread); false when only a sleeper's deadline is.
+pub fn on_timer(cpu: usize, now: u64, tick: bool) {
+    let resched = SCHED.with(|s| {
+        s.as_mut().is_some_and(|s| {
+            if tick {
+                s.tick(cpu, now)
+            } else {
+                s.wake_due(cpu, now)
+            }
+        })
+    });
+    if resched {
         NEED_RESCHED[cpu].store(true, Ordering::Release);
     }
+}
+
+/// The earliest counter value at which a sleeper on `cpu` is due, if any.
+pub fn next_wake(cpu: usize) -> Option<u64> {
+    SCHED.with(|s| s.as_ref().and_then(|s| s.next_wake(cpu)))
+}
+
+/// The counter value `ms` milliseconds from now, rounded up to a whole counter tick.
+fn deadline_in(ms: u64) -> u64 {
+    let freq = u128::from(kcore::timer::frequency());
+    let ticks = (u128::from(ms) * freq).div_ceil(1000);
+    kcore::timer::counter().saturating_add(u64::try_from(ticks).unwrap_or(u64::MAX))
 }
 
 /// End of interrupt dispatch (after EOI, IRQs masked): switch if asked to.
@@ -266,13 +288,14 @@ pub fn park() {
 }
 
 /// [`park`] with a deadline: returns after an [`unpark`] or once at least `ms` milliseconds
-/// have passed (rounded up to ticks, as in [`sleep_ms`]). Callers re-check their condition.
+/// have passed (an absolute counter deadline, as in [`sleep_ms`]). Callers re-check their
+/// condition.
 pub fn park_timeout(ms: u64) {
     let cpu = kcore::cpu::id();
-    let ticks = (ms * crate::tick::HZ).div_ceil(1000).max(1);
-    let until = crate::tick::ticks_on(cpu) + ticks + 1;
     kcore::irq::without_interrupts(|| {
+        let until = deadline_in(ms);
         if SCHED.with(|s| s.as_mut().map(|s| s.block_current_until(cpu, until))) == Some(Ok(true)) {
+            crate::tick::arm_wake(until);
             reschedule();
         }
     });
@@ -285,14 +308,19 @@ pub fn unpark(tid: Tid) {
     }
 }
 
-/// Sleeps the calling thread for at least `ms` milliseconds. The current tick is already
-/// partly over, so one extra tick is added: the wake-up lands within one tick after `ms`.
+/// Sleeps the calling thread for at least `ms` milliseconds: it wakes at an absolute counter
+/// deadline (the timer is armed for it, see `tick::arm_wake`), so it never wakes early and,
+/// apart from interrupt and scheduling latency, not late. `sleep_ms(0)` just yields.
 pub fn sleep_ms(ms: u64) {
+    if ms == 0 {
+        yield_now();
+        return;
+    }
     let cpu = kcore::cpu::id();
-    let ticks = (ms * crate::tick::HZ).div_ceil(1000).max(1);
-    let until = crate::tick::ticks_on(cpu) + ticks + 1;
     kcore::irq::without_interrupts(|| {
+        let until = deadline_in(ms);
         if SCHED.with(|s| s.as_mut().map(|s| s.sleep_current(cpu, until))) == Some(Ok(())) {
+            crate::tick::arm_wake(until);
             reschedule();
         }
     });
