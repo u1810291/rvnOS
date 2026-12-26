@@ -548,6 +548,21 @@ static TURN: AtomicUsize = AtomicUsize::new(2);
 static PEERS: [AtomicUsize; 2] = [const { AtomicUsize::new(usize::MAX) }; 2];
 static PP_ROUNDS: AtomicU64 = AtomicU64::new(0);
 static PP_DONE: AtomicUsize = AtomicUsize::new(0);
+static WAKE_N: AtomicUsize = AtomicUsize::new(0);
+static WAKE_ORDER: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+static WAKE_US: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Sleeps `ms` and records when it woke (position, length, time slept).
+fn sleeper(ms: usize) {
+    let t0 = kcore::timer::counter();
+    sched::sleep_ms(ms as u64);
+    let took = kcore::timer::ticks_to_us(kcore::timer::counter() - t0, kcore::timer::frequency());
+    let i = WAKE_N.fetch_add(1, Ordering::SeqCst);
+    if i < 3 {
+        WAKE_ORDER[i].store(ms, Ordering::SeqCst);
+        WAKE_US[i].store(took, Ordering::SeqCst);
+    }
+}
 
 use core::sync::atomic::AtomicBool;
 
@@ -657,7 +672,9 @@ fn sched_tests(r: &mut Results, slow: bool) {
         ),
     );
 
-    // Sleep: at least the requested time, at most one tick late (+10 ms slack).
+    // Sleep: never shorter than requested (the deadline is an absolute counter value); the
+    // upper bound is loose because QEMU host jitter is not under our control (the strict check
+    // is the deterministic sleep-sweep row of scripts/test-qemu.sh).
     let t0 = kcore::timer::counter();
     sched::sleep_ms(50);
     let slept = us(kcore::timer::counter() - t0);
@@ -665,6 +682,51 @@ fn sched_tests(r: &mut Results, slow: bool) {
         "sched-sleep",
         (50_000..=80_000).contains(&slept),
         format_args!("sleep_ms(50) took {slept} us"),
+    );
+
+    // Sub-tick sleeps are not rounded up to a 10 ms tick: the median of five 1 ms sleeps is
+    // below 5 ms (the tick-counted implementation gave 10-20 ms), and none is short. A zero
+    // sleep only yields.
+    let mut shorts = [0u64; 5];
+    for s in &mut shorts {
+        let t0 = kcore::timer::counter();
+        sched::sleep_ms(1);
+        *s = us(kcore::timer::counter() - t0);
+    }
+    shorts.sort_unstable();
+    let mut zeros = [0u64; 5];
+    for z in &mut zeros {
+        let t0 = kcore::timer::counter();
+        sched::sleep_ms(0);
+        *z = us(kcore::timer::counter() - t0);
+    }
+    zeros.sort_unstable();
+    r.check(
+        "sched-sleep-subtick",
+        shorts[0] >= 1_000 && shorts[2] < 5_000 && zeros[0] < 1_000,
+        format_args!("sleep_ms(1) x5: {shorts:?} us; sleep_ms(0) x5: {zeros:?} us"),
+    );
+
+    // Deadline order: sleepers pinned to one CPU wake in deadline order, none early.
+    WAKE_N.store(0, Ordering::SeqCst);
+    let sleepers: Vec<_> = [30usize, 10, 20]
+        .into_iter()
+        .filter_map(|ms| sched::spawn(other, PRIO_NORMAL, "sleeper", sleeper, ms))
+        .collect();
+    let finished = wait_until(2_000, || WAKE_N.load(Ordering::SeqCst) == 3);
+    let order: Vec<usize> = WAKE_ORDER
+        .iter()
+        .map(|o| o.load(Ordering::SeqCst))
+        .collect();
+    let elapsed: Vec<u64> = WAKE_US.iter().map(|o| o.load(Ordering::SeqCst)).collect();
+    let none_early = order
+        .iter()
+        .zip(&elapsed)
+        .all(|(&ms, &took)| took >= ms as u64 * 1_000);
+    r.check(
+        "sched-sleep-order",
+        sleepers.len() == 3 && finished && order == [10, 20, 30] && none_early,
+        format_args!("sleepers of 30/10/20 ms woke as {order:?} after {elapsed:?} us"),
     );
 
     // Priority: a high-priority thread spawned onto a CPU busy with a low-priority spinner
