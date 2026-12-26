@@ -112,6 +112,20 @@ pub fn set_irq_handler(handler: IrqHandler) {
     IRQ_HANDLER.set(handler);
 }
 
+/// Bytes of each CPU's overflow stack (`vectors.s` hard-codes the shift).
+pub const OVERFLOW_STACK_SIZE: usize = 1 << 15;
+
+#[repr(C, align(16))]
+struct OverflowStacks([[u8; OVERFLOW_STACK_SIZE]; crate::smp::MAX_CPUS]);
+
+/// Where `vectors.s` runs the report when a kernel stack overflows into its guard.
+#[unsafe(no_mangle)]
+static mut KCORE_OVERFLOW_STACKS: OverflowStacks =
+    OverflowStacks([[0; OVERFLOW_STACK_SIZE]; crate::smp::MAX_CPUS]);
+
+/// The pseudo exception kind `vectors.s` passes for an overflow.
+const KIND_STACK_OVERFLOW: u64 = 16;
+
 const VECTOR_NAMES: [&str; 16] = [
     "sync (SP_EL0)",
     "IRQ (SP_EL0)",
@@ -167,6 +181,7 @@ extern "C" fn kcore_exception_entry(kind: u64, frame: &mut TrapFrame) {
             }
             before_user_return(frame);
         }
+        KIND_STACK_OVERFLOW => stack_overflow(frame),
         _ => fatal(kind, frame),
     }
 }
@@ -175,6 +190,33 @@ fn before_user_return(frame: &mut TrapFrame) {
     if let Some(hook) = USER_RETURN_HOOK.get() {
         hook(frame);
     }
+}
+
+/// A kernel stack ran into its guard (`vectors.s` found the stack pointer there; x0 of the
+/// frame holds it, x0 and x1 themselves are lost). Never returns.
+fn stack_overflow(frame: &TrapFrame) -> ! {
+    use crate::mm::kstack;
+    let sp = frame.x[0];
+    let slot = (sp - kstack::BASE) / kstack::SLOT;
+    let base = kstack::BASE + slot * kstack::SLOT;
+    let esr = Esr(frame.esr);
+    panic!(
+        "KERNEL STACK OVERFLOW on cpu {}: sp {:#018x} is {} bytes below the stack of slot {} (stack {:#018x}..{:#018x}, guard below it)\n  {} (EC {:#04x}, ISS {:#x})  ELR {:#018x}  FAR {:#018x}  SPSR {:#x}\n  x29 {:#x}  x30 {:#x}  (x0 and x1 are not preserved)",
+        crate::cpu::id(),
+        sp,
+        base + kstack::SLOT / 2 - sp,
+        slot,
+        base + kstack::SLOT / 2,
+        base + kstack::SLOT,
+        esr.class_name(),
+        esr.class(),
+        esr.iss(),
+        frame.elr,
+        frame.far,
+        frame.spsr,
+        frame.x[29],
+        frame.x[30],
+    )
 }
 
 fn fatal(kind: u64, frame: &TrapFrame) -> ! {
