@@ -33,6 +33,39 @@ pub mod iters {
 
 /// Length of each sleep in the sleep scenario.
 pub const SLEEP_MS: u64 = 10;
+/// TMR-001 (docs/kernel/TEST-PLAN.md): the sleep lengths of the sweep, in ms. They straddle the
+/// tick period on both sides, include zero, exact multiples and values just past a multiple.
+pub const SLEEP_SWEEP_MS: [u64; 14] = [0, 1, 2, 5, 9, 10, 11, 15, 19, 20, 21, 50, 99, 100];
+/// Most samples per case the sweep prints on one line (a line holds about 8 bytes per sample).
+pub const SLEEP_SWEEP_MAX_SAMPLES: usize = 120;
+
+/// xorshift64* generator with a fixed seed, so the "random" pauses of the sweep repeat exactly.
+pub struct Rng(u64);
+
+impl Rng {
+    pub const fn new(seed: u64) -> Self {
+        Self(if seed == 0 {
+            0x9e37_79b9_7f4a_7c15
+        } else {
+            seed
+        })
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    /// A value in `0..n` (`n > 0`); the modulo bias is below 2^-40 for the small `n` used here.
+    pub fn below(&mut self, n: u64) -> u64 {
+        (self.next_u64() >> 11) % n.max(1)
+    }
+}
+
 /// Upper bound of the sieve (primes below it: 3245 for 30000).
 pub const SIEVE_LIMIT: usize = 30_000;
 /// Matrix side.
@@ -164,6 +197,29 @@ mod tests {
         assert_eq!(ticks_to_ns(62_500_000, 62_500_000), 1_000_000_000);
         assert_eq!(ticks_to_ns(u64::MAX, 1_000_000_000), u64::MAX);
         assert_eq!(ticks_to_ns(5, 0), 0);
+    }
+
+    #[test]
+    fn rng_repeats_and_stays_in_range() {
+        let (mut a, mut b) = (Rng::new(7), Rng::new(7));
+        for _ in 0..1000 {
+            let v = a.below(10_000);
+            assert_eq!(v, b.below(10_000));
+            assert!(v < 10_000);
+        }
+        // Covers the whole range, not a corner of it.
+        let mut r = Rng::new(1);
+        let mut seen = [false; 10];
+        for _ in 0..1000 {
+            seen[r.below(10) as usize] = true;
+        }
+        assert!(seen.iter().all(|s| *s));
+    }
+
+    #[test]
+    fn sweep_is_sorted_and_includes_zero() {
+        assert_eq!(SLEEP_SWEEP_MS[0], 0);
+        assert!(SLEEP_SWEEP_MS.windows(2).all(|w| w[0] < w[1]));
     }
 
     #[test]

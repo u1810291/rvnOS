@@ -37,6 +37,10 @@ pub const FB_CONTEND: u64 = 12;
 pub const BENCH_SOLO: u64 = 13;
 /// The context-switch benchmark: run as two processes on one CPU, each yielding in a loop.
 pub const BENCH_YIELD: u64 = 14;
+/// TMR-001: duration of `sleep_ms` for each length of `benchcore::SLEEP_SWEEP_MS`, back to back
+/// and with a random pause before each call (every phase of the tick). `aux` packs the samples
+/// per case (bits 0-15) and the tick period in microseconds (bits 16-47).
+pub const BENCH_SLEEP: u64 = 15;
 /// Colour of the marker pixel at (3, 2) that `FB_HOLD` draws, checked by the kernel self-test.
 pub const FB_MARKER: u32 = 0x0012_3456;
 
@@ -135,6 +139,7 @@ fn main(mode: u64, aux: u64) -> i64 {
         }
         BENCH_SOLO => bench_solo(),
         BENCH_YIELD => bench_yield(),
+        BENCH_SLEEP => bench_sleep(aux),
         PAN => {
             let user = sys::pan_probe(core::ptr::addr_of!(MARK) as u64);
             let kernel = sys::pan_probe(aux);
@@ -278,12 +283,12 @@ fn timed(f: impl FnOnce() -> u64) -> (u64, u64) {
 
 /// A `BENCH` line is built in memory and written with one call, so two processes printing at
 /// once cannot interleave inside a line.
-struct Line {
-    buf: [u8; 128],
+struct Line<const N: usize> {
+    buf: [u8; N],
     len: usize,
 }
 
-impl core::fmt::Write for Line {
+impl<const N: usize> core::fmt::Write for Line<N> {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
         let end = self.len + s.len();
         self.buf
@@ -339,5 +344,52 @@ fn bench_yield() -> i64 {
     });
     // Both processes report; the comparison takes their median.
     report("yield_switch", ns, benchcore::iters::YIELD, 0);
+    0
+}
+
+/// TMR-001. Prints one `BENCH2 sleep_sweep` line per (length, variant) with every sample in
+/// microseconds, so the analysis (tools/sleep-analyze.py) sees the whole distribution.
+fn bench_sleep(aux: u64) -> i64 {
+    use core::fmt::Write as _;
+    let samples = ((aux & 0xffff) as usize).clamp(1, benchcore::SLEEP_SWEEP_MAX_SAMPLES);
+    let period_us = (aux >> 16) & 0xffff_ffff;
+    let hz = sys::clock_frequency();
+    let mut rng = benchcore::Rng::new(0x5eed_0001);
+    let mut us = [0_u64; benchcore::SLEEP_SWEEP_MAX_SAMPLES];
+    for &ms in &benchcore::SLEEP_SWEEP_MS {
+        for (variant, name) in [(0, "b2b"), (1, "phase")] {
+            for slot in us.iter_mut().take(samples) {
+                if variant == 1 {
+                    // Pause for a random part of one tick so the call lands at a random phase.
+                    let pause = rng.below(period_us) * hz / 1_000_000;
+                    let from = sys::clock_ticks();
+                    while sys::clock_ticks().wrapping_sub(from) < pause {}
+                }
+                let start = sys::clock_ticks();
+                sys::sleep_ms(ms);
+                let end = sys::clock_ticks();
+                *slot = benchcore::ticks_to_ns(end.wrapping_sub(start), hz) / 1000;
+            }
+            let mut line = Line::<1024> {
+                buf: [0; 1024],
+                len: 0,
+            };
+            let ok = write!(
+                line,
+                "BENCH2 sleep_sweep ms={ms} variant={name} n={samples} us="
+            )
+            .is_ok()
+                && us[..samples]
+                    .iter()
+                    .enumerate()
+                    .all(|(i, v)| write!(line, "{}{v}", if i == 0 { "" } else { "," }).is_ok())
+                && line.write_str("\n").is_ok();
+            if ok {
+                sys::write(&line.buf[..line.len]);
+            } else {
+                println!("BENCH2 error line_overflow ms={ms} variant={name}");
+            }
+        }
+    }
     0
 }
