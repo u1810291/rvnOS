@@ -1,5 +1,7 @@
 //! Exception dispatch. `vectors.s` builds a [`TrapFrame`] and calls `kcore_exception_entry`.
 
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
 use crate::sync::BootCell;
 
 /// Registers saved on exception entry. Layout shared with `vectors.s`.
@@ -177,20 +179,78 @@ fn before_user_return(frame: &mut TrapFrame) {
     }
 }
 
+const FRAME_WORDS: usize = core::mem::size_of::<TrapFrame>() / 8;
+static FATAL_WORDS: [AtomicU64; FRAME_WORDS] = [const { AtomicU64::new(0) }; FRAME_WORDS];
+static FATAL_KIND: AtomicU64 = AtomicU64::new(0);
+static FATAL_VALID: AtomicBool = AtomicBool::new(false);
+
+/// The trap frame of the exception that ended in a panic, for the panic report: all of
+/// x0-x30, SP_EL0, ELR, SPSR, ESR and FAR, which the panic message alone cannot carry.
+#[derive(Debug, Clone, Copy)]
+pub struct FatalFrame {
+    /// Vector number (index into the vector names).
+    pub kind: u64,
+    pub x: [u64; 31],
+    pub elr: u64,
+    pub spsr: u64,
+    pub esr: u64,
+    pub far: u64,
+    pub sp_el0: u64,
+}
+
+impl FatalFrame {
+    pub fn vector_name(&self) -> &'static str {
+        VECTOR_NAMES.get(self.kind as usize).copied().unwrap_or("?")
+    }
+}
+
+/// The frame saved by [`fatal`], if the panic came from an unhandled exception.
+pub fn fatal_frame() -> Option<FatalFrame> {
+    if !FATAL_VALID.load(Ordering::Acquire) {
+        return None;
+    }
+    let w = |i: usize| FATAL_WORDS[i].load(Ordering::Relaxed);
+    let mut x = [0; 31];
+    for (i, r) in x.iter_mut().enumerate() {
+        *r = w(i);
+    }
+    Some(FatalFrame {
+        kind: FATAL_KIND.load(Ordering::Relaxed),
+        x,
+        elr: w(31),
+        spsr: w(32),
+        esr: w(33),
+        far: w(34),
+        sp_el0: w(35),
+    })
+}
+
+/// Copies `frame` where the panic report can find it. Plain stores only (this may run before
+/// the MMU is on, when exclusive accesses are not allowed); the first fatal exception wins.
+fn record_fatal(kind: u64, frame: &TrapFrame) {
+    if FATAL_VALID.load(Ordering::Relaxed) {
+        return;
+    }
+    for (i, r) in frame.x.iter().enumerate() {
+        FATAL_WORDS[i].store(*r, Ordering::Relaxed);
+    }
+    FATAL_WORDS[31].store(frame.elr, Ordering::Relaxed);
+    FATAL_WORDS[32].store(frame.spsr, Ordering::Relaxed);
+    FATAL_WORDS[33].store(frame.esr, Ordering::Relaxed);
+    FATAL_WORDS[34].store(frame.far, Ordering::Relaxed);
+    FATAL_WORDS[35].store(frame.sp_el0, Ordering::Relaxed);
+    FATAL_KIND.store(kind, Ordering::Relaxed);
+    FATAL_VALID.store(true, Ordering::Release);
+}
+
 fn fatal(kind: u64, frame: &TrapFrame) -> ! {
+    record_fatal(kind, frame);
     let esr = Esr(frame.esr);
     panic!(
-        "unhandled exception: {} — {} (EC {:#04x}, ISS {:#x})\n  ELR {:#018x}  FAR {:#018x}  SPSR {:#x}\n  x0 {:#x}  x1 {:#x}  x29 {:#x}  x30 {:#x}",
+        "unhandled exception: {} — {} (EC {:#04x}, ISS {:#x})",
         VECTOR_NAMES.get(kind as usize).copied().unwrap_or("?"),
         esr.class_name(),
         esr.class(),
         esr.iss(),
-        frame.elr,
-        frame.far,
-        frame.spsr,
-        frame.x[0],
-        frame.x[1],
-        frame.x[29],
-        frame.x[30],
     )
 }
