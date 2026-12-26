@@ -27,8 +27,6 @@ pub use sched::PRIORITIES;
 pub const IPI_RESCHED: u32 = 2;
 /// Two ticks (20 ms at 100 Hz).
 const SLICE_TICKS: u32 = 2;
-/// 32 KiB kernel stacks.
-const STACK_PAGES: usize = 8;
 pub const PRIO_HIGH: u8 = 0;
 pub const PRIO_NORMAL: u8 = 1;
 pub const PRIO_LOW: u8 = 2;
@@ -106,7 +104,7 @@ fn spawn_inner(
         // Create the context before the thread becomes runnable, under the scheduler lock,
         // so no CPU can pick it up half-built.
         let tid = s.next_tid();
-        let ctx = kcore::thread::create(tid, thread_main, tid, STACK_PAGES, aspace)?;
+        let ctx = kcore::thread::create(tid, thread_main, tid, aspace)?;
         let added = s.add(cpu, priority, idle, false).ok()?;
         if added != tid {
             return None;
