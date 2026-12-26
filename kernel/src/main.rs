@@ -34,6 +34,7 @@ mod bench;
 mod block;
 mod cmdline;
 mod console;
+mod crashtest;
 mod devices;
 mod display;
 mod fatal;
@@ -162,8 +163,7 @@ fn boot(info: &'static BootInfo) -> ! {
         power::off();
     }
     if cmdline.has("crashtest") {
-        kprintln!("crashtest: raising an unhandled exception");
-        kcore::cpu::unhandled_breakpoint();
+        crashtest::run(cmdline.value("crashtest"));
     }
     if cmdline.has("poweroff") {
         power::off();
