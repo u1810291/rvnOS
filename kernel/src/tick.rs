@@ -15,6 +15,8 @@ struct State {
     programmed: u64,
     ticks: u64,
     late: u64,
+    /// Every timer interrupt, whatever its cause (scheduling tick or sleeper deadline).
+    fires: u64,
 }
 
 static PERIOD: BootCell<u64> = BootCell::new();
@@ -25,6 +27,7 @@ static STATE: [IrqCell<State>; MAX_CPUS] = [const {
         programmed: 0,
         ticks: 0,
         late: 0,
+        fires: 0,
     })
 }; MAX_CPUS];
 
@@ -75,6 +78,7 @@ fn on_tick() {
     let cpu = kcore::cpu::id();
     let now = kcore::timer::counter();
     let tick_due = STATE[cpu].with(|s| {
+        s.fires += 1;
         if now < s.deadline {
             return false; // woken early for a sleeper
         }
@@ -117,6 +121,11 @@ pub fn ticks() -> u64 {
 
 pub fn ticks_on(cpu: usize) -> u64 {
     STATE.get(cpu).map_or(0, |s| s.with(|s| s.ticks))
+}
+
+/// Timer interrupts taken on `cpu` so far, of either cause.
+pub fn fires_on(cpu: usize) -> u64 {
+    STATE.get(cpu).map_or(0, |s| s.with(|s| s.fires))
 }
 
 /// Late ticks on the calling CPU.
