@@ -124,6 +124,7 @@ fn boot(info: &'static BootInfo) -> ! {
         kprintln!("boot: continuing with a degraded device set");
     }
     if interrupts::is_ready() {
+        kcore::mm::kstack::set_linear(cmdline.value("kstack") == Some("linear"));
         match sched::init() {
             Ok(()) => timeline::mark("sched"),
             Err(e) => kprintln!("boot: scheduler not started: {e}"),
