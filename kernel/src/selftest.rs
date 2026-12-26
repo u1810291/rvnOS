@@ -824,6 +824,8 @@ const FP_STATE: u64 = 9;
 const PAN: u64 = 10;
 const FB_HOLD: u64 = 11;
 const FB_CONTEND: u64 = 12;
+const SYS_SWEEP: u64 = 16; // SYS-001; keep in sync with user/init
+const REGS_SPIN: u64 = 17; // SCH-001; keep in sync with user/init
 const FB_MARKER: u32 = 0x0012_3456; // keep in sync with user/init
 
 fn run_user(name: &'static str, cpu: usize, mode: u64, aux: u64) -> Option<Status> {
@@ -1012,6 +1014,65 @@ fn user_tests(r: &mut Results) {
         "user-survivor",
         s == Some(Status::Exited(0)),
         format_args!("process sleeping through the faults above finished normally: {s:?}"),
+    );
+
+    // SYS-001: every undefined syscall number answers ENOSYS, every defined one stays inside its
+    // documented results for hostile arguments, no register but x0 changes, the self-test-only
+    // probe stays refused, and the kernel is intact afterwards (same free frames, no orphans).
+    let frames_pre_sweep = kcore::mm::frame_stats().0;
+    let sweep = process::spawn("sys-sweep", process::INIT_ELF, other, SYS_SWEEP, 0)
+        .ok()
+        .map(|p| (p, process::wait(p, 120_000)));
+    let (sweep_status, sweep_bytes) =
+        sweep.map_or((None, 0), |(p, s)| (s, process::bytes_written(p)));
+    let settled = wait_until(3000, || kcore::mm::frame_stats().0 == frames_pre_sweep);
+    r.check(
+        "user-syscall-sweep",
+        sweep_status == Some(Status::Exited(0)) && settled,
+        format_args!(
+            "hostile-argument sweep of every syscall number: {sweep_status:?} ({sweep_bytes} bytes printed); free frames back to {frames_pre_sweep}: {settled}"
+        ),
+    );
+
+    // SCH-001: four processes share one CPU and each re-verifies its own pattern in every
+    // general, vector, flag and FPCR register it can hold, with no system call, so every
+    // switch between them is a timer preemption at an arbitrary instruction. None may see a
+    // change. The run lasts 2 s: at a 2-tick (20 ms) slice that is about 100 slices, so at
+    // least half of that, and some for each process, proves the switches really happened.
+    let spinners: Vec<_> = ["regs-a", "regs-b", "regs-c", "regs-d"]
+        .into_iter()
+        .filter_map(|n| process::spawn(n, process::INIT_ELF, other, REGS_SPIN, 0).ok())
+        .collect();
+    sched::sleep_ms(2000);
+    let switches: Vec<u64> = sched::threads()
+        .into_iter()
+        .filter(|t| t.name.starts_with("regs-"))
+        .map(|t| t.switches)
+        .collect();
+    for p in &spinners {
+        process::kill(*p);
+    }
+    let ends: Vec<_> = spinners.iter().map(|p| process::wait(*p, 5000)).collect();
+    let killed = ends.iter().all(|s| {
+        matches!(
+            s,
+            Some(Status::Killed {
+                reason: "killed",
+                ..
+            })
+        )
+    });
+    let total: u64 = switches.iter().sum();
+    r.check(
+        "user-preempt-registers",
+        spinners.len() == 4
+            && killed
+            && switches.len() == 4
+            && total >= 50
+            && switches.iter().all(|&s| s >= 5),
+        format_args!(
+            "4 processes verifying x0-x23, q0-q28, NZCV, FPCR for 2 s: {total} switch-ins {switches:?}, ends {ends:?}"
+        ),
     );
 
     // Every address space (pages, tables, root, ASID) and kernel stack is returned.

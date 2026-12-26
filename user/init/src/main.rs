@@ -41,6 +41,13 @@ pub const BENCH_YIELD: u64 = 14;
 /// and with a random pause before each call (every phase of the tick). `aux` packs the samples
 /// per case (bits 0-15) and the tick period in microseconds (bits 16-47).
 pub const BENCH_SLEEP: u64 = 15;
+/// SYS-001 (docs/kernel/TEST-PLAN.md): calls every defined syscall with hostile arguments and
+/// every other number, checking results against the documented set and that no register but x0
+/// changes. Prints one summary line and the first failures; exit code 0 = no failure.
+pub const SYS_SWEEP: u64 = 16;
+/// SCH-001 (docs/kernel/TEST-PLAN.md): spins re-verifying every register it can hold, with no
+/// system call, until killed; exits 1 if any register ever changed under preemption.
+pub const REGS_SPIN: u64 = 17;
 /// Colour of the marker pixel at (3, 2) that `FB_HOLD` draws, checked by the kernel self-test.
 pub const FB_MARKER: u32 = 0x0012_3456;
 
@@ -140,6 +147,8 @@ fn main(mode: u64, aux: u64) -> i64 {
         BENCH_SOLO => bench_solo(),
         BENCH_YIELD => bench_yield(),
         BENCH_SLEEP => bench_sleep(aux),
+        SYS_SWEEP => sys_sweep(pid),
+        REGS_SPIN => regs_spin(pid),
         PAN => {
             let user = sys::pan_probe(core::ptr::addr_of!(MARK) as u64);
             let kernel = sys::pan_probe(aux);
@@ -392,4 +401,587 @@ fn bench_sleep(aux: u64) -> i64 {
         }
     }
     0
+}
+
+/// Result of one raw syscall and whether every register but x0 came back unchanged (the ABI of
+/// `ulib`: "all other registers are preserved").
+fn raw_call(nr: u64, a0: u64, a1: u64, a2: u64) -> (i64, bool) {
+    const P: [u64; 14] = [
+        0x1111_1111_1111_1111,
+        0x2222_2222_2222_2222,
+        0x3333_3333_3333_3333,
+        0x4444_4444_4444_4444,
+        0x5555_5555_5555_5555,
+        0x6666_6666_6666_6666,
+        0x7777_7777_7777_7777,
+        0x8888_8888_8888_8888,
+        0x9999_9999_9999_9999,
+        0xaaaa_aaaa_aaaa_aaaa,
+        0xbbbb_bbbb_bbbb_bbbb,
+        0xcccc_cccc_cccc_cccc,
+        0xdddd_dddd_dddd_dddd,
+        0xeeee_eeee_eeee_eeee,
+    ];
+    let ret: u64;
+    let (o1, o2, o3, o4, o5, o6, o7, o8): (u64, u64, u64, u64, u64, u64, u64, u64);
+    let (o9, o10, o11, o12, o13, o14, o15): (u64, u64, u64, u64, u64, u64, u64);
+    // SAFETY (user code): `svc` with the kernel's documented ABI; the registers are checked
+    // after the call.
+    unsafe {
+        core::arch::asm!("svc #0",
+            inlateout("x0") a0 => ret,
+            inlateout("x1") a1 => o1,
+            inlateout("x2") a2 => o2,
+            inlateout("x3") P[0] => o3,
+            inlateout("x4") P[1] => o4,
+            inlateout("x5") P[2] => o5,
+            inlateout("x6") P[3] => o6,
+            inlateout("x7") P[4] => o7,
+            inlateout("x8") nr => o8,
+            inlateout("x9") P[5] => o9,
+            inlateout("x10") P[6] => o10,
+            inlateout("x11") P[7] => o11,
+            inlateout("x12") P[8] => o12,
+            inlateout("x13") P[9] => o13,
+            inlateout("x14") P[10] => o14,
+            inlateout("x15") P[11] => o15,
+            options(nostack));
+    }
+    let kept = o1 == a1
+        && o2 == a2
+        && o8 == nr
+        && [o3, o4, o5, o6, o7] == [P[0], P[1], P[2], P[3], P[4]]
+        && [o9, o10, o11, o12, o13, o14, o15] == [P[5], P[6], P[7], P[8], P[9], P[10], P[11]];
+    (ret as i64, kept)
+}
+
+static DOTS: [u8; 4096] = [b'.'; 4096];
+
+struct Sweep {
+    calls: u64,
+    failures: u64,
+    pid: u64,
+}
+
+impl Sweep {
+    /// Calls and records a failure (printing the first few) unless `ok(result)` holds.
+    fn call(&mut self, nr: u64, a: [u64; 3], ok: impl Fn(i64) -> bool) {
+        let (r, kept) = raw_call(nr, a[0], a[1], a[2]);
+        self.calls += 1;
+        if !kept || !ok(r) {
+            self.failures += 1;
+            if self.failures <= 8 {
+                println!(
+                    "[pid {}] sys-sweep FAIL: nr {nr:#x} args {:#x} {:#x} {:#x} -> {r} ({})",
+                    self.pid,
+                    a[0],
+                    a[1],
+                    a[2],
+                    if kept {
+                        "unexpected result"
+                    } else {
+                        "a register changed"
+                    }
+                );
+            }
+        }
+    }
+}
+
+fn sys_sweep(pid: u64) -> i64 {
+    use sys::{EBUSY, EFAULT, EINVAL, EIO, ENODEV, ENOSYS};
+    let sp: u64;
+    // SAFETY (user code): reads the stack pointer.
+    unsafe { core::arch::asm!("mov {}, sp", out(reg) sp, options(nomem, nostack)) };
+    // The stack is 16 pages ending at a 64 KiB boundary (kernel/src/process.rs: STACK_TOP,
+    // STACK_PAGES; keep in sync); above and below it nothing is mapped.
+    let stack_top = (sp | 0xffff) + 1;
+    let stack_base = stack_top - 16 * 4096;
+    let dots = DOTS.as_ptr() as u64;
+    let kernel = 0xffff_0000_0040_0000_u64;
+    let args = [
+        0,
+        1,
+        0xffff_ffff,
+        1 << 31,
+        1 << 32,
+        1 << 63,
+        u64::MAX,
+        dots,
+        dots + 1,
+        stack_top,
+        kernel,
+    ];
+    let mut s = Sweep {
+        calls: 0,
+        failures: 0,
+        pid,
+    };
+
+    // Unknown numbers: always ENOSYS, whatever the arguments. The low range with a reduced
+    // argument set, the special numbers (powers of two and their predecessors, the probe
+    // number that must stay refused, the top of the range) with all of them.
+    let small = [0, 1, u64::MAX, dots];
+    for nr in 11..=255u64 {
+        for &a0 in &small {
+            for &a1 in &small {
+                for &a2 in &small {
+                    s.call(nr, [a0, a1, a2], |r| r == ENOSYS);
+                }
+            }
+        }
+    }
+    let mut special = [0u64; 140];
+    let mut n = 0;
+    for bit in 0..64u32 {
+        for v in [1u64 << bit, (1u64 << bit).wrapping_sub(1)] {
+            if v > 255 && !special[..n].contains(&v) && n < special.len() {
+                special[n] = v;
+                n += 1;
+            }
+        }
+    }
+    for v in [0x100, 0x101, 0x1ff, 0x200, u64::MAX - 1, u64::MAX] {
+        if !special[..n].contains(&v) && n < special.len() {
+            special[n] = v;
+            n += 1;
+        }
+    }
+    for &nr in &special[..n] {
+        for &a0 in &args {
+            for &a1 in &args {
+                for &a2 in &args {
+                    s.call(nr, [a0, a1, a2], |r| r == ENOSYS);
+                }
+            }
+        }
+    }
+
+    // Side-effect free syscalls: any arguments.
+    let my_pid = pid as i64;
+    for &a0 in &args {
+        for &a1 in &args {
+            for &a2 in &args {
+                s.call(sys::YIELD, [a0, a1, a2], |r| r == 0);
+                s.call(sys::GETPID, [a0, a1, a2], |r| r == my_pid);
+                s.call(sys::DISPLAY_INFO, [a0, a1, a2], |r| r == ENODEV || r >= 0);
+            }
+        }
+    }
+    // clock: 0 = counter, 1 = frequency, anything else EINVAL.
+    let freq = sys::clock_frequency() as i64;
+    for &a0 in &args {
+        for &a1 in &args {
+            s.call(sys::CLOCK, [a0, a1, a1], |r| match a0 {
+                0 => r > 0,
+                1 => r == freq,
+                _ => r == EINVAL,
+            });
+        }
+    }
+    for ms in [0, 1, 2] {
+        s.call(sys::SLEEP_MS, [ms, u64::MAX, 7], |r| r == 0);
+    }
+    // read_input with max = 0 is the presence check, whatever the pointer.
+    for &a0 in &args {
+        s.call(sys::READ_INPUT, [a0, 0, 0], |r| r >= 0 || r == ENODEV);
+    }
+
+    // write(fd, buf, len): a count, EFAULT for a bad range, EINVAL for a bad descriptor.
+    // A valid buffer is DOTS (4096 bytes); the kernel clamps `len` to 4096.
+    let w = sys::WRITE;
+    for fd in [1u64, 2] {
+        for (buf, len, want) in [
+            (dots, 0, 0),
+            (dots, 1, 1),
+            (dots + 1, 1, 1),
+            (dots, 16, 16),
+            (0, 0, 0),
+            (u64::MAX, 0, 0),
+            (0, 1, EFAULT),
+            (1, 1, EFAULT),
+            (u64::MAX, 1, EFAULT),
+            (u64::MAX - 3, 16, EFAULT),
+            (kernel, 1, EFAULT),
+            (stack_top - 8, 16, EFAULT),
+            (stack_base - 8, 16, EFAULT),
+            (1 << 63, 4096, EFAULT),
+            (0, u64::MAX, EFAULT),
+        ] {
+            s.call(w, [fd, buf, len], |r| r == want);
+        }
+    }
+    s.call(w, [1, dots, 4096], |r| r == 4096);
+    s.call(w, [1, dots, u64::MAX], |r| r == 4096); // clamped, not an error
+    for fd in [0u64, 3, 255, 1 << 32, 1 << 63, u64::MAX] {
+        s.call(w, [fd, dots, 1], |r| r == EINVAL);
+    }
+
+    // Display: arbitrary rectangles must be refused or clipped, never crash the kernel.
+    let xy = [
+        0,
+        (1 << 32) | 1,
+        0xffff_ffff,
+        u64::MAX,
+        0x7fff_ffff_7fff_ffff,
+        1 << 63,
+    ];
+    let size = [
+        0,
+        (1 << 32) | 1,
+        u64::MAX,
+        0xffff_ffff,
+        1 << 32,
+        0x7fff_ffff_7fff_ffff,
+    ];
+    let color = [0, 0x00ff_ffff, u64::MAX];
+    for &p in &xy {
+        for &q in &size {
+            for &c in &color {
+                s.call(sys::FILL_RECT, [p, q, c], |r| {
+                    matches!(r, 0 | EBUSY | ENODEV | EIO)
+                });
+            }
+            s.call(sys::FB_FLUSH, [p, q, 0], |r| r == EBUSY); // not the compositor yet
+        }
+    }
+    // fb_map at addresses outside user space or misaligned must not map.
+    for va in [
+        0u64,
+        1,
+        0xfff,
+        1 << 32,
+        u64::MAX,
+        kernel,
+        stack_top + 0x1000,
+    ] {
+        s.call(sys::FB_MAP, [va, 0, 0], |r| {
+            matches!(r, EINVAL | ENODEV | EBUSY)
+        });
+    }
+    // Become the compositor, then flush hostile rectangles.
+    let mapped = raw_call(sys::FB_MAP, ulib::fb::BASE, 0, 0).0;
+    s.calls += 1;
+    if !(mapped > 0 || mapped == ENODEV) {
+        s.failures += 1;
+        println!("[pid {pid}] sys-sweep FAIL: fb_map at the documented address -> {mapped}");
+    }
+    if mapped > 0 {
+        for &p in &xy {
+            for &q in &size {
+                s.call(sys::FB_FLUSH, [p, q, 0], |r| r == 0 || r == EIO);
+                s.call(sys::FILL_RECT, [p, q, 1], |r| r == EBUSY);
+            }
+        }
+        // A second fb_map from the owner is refused, not a second mapping.
+        s.call(sys::FB_MAP, [ulib::fb::BASE, 0, 0], |r| r == EBUSY);
+    }
+    // Still the same process after all of it.
+    s.call(sys::GETPID, [0, 0, 0], |r| r == my_pid);
+    println!(
+        "[pid {pid}] sys-sweep: {} calls, {} failures",
+        s.calls, s.failures
+    );
+    i64::from(s.failures != 0)
+}
+
+/// One block of the SCH-001 check: loads x0-x18, x20-x23, q0-q28, NZCV and FPCR from the
+/// patterns, then re-verifies all of them `iterations` times with no system call, and returns a
+/// bit set: 1 = a general register changed, 2 = a vector register, 4 = the flags, 8 = FPCR.
+/// Whatever interrupts this block (the timer tick, a preemption by another process) must give
+/// every register back. x24-x28 are the checker's own (accumulator, scratch, counter, pattern
+/// bases); x19 is reserved by LLVM, and x29, x30 and sp cannot be asm operands.
+fn spin_block(gpr: &[u64; 32], vec: &[u128; 32], iterations: u64) -> u64 {
+    let result: u64;
+    // SAFETY (user code): loads and compares through two valid pattern arrays; only the
+    // registers named below are written.
+    unsafe {
+        core::arch::asm!(
+                "ldr x25, [x28, #240]",
+                "msr nzcv, x25",
+                "ldr x25, [x28, #248]",
+                "msr fpcr, x25",
+                "ldr x0, [x28, #0]",
+                "ldr x1, [x28, #8]",
+                "ldr x2, [x28, #16]",
+                "ldr x3, [x28, #24]",
+                "ldr x4, [x28, #32]",
+                "ldr x5, [x28, #40]",
+                "ldr x6, [x28, #48]",
+                "ldr x7, [x28, #56]",
+                "ldr x8, [x28, #64]",
+                "ldr x9, [x28, #72]",
+                "ldr x10, [x28, #80]",
+                "ldr x11, [x28, #88]",
+                "ldr x12, [x28, #96]",
+                "ldr x13, [x28, #104]",
+                "ldr x14, [x28, #112]",
+                "ldr x15, [x28, #120]",
+                "ldr x16, [x28, #128]",
+                "ldr x17, [x28, #136]",
+                "ldr x18, [x28, #144]",
+                "ldr x20, [x28, #160]",
+                "ldr x21, [x28, #168]",
+                "ldr x22, [x28, #176]",
+                "ldr x23, [x28, #184]",
+                "ldp q0, q1, [x27, #0]",
+                "ldp q2, q3, [x27, #32]",
+                "ldp q4, q5, [x27, #64]",
+                "ldp q6, q7, [x27, #96]",
+                "ldp q8, q9, [x27, #128]",
+                "ldp q10, q11, [x27, #160]",
+                "ldp q12, q13, [x27, #192]",
+                "ldp q14, q15, [x27, #224]",
+                "ldp q16, q17, [x27, #256]",
+                "ldp q18, q19, [x27, #288]",
+                "ldp q20, q21, [x27, #320]",
+                "ldp q22, q23, [x27, #352]",
+                "ldp q24, q25, [x27, #384]",
+                "ldp q26, q27, [x27, #416]",
+                "ldr q28, [x27, #448]",
+                "mov x24, xzr",
+                "movi v30.2d, #0",
+                "2:",
+                "ldr x25, [x28, #0]",
+                "eor x25, x25, x0",
+                "orr x24, x24, x25",
+                "ldr x25, [x28, #8]",
+                "eor x25, x25, x1",
+                "orr x24, x24, x25",
+                "ldr x25, [x28, #16]",
+                "eor x25, x25, x2",
+                "orr x24, x24, x25",
+                "ldr x25, [x28, #24]",
+                "eor x25, x25, x3",
+                "orr x24, x24, x25",
+                "ldr x25, [x28, #32]",
+                "eor x25, x25, x4",
+                "orr x24, x24, x25",
+                "ldr x25, [x28, #40]",
+                "eor x25, x25, x5",
+                "orr x24, x24, x25",
+                "ldr x25, [x28, #48]",
+                "eor x25, x25, x6",
+                "orr x24, x24, x25",
+                "ldr x25, [x28, #56]",
+                "eor x25, x25, x7",
+                "orr x24, x24, x25",
+                "ldr x25, [x28, #64]",
+                "eor x25, x25, x8",
+                "orr x24, x24, x25",
+                "ldr x25, [x28, #72]",
+                "eor x25, x25, x9",
+                "orr x24, x24, x25",
+                "ldr x25, [x28, #80]",
+                "eor x25, x25, x10",
+                "orr x24, x24, x25",
+                "ldr x25, [x28, #88]",
+                "eor x25, x25, x11",
+                "orr x24, x24, x25",
+                "ldr x25, [x28, #96]",
+                "eor x25, x25, x12",
+                "orr x24, x24, x25",
+                "ldr x25, [x28, #104]",
+                "eor x25, x25, x13",
+                "orr x24, x24, x25",
+                "ldr x25, [x28, #112]",
+                "eor x25, x25, x14",
+                "orr x24, x24, x25",
+                "ldr x25, [x28, #120]",
+                "eor x25, x25, x15",
+                "orr x24, x24, x25",
+                "ldr x25, [x28, #128]",
+                "eor x25, x25, x16",
+                "orr x24, x24, x25",
+                "ldr x25, [x28, #136]",
+                "eor x25, x25, x17",
+                "orr x24, x24, x25",
+                "ldr x25, [x28, #144]",
+                "eor x25, x25, x18",
+                "orr x24, x24, x25",
+                "ldr x25, [x28, #160]",
+                "eor x25, x25, x20",
+                "orr x24, x24, x25",
+                "ldr x25, [x28, #168]",
+                "eor x25, x25, x21",
+                "orr x24, x24, x25",
+                "ldr x25, [x28, #176]",
+                "eor x25, x25, x22",
+                "orr x24, x24, x25",
+                "ldr x25, [x28, #184]",
+                "eor x25, x25, x23",
+                "orr x24, x24, x25",
+                "ldr q31, [x27, #0]",
+                "eor v29.16b, v0.16b, v31.16b",
+                "orr v30.16b, v30.16b, v29.16b",
+                "ldr q31, [x27, #16]",
+                "eor v29.16b, v1.16b, v31.16b",
+                "orr v30.16b, v30.16b, v29.16b",
+                "ldr q31, [x27, #32]",
+                "eor v29.16b, v2.16b, v31.16b",
+                "orr v30.16b, v30.16b, v29.16b",
+                "ldr q31, [x27, #48]",
+                "eor v29.16b, v3.16b, v31.16b",
+                "orr v30.16b, v30.16b, v29.16b",
+                "ldr q31, [x27, #64]",
+                "eor v29.16b, v4.16b, v31.16b",
+                "orr v30.16b, v30.16b, v29.16b",
+                "ldr q31, [x27, #80]",
+                "eor v29.16b, v5.16b, v31.16b",
+                "orr v30.16b, v30.16b, v29.16b",
+                "ldr q31, [x27, #96]",
+                "eor v29.16b, v6.16b, v31.16b",
+                "orr v30.16b, v30.16b, v29.16b",
+                "ldr q31, [x27, #112]",
+                "eor v29.16b, v7.16b, v31.16b",
+                "orr v30.16b, v30.16b, v29.16b",
+                "ldr q31, [x27, #128]",
+                "eor v29.16b, v8.16b, v31.16b",
+                "orr v30.16b, v30.16b, v29.16b",
+                "ldr q31, [x27, #144]",
+                "eor v29.16b, v9.16b, v31.16b",
+                "orr v30.16b, v30.16b, v29.16b",
+                "ldr q31, [x27, #160]",
+                "eor v29.16b, v10.16b, v31.16b",
+                "orr v30.16b, v30.16b, v29.16b",
+                "ldr q31, [x27, #176]",
+                "eor v29.16b, v11.16b, v31.16b",
+                "orr v30.16b, v30.16b, v29.16b",
+                "ldr q31, [x27, #192]",
+                "eor v29.16b, v12.16b, v31.16b",
+                "orr v30.16b, v30.16b, v29.16b",
+                "ldr q31, [x27, #208]",
+                "eor v29.16b, v13.16b, v31.16b",
+                "orr v30.16b, v30.16b, v29.16b",
+                "ldr q31, [x27, #224]",
+                "eor v29.16b, v14.16b, v31.16b",
+                "orr v30.16b, v30.16b, v29.16b",
+                "ldr q31, [x27, #240]",
+                "eor v29.16b, v15.16b, v31.16b",
+                "orr v30.16b, v30.16b, v29.16b",
+                "ldr q31, [x27, #256]",
+                "eor v29.16b, v16.16b, v31.16b",
+                "orr v30.16b, v30.16b, v29.16b",
+                "ldr q31, [x27, #272]",
+                "eor v29.16b, v17.16b, v31.16b",
+                "orr v30.16b, v30.16b, v29.16b",
+                "ldr q31, [x27, #288]",
+                "eor v29.16b, v18.16b, v31.16b",
+                "orr v30.16b, v30.16b, v29.16b",
+                "ldr q31, [x27, #304]",
+                "eor v29.16b, v19.16b, v31.16b",
+                "orr v30.16b, v30.16b, v29.16b",
+                "ldr q31, [x27, #320]",
+                "eor v29.16b, v20.16b, v31.16b",
+                "orr v30.16b, v30.16b, v29.16b",
+                "ldr q31, [x27, #336]",
+                "eor v29.16b, v21.16b, v31.16b",
+                "orr v30.16b, v30.16b, v29.16b",
+                "ldr q31, [x27, #352]",
+                "eor v29.16b, v22.16b, v31.16b",
+                "orr v30.16b, v30.16b, v29.16b",
+                "ldr q31, [x27, #368]",
+                "eor v29.16b, v23.16b, v31.16b",
+                "orr v30.16b, v30.16b, v29.16b",
+                "ldr q31, [x27, #384]",
+                "eor v29.16b, v24.16b, v31.16b",
+                "orr v30.16b, v30.16b, v29.16b",
+                "ldr q31, [x27, #400]",
+                "eor v29.16b, v25.16b, v31.16b",
+                "orr v30.16b, v30.16b, v29.16b",
+                "ldr q31, [x27, #416]",
+                "eor v29.16b, v26.16b, v31.16b",
+                "orr v30.16b, v30.16b, v29.16b",
+                "ldr q31, [x27, #432]",
+                "eor v29.16b, v27.16b, v31.16b",
+                "orr v30.16b, v30.16b, v29.16b",
+                "ldr q31, [x27, #448]",
+                "eor v29.16b, v28.16b, v31.16b",
+                "orr v30.16b, v30.16b, v29.16b",
+                "sub x26, x26, #1",
+                "cbnz x26, 2b",
+                "mrs x25, nzcv",
+                "and x25, x25, #0xf0000000",
+                "ldr x1, [x28, #240]",
+                "eor x25, x25, x1",
+                "mrs x2, fpcr",
+                "ldr x3, [x28, #248]",
+                "eor x2, x2, x3",
+                "mov x4, v30.d[0]",
+                "mov x5, v30.d[1]",
+                "orr x4, x4, x5",
+                "cmp x24, #0",
+                "cset x0, ne",
+                "cmp x4, #0",
+                "cset x1, ne",
+                "orr x0, x0, x1, lsl #1",
+                "cmp x25, #0",
+                "cset x1, ne",
+                "orr x0, x0, x1, lsl #2",
+                "cmp x2, #0",
+                "cset x1, ne",
+                "orr x0, x0, x1, lsl #3",
+                "msr fpcr, xzr",
+                in("x28") gpr.as_ptr(),
+                in("x27") vec.as_ptr(),
+                inout("x26") iterations => _,
+                lateout("x0") result,
+                out("x1") _,
+                out("x2") _,
+                out("x3") _,
+                out("x4") _,
+                out("x5") _,
+                out("x6") _,
+                out("x7") _,
+                out("x8") _,
+                out("x9") _,
+                out("x10") _,
+                out("x11") _,
+                out("x12") _,
+                out("x13") _,
+                out("x14") _,
+                out("x15") _,
+                out("x16") _,
+                out("x17") _,
+                out("x18") _,
+                out("x20") _,
+                out("x21") _,
+                out("x22") _,
+                out("x23") _,
+                out("x24") _,
+                out("x25") _,
+                out("v0") _, out("v1") _, out("v2") _, out("v3") _, out("v4") _, out("v5") _, out("v6") _, out("v7") _, out("v8") _, out("v9") _, out("v10") _, out("v11") _, out("v12") _, out("v13") _, out("v14") _, out("v15") _, out("v16") _, out("v17") _, out("v18") _, out("v19") _, out("v20") _, out("v21") _, out("v22") _, out("v23") _, out("v24") _, out("v25") _, out("v26") _, out("v27") _, out("v28") _, out("v29") _, out("v30") _, out("v31") _,
+                options(nostack),
+        );
+    }
+    result
+}
+
+/// SCH-001: spins in `spin_block` until killed, exiting with 1 (and saying which class of
+/// register changed) if a block ever reports a difference. The patterns depend on the process
+/// id, so a register leaking from another process cannot match.
+fn regs_spin(pid: u64) -> i64 {
+    let mut gpr = [0u64; 32];
+    let mut vec = [0u128; 32];
+    for (i, g) in gpr.iter_mut().take(24).enumerate() {
+        *g = pid.wrapping_mul(0x0101_0101_0101_0101)
+            ^ ((i as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    }
+    for (j, v) in vec.iter_mut().take(29).enumerate() {
+        let lo = pid.wrapping_mul(0x0123_4567_89ab_cdef)
+            ^ (j as u64 + 1).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let hi = lo.rotate_left(17) ^ 0x94d0_49bb_1331_11eb;
+        *v = u128::from(hi) << 64 | u128::from(lo);
+    }
+    gpr[30] = (pid & 0xf) << 28; // NZCV
+    gpr[31] = (pid & 3) << 22; // FPCR.RMode
+    loop {
+        let bad = spin_block(&gpr, &vec, 20_000);
+        if bad != 0 {
+            println!(
+                "[pid {pid}] regs-spin: registers changed under preemption, classes {bad:#06b} (1 gpr, 2 vector, 4 nzcv, 8 fpcr)"
+            );
+            return 1;
+        }
+    }
 }
