@@ -9,7 +9,10 @@ use crate::devices::Probe;
 pub const HZ: u64 = 100;
 
 struct State {
+    /// Counter value of the next scheduling tick.
     deadline: u64,
+    /// What the timer compare register holds: `deadline`, or an earlier sleeper's deadline.
+    programmed: u64,
     ticks: u64,
     late: u64,
 }
@@ -19,6 +22,7 @@ static FREQUENCY: BootCell<u64> = BootCell::new();
 static STATE: [IrqCell<State>; MAX_CPUS] = [const {
     IrqCell::new(State {
         deadline: 0,
+        programmed: 0,
         ticks: 0,
         late: 0,
     })
@@ -28,6 +32,7 @@ fn arm_first_tick() {
     let period = period();
     STATE[kcore::cpu::id()].with(|s| {
         s.deadline = kcore::timer::counter() + period;
+        s.programmed = s.deadline;
         kcore::timer::set_virtual_deadline(s.deadline);
     });
 }
@@ -63,10 +68,16 @@ pub fn running() -> bool {
     PERIOD.get().is_some()
 }
 
+/// Timer interrupt: either the scheduling tick is due, or only a sleeper's deadline is (the
+/// timer is armed for whichever comes first, see [`arm_wake`]).
 fn on_tick() {
     let period = period();
+    let cpu = kcore::cpu::id();
     let now = kcore::timer::counter();
-    STATE[kcore::cpu::id()].with(|s| {
+    let tick_due = STATE[cpu].with(|s| {
+        if now < s.deadline {
+            return false; // woken early for a sleeper
+        }
         let mut next = s.deadline + period;
         if next <= now {
             next = now + period;
@@ -74,11 +85,29 @@ fn on_tick() {
         }
         s.deadline = next;
         s.ticks += 1;
+        true
+    });
+    // Wakes the sleepers whose deadline has passed; charges the time slice only on a tick.
+    crate::sched::on_timer(cpu, now, tick_due);
+    STATE[cpu].with(|s| {
+        // Every sleeper left has a deadline in the future (the due ones were just woken).
         // Writing a future compare value de-asserts the level-triggered interrupt before EOI.
+        let next = crate::sched::next_wake(cpu).map_or(s.deadline, |d| d.min(s.deadline));
+        s.programmed = next;
         kcore::timer::set_virtual_deadline(next);
     });
-    let cpu = kcore::cpu::id();
-    crate::sched::on_tick(cpu, ticks_on(cpu));
+}
+
+/// Makes the timer fire at counter value `deadline` if that is earlier than what it is armed
+/// for, so a sleeper wakes at its deadline instead of at the next tick. Call on the CPU the
+/// sleeper is pinned to, with interrupts masked, after registering the deadline.
+pub fn arm_wake(deadline: u64) {
+    STATE[kcore::cpu::id()].with(|s| {
+        if deadline < s.programmed {
+            s.programmed = deadline;
+            kcore::timer::set_virtual_deadline(deadline);
+        }
+    });
 }
 
 /// Ticks on the calling CPU.

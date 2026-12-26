@@ -181,3 +181,304 @@ fn truncated_and_corrupted_input_never_panics() {
         let _ = parse(&bad);
     }
 }
+
+// ---- FUZZ-001 (docs/kernel/TEST-PLAN.md): structure-aware mutation with a safety oracle ----
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n.max(1) as u64) as usize
+    }
+}
+
+/// Values that break unchecked arithmetic: zero, page edges, the sign bit, the top of u64, and
+/// the loader's own size limit.
+fn boundary(rng: &mut Rng, len: usize) -> u64 {
+    const FIXED: [u64; 20] = [
+        0,
+        1,
+        2,
+        7,
+        8,
+        0xfff,
+        0x1000,
+        0x1001,
+        0xffff,
+        0x1_0000,
+        0x7fff_ffff,
+        0x8000_0000,
+        0xffff_ffff,
+        0x1_0000_0000,
+        1 << 47,
+        (1 << 63) - 1,
+        1 << 63,
+        u64::MAX - 0xfff,
+        u64::MAX - 1,
+        u64::MAX,
+    ];
+    match rng.below(FIXED.len() + 6) {
+        i if i < FIXED.len() => FIXED[i],
+        20 => len as u64,
+        21 => len as u64 + 1,
+        22 => (len as u64).saturating_sub(1),
+        23 => elf::MAX_IMAGE,
+        24 => elf::MAX_IMAGE + 1,
+        _ => elf::MAX_IMAGE - 0x1000,
+    }
+}
+
+fn mutate(rng: &mut Rng, seed: &[u8], other: &[u8]) -> Vec<u8> {
+    let mut b = seed.to_vec();
+    for _ in 0..1 + rng.below(3) {
+        match rng.below(7) {
+            // A whole 8, 4 or 2 byte field replaced by a boundary value (hits header, program
+            // header, dynamic and relocation fields alike, whatever their offset).
+            0..=2 => {
+                let width = [8, 4, 2][rng.below(3)];
+                if b.len() >= width {
+                    let at = rng.below(b.len() - width + 1) & !(width - 1);
+                    let v = boundary(rng, b.len()).to_le_bytes();
+                    b[at..at + width].copy_from_slice(&v[..width]);
+                }
+            }
+            3 => {
+                if !b.is_empty() {
+                    let i = rng.below(b.len());
+                    b[i] ^= 1 << rng.below(8);
+                }
+            }
+            4 => {
+                let keep = rng.below(b.len() + 1);
+                b.truncate(keep);
+            }
+            5 => {
+                if !b.is_empty() {
+                    let at = rng.below(b.len());
+                    let n = (1 + rng.below(40)).min(b.len() - at);
+                    b.drain(at..at + n);
+                }
+            }
+            _ => {
+                if !other.is_empty() {
+                    let from = rng.below(other.len());
+                    let n = (1 + rng.below(80)).min(other.len() - from);
+                    let at = rng.below(b.len() + 1);
+                    b.splice(at..at, other[from..from + n].iter().copied());
+                }
+            }
+        }
+    }
+    b
+}
+
+/// What the loader relies on: an accepted image can be loaded without a panic and obeys the
+/// layout rules the crate documents.
+fn assert_safe(data: &[u8], image: &elf::Image) {
+    for s in &image.segments {
+        assert!(s.filesz <= s.memsz, "filesz > memsz: {s:?}");
+        let end = s
+            .offset
+            .checked_add(s.filesz)
+            .expect("offset + filesz overflows");
+        assert!(
+            end <= data.len() as u64,
+            "segment bytes outside the file: {s:?}"
+        );
+        let _ = image.file_bytes(data, s); // the loader's slice must not panic
+        let (lo, hi) = s.pages();
+        assert!(lo < hi, "empty or inverted page range: {s:?}");
+        assert!(
+            !(s.writable && s.executable),
+            "writable and executable: {s:?}"
+        );
+    }
+    let (lo, hi) = image.extent();
+    assert!(hi - lo <= elf::MAX_IMAGE, "image larger than MAX_IMAGE");
+    for (i, a) in image.segments.iter().enumerate() {
+        for b in &image.segments[i + 1..] {
+            let (al, ah) = a.pages();
+            let (bl, bh) = b.pages();
+            if al < bh && bl < ah {
+                assert!(
+                    (a.readable, a.writable, a.executable)
+                        == (b.readable, b.writable, b.executable),
+                    "segments share a page with different permissions: {a:?} {b:?}"
+                );
+            }
+        }
+    }
+    assert!(
+        image
+            .segments
+            .iter()
+            .any(|s| s.executable && image.entry >= s.vaddr && image.entry < s.vaddr + s.memsz),
+        "entry {:#x} not inside an executable segment",
+        image.entry
+    );
+    for r in &image.relocations {
+        let end = r
+            .offset
+            .checked_add(8)
+            .expect("relocation offset overflows");
+        assert!(
+            image
+                .segments
+                .iter()
+                .any(|s| r.offset >= s.vaddr && end <= s.vaddr + s.memsz),
+            "relocation at {:#x} outside the image",
+            r.offset
+        );
+    }
+}
+
+fn seeds() -> Vec<Vec<u8>> {
+    let mut tiny = Builder::new();
+    tiny.e_type = 2; // ET_EXEC
+    tiny = tiny.seg(1, R | X, 0x1000, vec![0xd5; 16], 16);
+    vec![
+        program().build(),
+        tiny.build(),
+        program().seg(1, R, 0x6000, vec![1; 64], 128).build(),
+    ]
+}
+
+fn iterations() -> u64 {
+    std::env::var("FUZZ_ITERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(20_000)
+}
+
+/// Runs `iters` mutations per seed on a worker thread; a hang (no progress for 30 s) or a
+/// panic fails the test, naming the iteration and saving the input.
+#[test]
+fn structure_aware_mutations_never_panic_hang_or_yield_an_unsafe_image() {
+    static PROGRESS: AtomicU64 = AtomicU64::new(0);
+    let (tx, rx) = mpsc::channel::<Result<(), String>>();
+    std::thread::spawn(move || {
+        let seeds = seeds();
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        let mut accepted = 0u64;
+        for iter in 0..iterations() {
+            for (si, seed) in seeds.iter().enumerate() {
+                let input = mutate(&mut rng, seed, &seeds[(si + 1) % seeds.len()]);
+                PROGRESS.fetch_add(1, Ordering::Relaxed);
+                let r = catch_unwind(AssertUnwindSafe(|| {
+                    if let Ok(image) = parse(&input) {
+                        assert_safe(&input, &image);
+                        1u64
+                    } else {
+                        0
+                    }
+                }));
+                match r {
+                    Ok(n) => accepted += n,
+                    Err(e) => {
+                        let msg = e
+                            .downcast_ref::<String>()
+                            .cloned()
+                            .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+                            .unwrap_or_default();
+                        let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+                            .join(format!("elf-fuzz-crash-{si}-{iter}.bin"));
+                        let _ = std::fs::write(&path, &input);
+                        let _ = tx.send(Err(format!(
+                            "seed {si}, iteration {iter}: {msg}; input saved to {}",
+                            path.display()
+                        )));
+                        return;
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "elf fuzz: {} inputs, {accepted} accepted and checked by the oracle",
+            iterations() * 3
+        );
+        // The mutator must still reach valid files, or the oracle never runs.
+        let _ = tx.send(if accepted > 0 {
+            Ok(())
+        } else {
+            Err("no mutated input was ever accepted".into())
+        });
+    });
+    let (mut last, mut stuck) = (0, 0);
+    loop {
+        match rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(r) => return r.unwrap(),
+            Err(_) => {
+                let now = PROGRESS.load(Ordering::Relaxed);
+                stuck = if now == last { stuck + 1 } else { 0 };
+                last = now;
+                assert!(
+                    stuck < 3,
+                    "no progress for 30 s after {now} inputs: parse() hangs"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_oracle_rejects_images_the_loader_must_never_see() {
+    // Controls: hand-made images that violate each rule must trip `assert_safe`.
+    let data = vec![0u8; 64];
+    let good = elf::Segment {
+        vaddr: 0x1000,
+        memsz: 32,
+        offset: 0,
+        filesz: 32,
+        readable: true,
+        writable: false,
+        executable: true,
+    };
+    let image = |segments: Vec<elf::Segment>, entry| elf::Image {
+        entry,
+        position_independent: true,
+        segments,
+        relocations: vec![],
+    };
+    assert_safe(&data, &image(vec![good], 0x1000));
+    let bad = [
+        image(
+            vec![elf::Segment {
+                filesz: 4096,
+                memsz: 4096,
+                ..good
+            }],
+            0x1000,
+        ), // bytes outside the file
+        image(
+            vec![elf::Segment {
+                writable: true,
+                ..good
+            }],
+            0x1000,
+        ), // W+X
+        image(vec![good], 0x9000), // entry outside
+        image(
+            vec![elf::Segment {
+                offset: u64::MAX - 4,
+                ..good
+            }],
+            0x1000,
+        ), // offset overflow
+    ];
+    for img in bad {
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| assert_safe(&data, &img))).is_err(),
+            "{img:?}"
+        );
+    }
+}

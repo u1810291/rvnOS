@@ -56,8 +56,10 @@ pub fn run_sleep(samples: u64) {
     let samples = samples.clamp(1, benchcore::SLEEP_SWEEP_MAX_SAMPLES as u64);
     kprintln!("bench: sleep sweep, {samples} samples per case");
     // The analysis needs the tick the kernel really uses, not a copy of the constant.
+    // `sleep=deadline`: sleeps wake at an absolute counter deadline (the analysis expects
+    // `[ms, ms + latency]`); logs from the older tick-counted sleep lack the token.
     kprintln!(
-        "BENCH2 tick hz={} freq={}",
+        "BENCH2 tick hz={} freq={} sleep=deadline",
         crate::tick::HZ,
         crate::tick::frequency()
     );

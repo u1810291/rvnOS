@@ -548,6 +548,21 @@ static TURN: AtomicUsize = AtomicUsize::new(2);
 static PEERS: [AtomicUsize; 2] = [const { AtomicUsize::new(usize::MAX) }; 2];
 static PP_ROUNDS: AtomicU64 = AtomicU64::new(0);
 static PP_DONE: AtomicUsize = AtomicUsize::new(0);
+static WAKE_N: AtomicUsize = AtomicUsize::new(0);
+static WAKE_ORDER: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+static WAKE_US: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Sleeps `ms` and records when it woke (position, length, time slept).
+fn sleeper(ms: usize) {
+    let t0 = kcore::timer::counter();
+    sched::sleep_ms(ms as u64);
+    let took = kcore::timer::ticks_to_us(kcore::timer::counter() - t0, kcore::timer::frequency());
+    let i = WAKE_N.fetch_add(1, Ordering::SeqCst);
+    if i < 3 {
+        WAKE_ORDER[i].store(ms, Ordering::SeqCst);
+        WAKE_US[i].store(took, Ordering::SeqCst);
+    }
+}
 
 use core::sync::atomic::AtomicBool;
 
@@ -657,7 +672,9 @@ fn sched_tests(r: &mut Results, slow: bool) {
         ),
     );
 
-    // Sleep: at least the requested time, at most one tick late (+10 ms slack).
+    // Sleep: never shorter than requested (the deadline is an absolute counter value); the
+    // upper bound is loose because QEMU host jitter is not under our control (the strict check
+    // is the deterministic sleep-sweep row of scripts/test-qemu.sh).
     let t0 = kcore::timer::counter();
     sched::sleep_ms(50);
     let slept = us(kcore::timer::counter() - t0);
@@ -665,6 +682,51 @@ fn sched_tests(r: &mut Results, slow: bool) {
         "sched-sleep",
         (50_000..=80_000).contains(&slept),
         format_args!("sleep_ms(50) took {slept} us"),
+    );
+
+    // Sub-tick sleeps are not rounded up to a 10 ms tick: the median of five 1 ms sleeps is
+    // below 5 ms (the tick-counted implementation gave 10-20 ms), and none is short. A zero
+    // sleep only yields.
+    let mut shorts = [0u64; 5];
+    for s in &mut shorts {
+        let t0 = kcore::timer::counter();
+        sched::sleep_ms(1);
+        *s = us(kcore::timer::counter() - t0);
+    }
+    shorts.sort_unstable();
+    let mut zeros = [0u64; 5];
+    for z in &mut zeros {
+        let t0 = kcore::timer::counter();
+        sched::sleep_ms(0);
+        *z = us(kcore::timer::counter() - t0);
+    }
+    zeros.sort_unstable();
+    r.check(
+        "sched-sleep-subtick",
+        shorts[0] >= 1_000 && shorts[2] < 5_000 && zeros[0] < 1_000,
+        format_args!("sleep_ms(1) x5: {shorts:?} us; sleep_ms(0) x5: {zeros:?} us"),
+    );
+
+    // Deadline order: sleepers pinned to one CPU wake in deadline order, none early.
+    WAKE_N.store(0, Ordering::SeqCst);
+    let sleepers: Vec<_> = [30usize, 10, 20]
+        .into_iter()
+        .filter_map(|ms| sched::spawn(other, PRIO_NORMAL, "sleeper", sleeper, ms))
+        .collect();
+    let finished = wait_until(2_000, || WAKE_N.load(Ordering::SeqCst) == 3);
+    let order: Vec<usize> = WAKE_ORDER
+        .iter()
+        .map(|o| o.load(Ordering::SeqCst))
+        .collect();
+    let elapsed: Vec<u64> = WAKE_US.iter().map(|o| o.load(Ordering::SeqCst)).collect();
+    let none_early = order
+        .iter()
+        .zip(&elapsed)
+        .all(|(&ms, &took)| took >= ms as u64 * 1_000);
+    r.check(
+        "sched-sleep-order",
+        sleepers.len() == 3 && finished && order == [10, 20, 30] && none_early,
+        format_args!("sleepers of 30/10/20 ms woke as {order:?} after {elapsed:?} us"),
     );
 
     // Priority: a high-priority thread spawned onto a CPU busy with a low-priority spinner
@@ -762,6 +824,8 @@ const FP_STATE: u64 = 9;
 const PAN: u64 = 10;
 const FB_HOLD: u64 = 11;
 const FB_CONTEND: u64 = 12;
+const SYS_SWEEP: u64 = 16; // SYS-001; keep in sync with user/init
+const REGS_SPIN: u64 = 17; // SCH-001; keep in sync with user/init
 const FB_MARKER: u32 = 0x0012_3456; // keep in sync with user/init
 
 fn run_user(name: &'static str, cpu: usize, mode: u64, aux: u64) -> Option<Status> {
@@ -950,6 +1014,65 @@ fn user_tests(r: &mut Results) {
         "user-survivor",
         s == Some(Status::Exited(0)),
         format_args!("process sleeping through the faults above finished normally: {s:?}"),
+    );
+
+    // SYS-001: every undefined syscall number answers ENOSYS, every defined one stays inside its
+    // documented results for hostile arguments, no register but x0 changes, the self-test-only
+    // probe stays refused, and the kernel is intact afterwards (same free frames, no orphans).
+    let frames_pre_sweep = kcore::mm::frame_stats().0;
+    let sweep = process::spawn("sys-sweep", process::INIT_ELF, other, SYS_SWEEP, 0)
+        .ok()
+        .map(|p| (p, process::wait(p, 120_000)));
+    let (sweep_status, sweep_bytes) =
+        sweep.map_or((None, 0), |(p, s)| (s, process::bytes_written(p)));
+    let settled = wait_until(3000, || kcore::mm::frame_stats().0 == frames_pre_sweep);
+    r.check(
+        "user-syscall-sweep",
+        sweep_status == Some(Status::Exited(0)) && settled,
+        format_args!(
+            "hostile-argument sweep of every syscall number: {sweep_status:?} ({sweep_bytes} bytes printed); free frames back to {frames_pre_sweep}: {settled}"
+        ),
+    );
+
+    // SCH-001: four processes share one CPU and each re-verifies its own pattern in every
+    // general, vector, flag and FPCR register it can hold, with no system call, so every
+    // switch between them is a timer preemption at an arbitrary instruction. None may see a
+    // change. The run lasts 2 s: at a 2-tick (20 ms) slice that is about 100 slices, so at
+    // least half of that, and some for each process, proves the switches really happened.
+    let spinners: Vec<_> = ["regs-a", "regs-b", "regs-c", "regs-d"]
+        .into_iter()
+        .filter_map(|n| process::spawn(n, process::INIT_ELF, other, REGS_SPIN, 0).ok())
+        .collect();
+    sched::sleep_ms(2000);
+    let switches: Vec<u64> = sched::threads()
+        .into_iter()
+        .filter(|t| t.name.starts_with("regs-"))
+        .map(|t| t.switches)
+        .collect();
+    for p in &spinners {
+        process::kill(*p);
+    }
+    let ends: Vec<_> = spinners.iter().map(|p| process::wait(*p, 5000)).collect();
+    let killed = ends.iter().all(|s| {
+        matches!(
+            s,
+            Some(Status::Killed {
+                reason: "killed",
+                ..
+            })
+        )
+    });
+    let total: u64 = switches.iter().sum();
+    r.check(
+        "user-preempt-registers",
+        spinners.len() == 4
+            && killed
+            && switches.len() == 4
+            && total >= 50
+            && switches.iter().all(|&s| s >= 5),
+        format_args!(
+            "4 processes verifying x0-x23, q0-q28, NZCV, FPCR for 2 s: {total} switch-ins {switches:?}, ends {ends:?}"
+        ),
     );
 
     // Every address space (pages, tables, root, ASID) and kernel stack is returned.

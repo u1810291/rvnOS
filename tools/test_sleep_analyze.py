@@ -16,9 +16,9 @@ spec.loader.exec_module(sa)
 MS = [0, 1, 2, 5, 9, 10, 11, 15, 19, 20, 21, 50, 99, 100]
 
 
-def log(override=None, drop=None):
+def log(override=None, drop=None, deadline=False):
     """A sweep that follows the model exactly, with 3 samples per case."""
-    lines = ["BENCH2 tick hz=100 freq=62500000"]
+    lines = ["BENCH2 tick hz=100 freq=62500000" + (" sleep=deadline" if deadline else "")]
     for ms in MS:
         k = max(1, -(-ms // 10))
         lo, hi = k * 10000, k * 10000 + 10000
@@ -26,6 +26,8 @@ def log(override=None, drop=None):
             if drop == (ms, v):
                 continue
             xs = [lo + 100, (lo + hi) // 2, hi]
+            if deadline:
+                xs = [ms * 1000, ms * 1000 + 2, ms * 1000 + 500]
             if override and (ms, v) in override:
                 xs = override[(ms, v)]
             lines.append(f"BENCH2 sleep_sweep ms={ms} variant={v} n={len(xs)} us={','.join(map(str, xs))}")
@@ -73,6 +75,24 @@ class SleepAnalyze(unittest.TestCase):
         # sleep_ms(0): every sample is above 0 + 10 ms in the model window (10, 20].
         self.assertIn("CONTRACT", out)
         self.assertNotIn("CONTRACT ('within one tick after ms'): 0 ", out)
+
+    def test_deadline_model_passes_strictly_and_flags_late_wakeups(self):
+        code, out = run(log(deadline=True), "--strict-model")
+        self.assertEqual(code, 0)
+        self.assertIn("sleep implementation: deadline", out)
+        # 3 ms late is far beyond interrupt latency.
+        late = log({(20, "b2b"): [20002, 20003, 23000]}, deadline=True)
+        self.assertEqual(run(late)[0], 0)
+        self.assertEqual(run(late, "--strict-model")[0], 1)
+
+    def test_deadline_model_still_fails_an_early_return(self):
+        code, out = run(log({(10, "phase"): [9900, 10002, 10003]}, deadline=True))
+        self.assertEqual(code, 1)
+        self.assertIn("HARD: FAIL", out)
+
+    def test_old_logs_without_the_token_use_the_tick_model(self):
+        _, out = run(log())
+        self.assertIn("sleep implementation: tick", out)
 
     def test_non_sweep_log_is_rejected(self):
         code, _ = run("nothing here\n")
