@@ -12,6 +12,7 @@ members = [
     "crates/devgraph",
     "crates/sched",
     "crates/elf",
+    "crates/benchcore",
     "crates/drivers/pl011",
     "crates/drivers/samsung-uart",
     "crates/drivers/gic-v3",
@@ -28,6 +29,7 @@ members = [
 # Crates that build and unit-test on the development host (`cargo test`).
 # `kernel` and `kcore` only build for the bare-metal target (see scripts/build.sh).
 default-members = [
+    "crates/benchcore",
     "crates/mmio",
     "crates/fdt",
     "crates/hal",

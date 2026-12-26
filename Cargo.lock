@@ -10,6 +10,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "benchcore"
+version = "0.1.0"
+
+[[package]]
 name = "devgraph"
 version = "0.1.0"
 dependencies = [
@@ -47,6 +51,7 @@ dependencies = [
 name = "kernel"
 version = "0.1.0"
 dependencies = [
+ "benchcore",
  "devgraph",
  "elf",
  "fdt",

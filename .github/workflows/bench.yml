@@ -1,0 +1,197 @@
+# Optional benchmark: this kernel against a Linux kernel, same scenarios, identical QEMU machines.
+# Manual only (Actions tab, "Run workflow"): it never runs on push or pull request.
+#
+# The Linux kernel is built ONCE per version and stored as a GitHub Release asset
+# (tag bench-linux-<version>); later runs download it instead of rebuilding. Tick "rebuild_linux"
+# or change "linux_version" to build again. Nothing binary is committed to the repository.
+#
+# Timings from a shared runner emulating AArch64 (TCG) are only meaningful as the ratio between
+# the two systems measured the same way; they say nothing about the Pixel. See
+# docs/kernel/BENCHMARKS.md.
+name: Benchmark vs Linux
+
+on:
+  workflow_dispatch:
+    inputs:
+      repeat:
+        description: Boots per system
+        default: "5"
+      linux_version:
+        description: Linux version to compare against (kernel.org release, e.g. 6.18.71)
+        default: "6.18.71"
+      rebuild_linux:
+        description: Build the Linux kernel again even if a stored build exists
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # The version whose tarball checksum is pinned below (from kernel.org's sha256sums.asc).
+  DEFAULT_LINUX_VERSION: "6.18.71"
+  DEFAULT_LINUX_SHA256: d11c81147c62c5e79497a5b21c53e157cc76ffca768b677f52d8433664896536
+
+jobs:
+  linux-kernel:
+    name: Linux kernel (stored build, or build once)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: write # only to publish the stored build as a release asset
+    env:
+      LINUX_VERSION: ${{ inputs.linux_version }}
+      REBUILD: ${{ inputs.rebuild_linux }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    outputs:
+      reused: ${{ steps.reuse.outputs.reused }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the version is a plain release number
+        run: |
+          [[ "$LINUX_VERSION" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || { echo "bad linux_version"; exit 1; }
+      - name: Use the stored build if there is one
+        id: reuse
+        run: |
+          set -euo pipefail
+          tag="bench-linux-$LINUX_VERSION"
+          mkdir -p kernel
+          if [[ "$REBUILD" != "true" ]] && gh release view "$tag" >/dev/null 2>&1; then
+            gh release download "$tag" --dir kernel --pattern Image.gz --pattern SHA256SUMS --pattern config
+            (cd kernel && sha256sum -c SHA256SUMS)
+            echo "reused=true" >> "$GITHUB_OUTPUT"
+            echo "Using the stored build $tag"
+          else
+            echo "reused=false" >> "$GITHUB_OUTPUT"
+            echo "No stored build for $tag (or rebuild requested): building"
+          fi
+      - name: Install build tools
+        if: steps.reuse.outputs.reused != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu make bc bison flex libssl-dev libelf-dev xz-utils
+      - name: Download and verify the source
+        if: steps.reuse.outputs.reused != 'true'
+        run: |
+          set -euo pipefail
+          major="${LINUX_VERSION%%.*}"
+          base="https://cdn.kernel.org/pub/linux/kernel/v${major}.x"
+          tarball="linux-${LINUX_VERSION}.tar.xz"
+          curl -fsSL -o "$tarball" "$base/$tarball"
+          curl -fsSL -o sha256sums.asc "$base/sha256sums.asc"
+          expected="$(awk -v f="$tarball" '$2 == f {print $1}' sha256sums.asc)"
+          [[ -n "$expected" ]] || { echo "no checksum for $tarball"; exit 1; }
+          if [[ "$LINUX_VERSION" == "$DEFAULT_LINUX_VERSION" && "$expected" != "$DEFAULT_LINUX_SHA256" ]]; then
+            echo "kernel.org's checksum differs from the one pinned in this workflow"; exit 1
+          fi
+          echo "$expected  $tarball" | sha256sum -c -
+          echo "$expected" > source.sha256
+          tar -xf "$tarball"
+      - name: Build the kernel (arm64 defconfig, Image)
+        if: steps.reuse.outputs.reused != 'true'
+        working-directory: ${{ format('linux-{0}', inputs.linux_version) }}
+        run: |
+          set -euo pipefail
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- defconfig
+          scripts/config -d DEBUG_INFO_BTF -e PRINTK_TIME
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" Image
+          mkdir -p ../kernel
+          gzip -9 -n -c arch/arm64/boot/Image > ../kernel/Image.gz
+          cp .config ../kernel/config
+          (cd ../kernel && sha256sum Image.gz config > SHA256SUMS)
+      - name: Store the build as a release asset
+        if: steps.reuse.outputs.reused != 'true'
+        run: |
+          set -euo pipefail
+          tag="bench-linux-$LINUX_VERSION"
+          cat > notes.md <<EOF
+          Linux $LINUX_VERSION built for the QEMU benchmark (workflow "Benchmark vs Linux").
+
+          - Corresponding source: https://cdn.kernel.org/pub/linux/kernel/v${LINUX_VERSION%%.*}.x/linux-$LINUX_VERSION.tar.xz (sha256 $(cat source.sha256))
+          - Configuration: arm64 defconfig, plus PRINTK_TIME and without DEBUG_INFO_BTF; the full \`config\` is attached
+          - Build: gcc-aarch64-linux-gnu on ubuntu-24.04, \`make Image\`
+          - Linux is GPL-2.0-only; this is an unmodified kernel.org release.
+          EOF
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" kernel/Image.gz kernel/config kernel/SHA256SUMS --clobber
+          else
+            gh release create "$tag" kernel/Image.gz kernel/config kernel/SHA256SUMS \
+              --title "Linux $LINUX_VERSION (benchmark build)" --notes-file notes.md \
+              --latest=false --target "$GITHUB_SHA"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-kernel
+          path: kernel/
+          retention-days: 7
+
+  bench:
+    name: Run the scenarios
+    needs: linux-kernel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      REPEAT: ${{ inputs.repeat }}
+      LINUX_VERSION: ${{ inputs.linux_version }}
+      REUSED: ${{ needs.linux-kernel.outputs.reused }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned toolchain and the Linux guest target
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add aarch64-unknown-linux-musl
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            tools/linux-bench/target
+          key: bench-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'tools/linux-bench/Cargo.lock') }}
+          restore-keys: bench-${{ runner.os }}-
+      - name: Install QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-arm
+          qemu-system-aarch64 --version | head -1
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-kernel
+          path: linux
+      - name: Unpack the Linux image and check it
+        run: |
+          (cd linux && sha256sum -c SHA256SUMS && gunzip -k Image.gz)
+      - name: Test the comparison tool
+        run: python3 tools/test_bench_compare.py
+      - name: Run both systems
+        run: scripts/bench-qemu.sh --runs "$REPEAT" --linux-image linux/Image
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## Kernel vs Linux $LINUX_VERSION (QEMU TCG, one CPU, median of $REPEAT boots)"
+            echo
+            echo "Linux build: $([[ "$REUSED" == "true" ]] && echo "stored release asset" || echo "built in this run")."
+            echo "Ratio below 1.00 means this kernel took less time. This is a relative comparison on a"
+            echo "shared emulated machine: it does not predict Pixel performance, and this kernel does"
+            echo "far less than Linux. See docs/kernel/BENCHMARKS.md."
+            echo
+            cat target/bench/report.md 2>/dev/null || echo "(no report: a run failed)"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-logs
+          path: target/bench/*.log
+          retention-days: 14
+          if-no-files-found: ignore

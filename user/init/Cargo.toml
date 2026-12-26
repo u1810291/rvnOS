@@ -12,3 +12,4 @@ bench = false
 
 [dependencies]
 ulib = { path = "../ulib" }
+benchcore = { path = "../../crates/benchcore" }

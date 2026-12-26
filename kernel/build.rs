@@ -41,6 +41,10 @@ fn main() {
     println!("cargo:rerun-if-changed={}", user.join("ulib").display());
     println!(
         "cargo:rerun-if-changed={}",
+        root.join("crates/benchcore").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
         user.join("Cargo.toml").display()
     );
 }

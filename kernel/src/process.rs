@@ -54,6 +54,9 @@ pub mod sys {
     /// fb_flush(x | y << 32, width | height << 32): shows that rectangle of the framebuffer
     /// (compositor only).
     pub const FB_FLUSH: u64 = 9;
+    /// clock(which): 0 = the virtual counter (CNTVCT_EL0) in ticks, 1 = its frequency in Hz.
+    /// EL0 cannot read the counter itself (CNTKCTL_EL1.EL0VCTEN stays 0), so benchmarks ask.
+    pub const CLOCK: u64 = 10;
     /// pan_probe(addr): self-test only (refused unless the self-test enabled it). Makes the
     /// kernel read `addr` with an ordinary load; returns 1 if that faulted (PAN working), 0
     /// if it succeeded.
@@ -272,6 +275,11 @@ fn syscall(frame: &mut TrapFrame) {
         sys::FILL_RECT => fill_rect(a0, a1, a2),
         sys::FB_MAP => fb_map(a0),
         sys::FB_FLUSH => fb_flush(a0, a1),
+        sys::CLOCK => match a0 {
+            0 => kcore::timer::counter() as i64,
+            1 => kcore::timer::frequency() as i64,
+            _ => sys::EINVAL,
+        },
         sys::PAN_PROBE if PAN_PROBE_ENABLED.load(Ordering::Relaxed) => {
             i64::from(kcore::user::privileged_read_faults(a0))
         }

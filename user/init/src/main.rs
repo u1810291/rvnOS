@@ -32,13 +32,24 @@ pub const PAN: u64 = 10;
 pub const FB_HOLD: u64 = 11;
 /// While another process is the compositor: `fb_map` and `fill_rect` must be refused (EBUSY).
 pub const FB_CONTEND: u64 = 12;
+/// Benchmarks that need no peer: null system call, integer, floating-point and memory work,
+/// sleep. Prints `BENCH` lines (see crates/benchcore); `kernel` runs this under `bench`.
+pub const BENCH_SOLO: u64 = 13;
+/// The context-switch benchmark: run as two processes on one CPU, each yielding in a loop.
+pub const BENCH_YIELD: u64 = 14;
 /// Colour of the marker pixel at (3, 2) that `FB_HOLD` draws, checked by the kernel self-test.
 pub const FB_MARKER: u32 = 0x0012_3456;
 
 /// Session colours (`0x00RRGGBB`), checked by scripts/test-qemu.sh in a screenshot.
 const STATUS_BAR: u32 = 0x0030_50a0;
 const KEY_COLOURS: [u32; 8] = [
-    0x00e0_4040, 0x0040_c040, 0x0040_80e0, 0x00e0_c040, 0x00c0_40c0, 0x0040_c0c0, 0x00f0_f0f0,
+    0x00e0_4040,
+    0x0040_c040,
+    0x0040_80e0,
+    0x00e0_c040,
+    0x00c0_40c0,
+    0x0040_c0c0,
+    0x00f0_f0f0,
     0x0080_8080,
 ];
 
@@ -109,7 +120,10 @@ fn main(mode: u64, aux: u64) -> i64 {
             if fb.pixel(3, 2) != Some(FB_MARKER) || fb.flush(0, 0, fb.width, fb.height) != 0 {
                 return 1;
             }
-            println!("[pid {pid}] compositor: framebuffer {}x{} mapped, drawn and flushed", fb.width, fb.height);
+            println!(
+                "[pid {pid}] compositor: framebuffer {}x{} mapped, drawn and flushed",
+                fb.width, fb.height
+            );
             sys::sleep_ms(500);
             0
         }
@@ -119,10 +133,14 @@ fn main(mode: u64, aux: u64) -> i64 {
             println!("[pid {pid}] contender: fb_map = {map}, fill_rect = {fill}");
             i64::from(map != sys::EBUSY || fill != sys::EBUSY)
         }
+        BENCH_SOLO => bench_solo(),
+        BENCH_YIELD => bench_yield(),
         PAN => {
             let user = sys::pan_probe(core::ptr::addr_of!(MARK) as u64);
             let kernel = sys::pan_probe(aux);
-            println!("[pid {pid}] privileged read: user page faulted={user}, kernel address faulted={kernel}");
+            println!(
+                "[pid {pid}] privileged read: user page faulted={user}, kernel address faulted={kernel}"
+            );
             i64::from(user != 1 || kernel != 0)
         }
         _ => 2,
@@ -247,4 +265,79 @@ fn session(pid: u64) -> i64 {
             }
         }
     }
+}
+
+/// Runs `f`, returns its nanoseconds (from the virtual counter) and its checksum.
+fn timed(f: impl FnOnce() -> u64) -> (u64, u64) {
+    let hz = sys::clock_frequency();
+    let start = sys::clock_ticks();
+    let check = f();
+    let end = sys::clock_ticks();
+    (benchcore::ticks_to_ns(end.wrapping_sub(start), hz), check)
+}
+
+/// A `BENCH` line is built in memory and written with one call, so two processes printing at
+/// once cannot interleave inside a line.
+struct Line {
+    buf: [u8; 128],
+    len: usize,
+}
+
+impl core::fmt::Write for Line {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let end = self.len + s.len();
+        self.buf
+            .get_mut(self.len..end)
+            .ok_or(core::fmt::Error)?
+            .copy_from_slice(s.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
+
+fn report(name: &str, total_ns: u64, iters: u64, check: u64) {
+    let mut line = Line {
+        buf: [0; 128],
+        len: 0,
+    };
+    if benchcore::emit(&mut line, name, total_ns, iters, check).is_ok() {
+        sys::write(&line.buf[..line.len]);
+    }
+}
+
+fn bench_solo() -> i64 {
+    use benchcore::iters;
+    let (ns, _) = timed(|| {
+        for _ in 0..iters::SYSCALL {
+            core::hint::black_box(sys::getpid());
+        }
+        0
+    });
+    report("syscall_null", ns, iters::SYSCALL, 0);
+    let (ns, check) = timed(|| benchcore::int_hash(iters::INT_HASH));
+    report("compute_int", ns, iters::INT_HASH, check);
+    let (ns, check) = timed(|| benchcore::matmul(iters::MATMUL));
+    report("compute_fp", ns, iters::MATMUL, check);
+    let (ns, check) = timed(|| benchcore::sieve(iters::SIEVE));
+    report("compute_mem", ns, iters::SIEVE, check);
+    let (ns, _) = timed(|| {
+        for _ in 0..iters::SLEEP {
+            sys::sleep_ms(benchcore::SLEEP_MS);
+        }
+        0
+    });
+    report("sleep_10ms", ns, iters::SLEEP, 0);
+    0
+}
+
+fn bench_yield() -> i64 {
+    let (ns, _) = timed(|| {
+        for _ in 0..benchcore::iters::YIELD {
+            sys::yield_now();
+        }
+        0
+    });
+    // Both processes report; the comparison takes their median.
+    report("yield_switch", ns, benchcore::iters::YIELD, 0);
+    0
 }
