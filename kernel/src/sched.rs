@@ -229,6 +229,11 @@ fn reschedule() {
     let Some(switch) = SCHED.with(|s| s.as_mut().and_then(|s| s.schedule(cpu))) else {
         return;
     };
+    crate::trace::event(
+        crate::trace::Event::Switch,
+        switch.next as u64,
+        switch.prev.map_or(u64::MAX, |p| p as u64),
+    );
     let Some(next) = CONTEXTS.with(|c| c.get(&switch.next).cloned()) else {
         panic!("sched: thread {} has no context", switch.next);
     };
@@ -302,6 +307,7 @@ pub fn park_timeout(ms: u64) {
 }
 
 pub fn unpark(tid: Tid) {
+    crate::trace::event(crate::trace::Event::Wake, tid as u64, 0);
     if let Some(Ok(Some(cpu))) = SCHED.with(|s| s.as_mut().map(|s| s.wake(tid))) {
         poke(cpu);
         preempt_now_if_needed(cpu);
@@ -319,6 +325,7 @@ pub fn sleep_ms(ms: u64) {
     let cpu = kcore::cpu::id();
     kcore::irq::without_interrupts(|| {
         let until = deadline_in(ms);
+        crate::trace::event(crate::trace::Event::Sleep, ms, until);
         if SCHED.with(|s| s.as_mut().map(|s| s.sleep_current(cpu, until))) == Some(Ok(())) {
             crate::tick::arm_wake(until);
             reschedule();
