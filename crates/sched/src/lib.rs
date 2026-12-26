@@ -28,7 +28,8 @@ pub enum State {
     Runnable,
     Running,
     Blocked,
-    /// Blocked until the tick counter reaches this value.
+    /// Blocked until the clock the scheduler is driven with (`tick`, `wake_due`) reaches this
+    /// value.
     Sleeping {
         until: u64,
     },
@@ -176,9 +177,9 @@ impl Scheduler {
             .find_map(|(p, q)| q.front().map(|&t| (p, t)))
     }
 
-    /// Timer tick on `cpu` at tick count `now`: charges the running thread, wakes sleepers
-    /// whose time has come, and returns whether the CPU should reschedule.
-    pub fn tick(&mut self, cpu: usize, now: u64) -> bool {
+    /// Makes runnable the sleepers on `cpu` whose deadline is `<= now`. `now` and the deadlines
+    /// share one unit chosen by the caller (the kernel uses counter ticks).
+    fn wake_sleepers(&mut self, cpu: usize, now: u64) {
         let sleepers: Vec<Tid> = self
             .threads()
             .filter(|(_, t)| {
@@ -189,6 +190,32 @@ impl Scheduler {
         for tid in sleepers {
             let _ = self.make_runnable(tid);
         }
+    }
+
+    /// A timer event that is not a scheduling tick (a sleeper's deadline): wakes the sleepers
+    /// on `cpu` that are due at `now` and returns whether a queued thread should displace the
+    /// current one. Does not charge the running thread's time slice.
+    pub fn wake_due(&mut self, cpu: usize, now: u64) -> bool {
+        self.wake_sleepers(cpu, now);
+        self.should_preempt(cpu)
+    }
+
+    /// The earliest deadline among the sleepers on `cpu`: when the timer must fire next for
+    /// them, if that is before the next tick.
+    pub fn next_wake(&self, cpu: usize) -> Option<u64> {
+        self.threads()
+            .filter(|(_, t)| t.cpu == cpu)
+            .filter_map(|(_, t)| match t.state {
+                State::Sleeping { until } => Some(until),
+                _ => None,
+            })
+            .min()
+    }
+
+    /// Timer tick on `cpu` at time `now`: charges the running thread, wakes sleepers whose time
+    /// has come, and returns whether the CPU should reschedule.
+    pub fn tick(&mut self, cpu: usize, now: u64) -> bool {
+        self.wake_sleepers(cpu, now);
         let Some(cur) = self.current(cpu) else {
             return self.best_queued(cpu).is_some();
         };
@@ -594,5 +621,70 @@ mod tests {
         assert_eq!(s.schedule(1).unwrap().next, t);
         assert_eq!(s.add(2, 1, false, false), Err(Error::BadCpu));
         assert_eq!(s.add(0, 9, false, false), Err(Error::BadPriority));
+    }
+
+    #[test]
+    fn wake_due_wakes_only_due_sleepers_and_does_not_charge() {
+        let mut s = one_cpu(2);
+        let a = s.add(0, 1, false, false).unwrap();
+        let b = s.add(0, 1, false, false).unwrap();
+        // The boot thread (tid 0) runs; a and b sleep to different deadlines.
+        s.schedule(0); // a runs
+        assert_eq!(s.current(0), Some(a));
+        s.sleep_current(0, 100).unwrap();
+        s.schedule(0); // b runs
+        s.sleep_current(0, 200).unwrap();
+        s.schedule(0); // the boot thread runs again
+        let cur = s.current(0).unwrap();
+        let runtime = s.thread(cur).unwrap().runtime;
+        assert!(!s.wake_due(0, 99), "nothing due yet");
+        assert_eq!(s.thread(a).unwrap().state, State::Sleeping { until: 100 });
+        assert!(
+            !s.wake_due(0, 100),
+            "a due, but same priority and the slice goes on"
+        );
+        assert_eq!(s.thread(a).unwrap().state, State::Runnable);
+        assert_eq!(s.thread(b).unwrap().state, State::Sleeping { until: 200 });
+        assert_eq!(
+            s.thread(cur).unwrap().runtime,
+            runtime,
+            "a wake-up is not a tick"
+        );
+    }
+
+    #[test]
+    fn next_wake_is_the_earliest_deadline_on_that_cpu() {
+        let mut s = one_cpu(2);
+        assert_eq!(s.next_wake(0), None);
+        let a = s.add(0, 1, false, false).unwrap();
+        let b = s.add(0, 1, false, false).unwrap();
+        s.schedule(0);
+        s.sleep_current(0, 300).unwrap();
+        s.schedule(0);
+        s.sleep_current(0, 150).unwrap();
+        assert_eq!(s.next_wake(0), Some(150));
+        s.wake_due(0, 150);
+        assert_eq!(s.thread(b).unwrap().state, State::Runnable);
+        assert_eq!(s.next_wake(0), Some(300));
+        s.wake_due(0, 300);
+        assert_eq!(s.next_wake(0), None);
+        let _ = a;
+    }
+
+    #[test]
+    fn wake_due_asks_for_a_switch_when_the_cpu_is_idle() {
+        let mut s = one_cpu(2);
+        let a = s.add(0, 1, false, false).unwrap();
+        s.schedule(0);
+        assert_eq!(s.current(0), Some(a));
+        s.sleep_current(0, 10).unwrap();
+        s.schedule(0); // boot thread
+        s.block_current(0).unwrap();
+        s.schedule(0); // idle thread
+        assert!(s.thread(s.current(0).unwrap()).unwrap().idle);
+        assert!(
+            s.wake_due(0, 10),
+            "the idle CPU must switch to the woken thread"
+        );
     }
 }
