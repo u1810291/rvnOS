@@ -30,6 +30,7 @@ macro_rules! kprintln {
     ($($arg:tt)*) => { $crate::console::print(format_args!("{}\n", format_args!($($arg)*))) };
 }
 
+mod bench;
 mod block;
 mod cmdline;
 mod console;
@@ -90,7 +91,10 @@ fn boot(info: &'static BootInfo) -> ! {
 
     let cmdline = cmdline::Cmdline::new(fdt.bootargs().unwrap_or(""));
     kprintln!("  cmdline    : \"{}\"", cmdline.as_str());
-    power::init(&fdt, cmdline.has("selftest") || cmdline.has("poweroff"));
+    power::init(
+        &fdt,
+        cmdline.has("selftest") || cmdline.has("poweroff") || cmdline.has("bench"),
+    );
     kcore::exception::set_sync_handler(selftest::sync_hook);
 
     if let Err(e) = memory::init(&fdt, info) {
@@ -137,6 +141,10 @@ fn boot(info: &'static BootInfo) -> ! {
         let ok = selftest::run(&fdt, Some(info), cmdline.has("selftest.slow"));
         timeline::print();
         kprintln!("SELFTEST: {}", if ok { "PASS" } else { "FAIL" });
+    }
+    if cmdline.has("bench") {
+        bench::run();
+        power::off();
     }
     if cmdline.has("crashtest") {
         kprintln!("crashtest: raising an unhandled exception");

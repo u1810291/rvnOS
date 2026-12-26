@@ -3,9 +3,14 @@
 version = 4
 
 [[package]]
+name = "benchcore"
+version = "0.1.0"
+
+[[package]]
 name = "init"
 version = "0.1.0"
 dependencies = [
+ "benchcore",
  "ulib",
 ]
 
