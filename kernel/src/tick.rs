@@ -10,6 +10,13 @@ use crate::devices::Probe;
 
 pub const HZ: u64 = 100;
 
+/// Fault injection (`crashtest=tick`): the next tick handler panics.
+static CRASH_IN_TICK: AtomicBool = AtomicBool::new(false);
+
+pub fn crashtest_panic_in_next_tick() {
+    CRASH_IN_TICK.store(true, Ordering::Relaxed);
+}
+
 struct State {
     /// Counter value of the next scheduling tick.
     deadline: u64,
@@ -169,6 +176,9 @@ fn on_tick() {
         let target = sched::timer_target(s.idle, s.deadline, crate::sched::next_wake(cpu));
         program(s, target);
     });
+    if CRASH_IN_TICK.load(Ordering::Relaxed) {
+        panic!("crashtest: panic inside the tick handler");
+    }
 }
 
 /// Makes the timer fire at counter value `deadline` if that is earlier than what it is armed

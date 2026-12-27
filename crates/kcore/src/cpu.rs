@@ -73,6 +73,34 @@ pub fn unhandled_breakpoint() {
     unsafe { asm!("brk #0xdead", options(nostack)) };
 }
 
+/// Reads an unmapped kernel address: a data abort at EL1 (`crashtest=dabt`, test of the panic
+/// report). Never use otherwise.
+pub fn crashtest_data_abort() {
+    // SAFETY: deliberately faults; the vectors report the exception and panic. The address
+    // lies in a hole of the high half that no mapping covers.
+    unsafe {
+        asm!(
+            "ldr {t}, [{a}]",
+            a = in(reg) 0xffff_ff00_0000_0000_u64,
+            t = out(reg) _,
+            options(nostack)
+        )
+    };
+}
+
+/// Branches to an unmapped kernel address: an instruction abort at EL1 (`crashtest=iabt`).
+pub fn crashtest_instruction_abort() {
+    // SAFETY: deliberately faults on the instruction fetch; the vectors report it and panic.
+    unsafe {
+        asm!(
+            "blr {a}",
+            a = in(reg) 0xffff_ff00_0000_0000_u64,
+            clobber_abi("C"),
+            options(nostack)
+        )
+    };
+}
+
 /// Whether the CPU implements FEAT_PAN (ID_AA64MMFR1_EL1.PAN, bits 23:20, Arm ARM D23.2.78).
 pub fn has_pan() -> bool {
     (read_sysreg!("id_aa64mmfr1_el1") >> 20) & 0xf != 0
