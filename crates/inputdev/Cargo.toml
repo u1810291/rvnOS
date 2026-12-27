@@ -1,0 +1,9 @@
+[package]
+name = "inputdev"
+description = "Input device class: the trait an input driver implements, the registry of input devices and their event queue"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

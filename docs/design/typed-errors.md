@@ -9,7 +9,7 @@ document records what F6 and F7 changed, what they left alone, and how it was ch
 
 | Class | What happens | Examples after F7 |
 |---|---|---|
-| Recoverable | Returned to the caller as a typed error; the caller decides | `SpawnError`, `UserMapError`, `DisplayError` |
+| Recoverable | Returned to the caller as a typed error; the caller decides | `SpawnError`, `UserMapError`, `displaydev::Error` |
 | Contained | One object is dropped, the rest continue | `PciError` (the function stays unbound, the bus goes on) |
 | Fatal | Invariant violated or the kernel cannot start: stop and report | `MemoryError`, `MmuError`, `ZoneError` (boot panics with the text) |
 
@@ -26,7 +26,7 @@ causes apart without matching text.
 | `UserMapError` | same | `AddressSpace::{map_zeroed, map_shared, write}` | too large, bad range, out of memory, conflict, unmapped |
 | `MemoryError` | `kernel/src/memory.rs` | `memory::{plan, init}` | bad image or DTB range, range capacity, no usable RAM, wraps `MmuError` |
 | `SpawnError` | `kernel/src/process.rs` | `process::spawn` | not an ELF, no address space, bad segment, segment outside user space, wraps `UserMapError`, no thread |
-| `DisplayError` | `kernel/src/display.rs` | `display::{fill, flush}` | no display, wraps `virtio_gpu::Error` |
+| `displaydev::Error` | `crates/displaydev` | `displays::{fill, flush, claim}` | no display, framebuffer owned, the driver's own description (D2.8) |
 | `PciError` | `kernel/src/pci.rs` | `bind_virtio` | not coherent, capability layout, I/O BAR, window full, BAR claim refused, no interrupt route, IOMMU not bound, unexpected header, driver bind (carries `BindError`) |
 | `IommuError` | `kernel/src/iommu.rs` | `attach`, `attach_scratch`, `detach` | IOMMU not bound, no IOMMU, stream attached, out of ASIDs, no free stream, not attached, wraps `smmu_v3::Error` (F7) |
 | `IrqError` | `kernel/src/interrupts.rs` | `register`, `register_exclusive`, `init_secondary` | controller not up, no redistributor, wrong parent, bad specifier, line in use, INTID out of range, wraps `gic_v3::Error` (F7) |
@@ -36,8 +36,8 @@ causes apart without matching text.
 | `BindError` (input), `BindError` (display) | `input.rs`, `display.rs` | their `bind` | already bound, no memory (input), wraps `DeviceError` and the driver's error (F7) |
 
 Conversions are explicit `From` impls (`MapError` into `MmuError`, `ZoneError` into `MmuError`,
-`MmuError` into `MemoryError`, `UserMapError` into `SpawnError`, `virtio_gpu::Error` into
-`DisplayError`). No blanket error trait is used: boot, interrupt and syscall contexts differ.
+`MmuError` into `MemoryError`, `UserMapError` into `SpawnError`). The display driver turns its own errors into
+`displaydev::Error::Device` with their text. No blanket error trait is used: boot, interrupt and syscall contexts differ.
 
 `Display` text is unchanged for every message that existed before, so reports and any text people
 search for read the same.

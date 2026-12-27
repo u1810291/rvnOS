@@ -25,6 +25,7 @@ extern crate alloc;
 
 use alloc::vec;
 
+pub use displaydev::Rect;
 use mmio::dma::{DmaAllocator, DmaMemory};
 use virtio::{Buffer, Transport, Virtqueue};
 
@@ -82,41 +83,6 @@ impl Error {
             Error::Device(_) => "command failed",
             Error::Timeout => "command timed out",
         }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Rect {
-    pub x: u32,
-    pub y: u32,
-    pub width: u32,
-    pub height: u32,
-}
-
-impl Rect {
-    pub const fn new(x: u32, y: u32, width: u32, height: u32) -> Self {
-        Self {
-            x,
-            y,
-            width,
-            height,
-        }
-    }
-
-    /// The part of `self` inside a `width` × `height` screen (empty if none).
-    pub fn clip(self, width: u32, height: u32) -> Rect {
-        let x = self.x.min(width);
-        let y = self.y.min(height);
-        Rect {
-            x,
-            y,
-            width: self.width.min(width - x),
-            height: self.height.min(height - y),
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.width == 0 || self.height == 0
     }
 }
 

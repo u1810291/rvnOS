@@ -19,7 +19,7 @@ drivers (V8, E4).
   safe Rust │ kernel  (deny(unsafe_code); one allow: the kernel_main symbol)│
             │   boot phases · console · devices (DT binding) · interrupts  │
             │   tick · timeline · selftest · shell · power · processes     │
-            │   disk · display · input · wait (sleep lock, device waiter)  │
+            │   disk(s) · display(s) · input(s) · wait (sleep lock, waiter)│
             │   pci (host bridge) · iommu (domains, faults) · dma          │
             ├──────────────────────────────────────────────────────────────┤
   safe Rust │ drivers (forbid(unsafe_code)): pl011 · samsung-uart · gic-v3 │
@@ -27,6 +27,7 @@ drivers (V8, E4).
             │   mmio + pci transports) · virtio-blk · virtio-gpu · -input  │
             │ fdt · hal · mm (plan, allocators, page tables) · devgraph    │
             │ sched (scheduler policy) · elf (load plans)                  │
+            │ blockdev · displaydev · inputdev (device classes)            │
             ├──────────────────────────────────────────────────────────────┤
   unsafe    │ kcore: entry.s, vectors.s, sysregs, exceptions, PSCI, timer, │
   (audited) │        GIC CPU iface, BootCell/IrqCell, MMIO claim registry, │
@@ -243,7 +244,12 @@ routines use `LDTR`/`STTR`, which PAN does not affect.
   the device interrupt wakes it. The interrupt handler acknowledges the device through its
   registers alone (the line is level-triggered), so it never needs the driver. Before the
   scheduler runs (boot probes) waiting spins. Input stays behind a spinlock: its interrupt
-  handler drains events into a timestamped queue.
+  handler drains events into the input class's timestamped queue.
+- **Device classes.** Each kind of device has a crate with a trait and a registry
+  (`blockdev`, `displaydev`, `inputdev`) and a kernel module that holds the registry
+  (`disks`, `displays`, `inputs`). The virtio drivers (`block.rs`, `display.rs`, `input.rs`)
+  register there, and the system calls use only the classes. `displaydev` also keeps who owns
+  each framebuffer; `inputdev` keeps the event queue and the sleeping reader with its registry.
 - **Display.** One framebuffer in guest memory, attached to host resource 1 and shown on
   scanout 0. The display probe draws the boot splash; when that flush completes, the
   timeline records `first-frame` (M3).

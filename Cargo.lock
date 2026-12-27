@@ -25,6 +25,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "displaydev"
+version = "0.1.0"
+
+[[package]]
 name = "driver-template"
 version = "0.1.0"
 dependencies = [
@@ -51,6 +55,10 @@ name = "hal"
 version = "0.1.0"
 
 [[package]]
+name = "inputdev"
+version = "0.1.0"
+
+[[package]]
 name = "kcore"
 version = "0.1.0"
 dependencies = [
@@ -65,10 +73,12 @@ dependencies = [
  "benchcore",
  "blockdev",
  "devgraph",
+ "displaydev",
  "elf",
  "fdt",
  "gic-v3",
  "hal",
+ "inputdev",
  "kcore",
  "mm",
  "mmio",
@@ -167,6 +177,7 @@ dependencies = [
 name = "virtio-gpu"
 version = "0.1.0"
 dependencies = [
+ "displaydev",
  "mmio",
  "virtio",
 ]
@@ -175,6 +186,7 @@ dependencies = [
 name = "virtio-input"
 version = "0.1.0"
 dependencies = [
+ "inputdev",
  "mmio",
  "virtio",
 ]

@@ -314,7 +314,7 @@ fn syscall(frame: &mut TrapFrame) {
         }
         sys::GETPID => current_pid().map_or(sys::EINVAL, |p| p as i64),
         sys::READ_INPUT => read_input(a0, a1),
-        sys::DISPLAY_INFO => crate::display::size().map_or(sys::ENODEV, |(w, h)| {
+        sys::DISPLAY_INFO => crate::displays::size().map_or(sys::ENODEV, |(w, h)| {
             (u64::from(w) << 32 | u64::from(h)) as i64
         }),
         sys::FILL_RECT => fill_rect(a0, a1, a2),
@@ -384,10 +384,10 @@ pub(crate) fn take_input(max: u64) -> Result<(usize, Vec<u8>), i64> {
         .try_reserve_exact(max * INPUT_EVENT_SIZE)
         .map_err(|_| sys::ENOMEM)?;
     let mut events = Vec::new();
-    match crate::input::read(&mut events, max) {
+    match crate::inputs::read(&mut events, max) {
         Ok(_) => {}
-        Err(crate::input::ReadError::NoDevice) => return Err(sys::ENODEV),
-        Err(crate::input::ReadError::NoMemory) => return Err(sys::ENOMEM),
+        Err(crate::inputs::ReadError::NoDevice) => return Err(sys::ENODEV),
+        Err(crate::inputs::ReadError::NoMemory) => return Err(sys::ENOMEM),
     }
     let freq = kcore::timer::frequency();
     let t0 = crate::timeline::entry_counter();
@@ -403,18 +403,18 @@ pub(crate) fn take_input(max: u64) -> Result<(usize, Vec<u8>), i64> {
 
 /// The compositor, if any.
 pub fn framebuffer_owner() -> Option<Pid> {
-    crate::display::owner()
+    crate::displays::owner()
 }
 
 fn release_framebuffer(pid: Pid) {
-    crate::display::release(pid);
+    crate::displays::release(pid);
 }
 
 fn fb_map(va: u64) -> i64 {
     let Some(pid) = current_pid() else {
         return sys::EINVAL;
     };
-    let fb = match crate::display::claim(pid) {
+    let fb = match crate::displays::claim(pid) {
         Ok(fb) => fb,
         Err(e) => return display_errno(e),
     };
@@ -434,12 +434,12 @@ fn fb_map(va: u64) -> i64 {
 
 /// The errno a display failure becomes at the syscall boundary. Exhaustive on purpose: a new
 /// variant must be given an errno here, it cannot fall through to a default.
-fn display_errno(e: crate::display::DisplayError) -> i64 {
-    use crate::display::DisplayError;
+fn display_errno(e: displaydev::Error) -> i64 {
+    use displaydev::Error;
     match e {
-        DisplayError::NoDisplay => sys::ENODEV,
-        DisplayError::Busy => sys::EBUSY,
-        DisplayError::Gpu(_) => sys::EIO,
+        Error::NoDisplay => sys::ENODEV,
+        Error::Busy => sys::EBUSY,
+        Error::Device(_) => sys::EIO,
     }
 }
 
@@ -447,15 +447,15 @@ fn fb_flush(xy: u64, size: u64) -> i64 {
     if current_pid() != framebuffer_owner() {
         return sys::EBUSY;
     }
-    let rect = crate::display::Rect::new(
+    let rect = displaydev::Rect::new(
         xy as u32,
         (xy >> 32) as u32,
         size as u32,
         (size >> 32) as u32,
     );
-    match crate::display::flush(rect) {
+    match crate::displays::flush(rect) {
         Ok(()) => {
-            crate::input::frame_presented();
+            crate::inputs::frame_presented();
             0
         }
         Err(e) => display_errno(e),
@@ -466,18 +466,18 @@ fn fill_rect(xy: u64, size: u64, color: u64) -> i64 {
     if framebuffer_owner().is_some() {
         return sys::EBUSY; // the compositor draws the screen
     }
-    let rect = crate::display::Rect::new(
+    let rect = displaydev::Rect::new(
         xy as u32,
         (xy >> 32) as u32,
         size as u32,
         (size >> 32) as u32,
     );
-    if crate::display::size().is_none() {
+    if crate::displays::size().is_none() {
         return sys::ENODEV;
     }
-    match crate::display::fill(rect, color as u32) {
+    match crate::displays::fill(rect, color as u32) {
         Ok(()) => {
-            crate::input::frame_presented();
+            crate::inputs::frame_presented();
             0
         }
         Err(e) => display_errno(e),
