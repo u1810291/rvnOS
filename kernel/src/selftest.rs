@@ -104,6 +104,7 @@ pub fn run(fdt: &Fdt, info: Option<&BootInfo>, slow: bool) -> bool {
     mmu_tests(&mut r, console.map(|c| c.base));
     frame_test(&mut r, info);
     heap_test(&mut r);
+    alloc_failure_tests(&mut r);
     smp_tests(&mut r);
     sched_tests(&mut r, slow);
     kstack_tests(&mut r);
@@ -293,6 +294,51 @@ fn heap_test(r: &mut Results) {
         ok && free_after == free_before,
         format_args!(
             "Vec 50k, BTreeMap 5k, Box 4 KiB; free {free_before} -> {free_after} of {size} bytes"
+        ),
+    );
+}
+
+/// REL-003 for the one system call that allocates (`read_input`): the first, second, ... last
+/// heap allocation of the call fails in turn. Each must end in `ENOMEM` with the queued events
+/// still queued, and the heap must end where it began (docs/kernel/ALLOC-FAILURE.md).
+fn alloc_failure_tests(r: &mut Results) {
+    use crate::process::{sys, take_input};
+    const EVENTS: usize = 8;
+    if !crate::input::is_present() {
+        r.skip("alloc-failure-input", "no input device");
+        return;
+    }
+    let drain = || while crate::input::queued() > 0 && take_input(32).is_ok() {};
+    drain();
+    let (free_before, size) = kcore::mm::heap_stats();
+
+    // The call without a failure: how many allocations does it make?
+    crate::input::test_enqueue(EVENTS);
+    kcore::mm::inject_arm(u64::MAX);
+    let clean = take_input(EVENTS as u64);
+    let (allocations, _) = kcore::mm::inject_disarm();
+    let clean_ok = matches!(&clean, Ok((n, bytes)) if *n == EVENTS && bytes.len() == EVENTS * 16);
+    drop(clean);
+
+    let mut wrong = Vec::new();
+    for nth in 1..=allocations {
+        crate::input::test_enqueue(EVENTS);
+        kcore::mm::inject_arm(nth);
+        let result = take_input(EVENTS as u64);
+        let (_, fired) = kcore::mm::inject_disarm();
+        let queued = crate::input::queued();
+        if !(fired && matches!(result, Err(e) if e == sys::ENOMEM) && queued == EVENTS) {
+            wrong.push((nth, fired, result.map(|(n, _)| n), queued));
+        }
+        drain();
+    }
+    let (free_after, _) = kcore::mm::heap_stats();
+    r.check(
+        "alloc-failure-input",
+        clean_ok && allocations > 0 && wrong.is_empty() && free_after == free_before,
+        format_args!(
+            "{allocations} allocations in read_input; each failed in turn gives ENOMEM and keeps the {EVENTS} queued events; \
+             heap free {free_before} -> {free_after} of {size}; unexpected (nth, fired, result, queued): {wrong:?}"
         ),
     );
 }

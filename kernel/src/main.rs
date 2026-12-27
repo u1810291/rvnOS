@@ -168,7 +168,11 @@ fn boot(info: &'static BootInfo) -> ! {
         power::off();
     }
     if cmdline.has("crashtest") {
-        crashtest::run(cmdline.value("crashtest"), cmdline.value("soak"));
+        crashtest::run(
+            cmdline.value("crashtest"),
+            cmdline.value("soak"),
+            cmdline.value("allocfail"),
+        );
     }
     if cmdline.has("stackcrash") {
         stackcrash::run();

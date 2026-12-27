@@ -302,6 +302,45 @@ else
   echo "watchdog soak: FAIL ($log, exit $status)" | tee -a "$summary"; fail=1
 fi
 
+# Overflow checks (F5, docs/kernel/ALLOC-FAILURE.md, risk R10): integer overflow in the release
+# kernel is a panic with the full report, not a silent wrap.
+fatal_case overflow "attempt to add with overflow"
+
+# Allocation failure (F5, test REL-003). Kernel-internal allocations are fail-stop: failing each
+# heap allocation of one process start-up in turn must end in one report that says the allocation
+# failed, never in a hang, a second panic or a silent success after the injection fired.
+log="$OUT/allocfail-count.log"; status=0
+scripts/qemu.sh --smp 2 --append "crashtest=allocfail allocfail=0 poweroff" --timeout 30 </dev/null >"$log" 2>&1 || status=$?
+count=$(grep -o 'nth=0: [0-9]* allocations' "$log" | grep -o '[0-9]*' | tail -1)
+if [[ $status -ne 0 || -z $count || $count -lt 5 ]]; then
+  echo "allocation failure sweep: FAIL (could not count the allocations: $log, exit $status)" | tee -a "$summary"; fail=1
+else
+  bad=""
+  for n in $(seq 1 $((count + 1))); do
+    log="$OUT/allocfail-$n.log"; status=0
+    scripts/qemu.sh --smp 2 --append "crashtest=allocfail allocfail=$n poweroff" --timeout 30 </dev/null >"$log" 2>&1 || status=$?
+    if [[ $status -eq 0 ]] && [[ $(grep -c "KERNEL PANIC" "$log") -eq 1 ]] && grep -q "memory allocation of [0-9]* bytes failed" "$log" && grep -q "end of panic report" "$log"; then
+      :
+    elif [[ $n -ge $count && $status -eq 0 ]] && ! grep -q "KERNEL PANIC" "$log" && grep -q "failure injected false, workload ok true" "$log"; then
+      :  # the workload made fewer allocations this time (the count varies by one): nothing to fail
+    else
+      bad="$bad $n"
+    fi
+  done
+  if [[ -z $bad ]]; then
+    echo "allocation failure sweep (REL-003, kernel-internal): PASS (each of the $count heap allocations failed in turn: one report, 'memory allocation ... failed', powered off)" | tee -a "$summary"
+  else
+    echo "allocation failure sweep (REL-003, kernel-internal): FAIL (indices:$bad; logs in $OUT/allocfail-*.log)" | tee -a "$summary"; fail=1
+  fi
+fi
+
+# The system call path is not fail-stop: read_input returns ENOMEM for each failed allocation and
+# keeps the queued events (selftest row alloc-failure-input; needs the input device).
+log="$OUT/allocfail-syscall.log"; status=0
+scripts/qemu.sh --smp 4 --devices --append "selftest poweroff" --timeout 60 </dev/null >"$log" 2>&1 || status=$?
+check "read_input allocation failure gives ENOMEM, queue and heap intact (REL-003, syscall path)" \
+  '[[ $status -eq 0 ]] && grep -q "TEST alloc-failure-input: PASS" "$log"'
+
 # The policies: halt keeps the report and stays up, reset asks PSCI, legacy is the rollback.
 log="$OUT/fatal-halt.log"; status=0
 scripts/qemu.sh --smp 4 --append "crashtest=dabt panic=halt" --timeout 10 </dev/null >"$log" 2>&1 || status=$?

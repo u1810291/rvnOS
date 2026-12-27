@@ -9,7 +9,7 @@ use kcore::sync::SpinLock;
 use crate::sched;
 
 /// Raises the fault named by `kind` (`None` or `brk`: an unhandled breakpoint). Never returns.
-pub fn run(kind: Option<&str>, soak_seconds: Option<&str>) -> ! {
+pub fn run(kind: Option<&str>, soak_seconds: Option<&str>, alloc_fail: Option<&str>) -> ! {
     kprintln!("crashtest: {}", kind.unwrap_or("brk"));
     match kind {
         None | Some("brk") => kcore::cpu::unhandled_breakpoint(),
@@ -74,6 +74,16 @@ pub fn run(kind: Option<&str>, soak_seconds: Option<&str>) -> ! {
         }
         // Not a fault: load for the watchdog's false-positive soak (`soak=<seconds>`, default 60).
         Some("soak") => soak(soak_seconds),
+        // REL-003: fail the Nth heap allocation of one process start-up (`allocfail=<N>`; 0 only
+        // counts them). The report names what the kernel did with the failure.
+        Some("allocfail") => allocfail(alloc_fail),
+        // Integer overflow in a release build: must panic (overflow-checks), not wrap.
+        Some("overflow") => {
+            let a = core::hint::black_box(u64::MAX);
+            let b = core::hint::black_box(1u64);
+            let sum = a + b;
+            panic!("crashtest: overflow-checks is off: {a} + {b} wrapped to {sum}");
+        }
         Some(other) => panic!("crashtest: unknown kind \"{other}\""),
     }
     // The faulting instruction was not fatal (it must always be): make that visible.
@@ -174,6 +184,28 @@ fn soak(seconds: Option<&str>) -> ! {
         SOAK_ROUNDS.load(Ordering::Relaxed),
         crate::watchdog::limit_ms(),
         &gaps[..cpus.min(gaps.len())]
+    );
+    crate::power::off()
+}
+
+/// The workload of REL-003's kernel-internal sweep: start a user process and wait for it.
+fn spawn_workload() -> bool {
+    let cpus = crate::smp::cpus().len().max(1);
+    let cpu = if cpus > 1 { 1 } else { 0 };
+    let pid = crate::process::spawn("hello", crate::process::INIT_ELF, cpu, 0, 0);
+    matches!(
+        pid.ok().and_then(|p| crate::process::wait(p, 5000)),
+        Some(crate::process::Status::Exited(0))
+    )
+}
+
+fn allocfail(arg: Option<&str>) -> ! {
+    let nth = arg.and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    kcore::mm::inject_arm(if nth == 0 { u64::MAX } else { nth });
+    let ok = spawn_workload();
+    let (count, fired) = kcore::mm::inject_disarm();
+    kprintln!(
+        "crashtest: allocfail nth={nth}: {count} allocations, failure injected {fired}, workload ok {ok}"
     );
     crate::power::off()
 }
