@@ -2,6 +2,8 @@
 //! runs, the shell sleeps between polls so that it does not hold its CPU (a thread woken on
 //! that CPU would otherwise wait for the shell's time slice to end).
 
+use alloc::vec::Vec;
+
 use fdt::Fdt;
 
 pub fn run(fdt: &Fdt) -> ! {
@@ -47,12 +49,89 @@ fn report(result: Result<(), crate::devices::LifecycleError>) {
     }
 }
 
+/// Bytes from the disk never reach the terminal as escape sequences: everything that is not
+/// printable ASCII in a name becomes '.'.
+fn printable(name: &mut [u8]) -> &str {
+    for b in name.iter_mut() {
+        if !(0x20..=0x7e).contains(b) {
+            *b = b'.';
+        }
+    }
+    core::str::from_utf8(name).unwrap_or(".")
+}
+
+fn ls_line(meta: Option<vfs::Metadata>, name: &str) {
+    let Some(meta) = meta else {
+        kprintln!("?          ? {name}");
+        return;
+    };
+    let kind = match meta.kind {
+        vfs::Kind::File => '-',
+        vfs::Kind::Directory => 'd',
+        vfs::Kind::Symlink => 'l',
+        vfs::Kind::Other => '?',
+    };
+    kprintln!("{kind} {:>10} {name}", meta.size);
+}
+
+fn ls(path: &str) {
+    if let Err(e) = list_directory(path) {
+        kprintln!("ls: {e}");
+    }
+}
+
+fn list_directory(path: &str) -> Result<(), vfs::Error> {
+    let inode = crate::fs::lookup(path.as_bytes())?;
+    if inode.metadata().kind != vfs::Kind::Directory {
+        ls_line(Some(inode.metadata()), path);
+        return Ok(());
+    }
+    let mut cookie = 0;
+    while let Some(mut entry) = inode.read_dir(cookie)? {
+        cookie = entry.next;
+        let meta = inode.lookup(&entry.name).map(|i| i.metadata());
+        ls_line(meta.ok(), printable(&mut entry.name));
+    }
+    Ok(())
+}
+
+fn cat(path: &str) {
+    if let Err(e) = print_file(path) {
+        kprintln!("cat: {e}");
+    }
+}
+
+/// Writes the file to the console, with every byte that is not printable ASCII, newline or tab
+/// shown as '.': a terminal would act on others, 0x80 to 0x9F included.
+fn print_file(path: &str) -> Result<(), vfs::Error> {
+    let file = crate::fs::open(path.as_bytes())?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(4096)
+        .map_err(|_| vfs::Error::NoMemory)?;
+    buf.resize(4096, 0);
+    let mut open = file.lock()?;
+    loop {
+        let n = open.read(&mut buf)?;
+        if n == 0 {
+            return Ok(());
+        }
+        let chunk = buf.get_mut(..n).ok_or(vfs::Error::Io)?;
+        for b in chunk.iter_mut() {
+            if !matches!(*b, 0x20..=0x7e | b'\n' | b'\t') {
+                *b = b'.';
+            }
+        }
+        crate::console::write_bytes(chunk);
+    }
+}
+
 fn execute(command: &str, fdt: &Fdt) {
     match command.trim() {
         "" => {}
         "help" => kprintln!(
-            "commands: uptime, cpus, threads, ps, timeline, mem, devices, bind PATH, unbind PATH, dt, date, selftest, poweroff, reboot"
+            "commands: uptime, cpus, threads, ps, timeline, mem, devices, bind PATH, unbind PATH, ls [PATH], cat PATH, dt, date, selftest, poweroff, reboot"
         ),
+        "ls" => ls("/"),
         "cpus" => {
             for (cpu, d) in crate::smp::cpus().iter().enumerate() {
                 kprintln!(
@@ -123,6 +202,8 @@ fn execute(command: &str, fdt: &Fdt) {
         other => match other.split_once(' ') {
             Some(("unbind", path)) => report(crate::devices::unbind(path.trim())),
             Some(("bind", path)) => report(crate::devices::bind(path.trim())),
+            Some(("ls", path)) => ls(path.trim()),
+            Some(("cat", path)) => cat(path.trim()),
             _ => kprintln!("unknown command: {other}"),
         },
     }

@@ -8,6 +8,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use ulib::{println, sys};
 
+mod fs;
+
 ulib::entry!(main);
 
 pub const HELLO: u64 = 0;
@@ -54,6 +56,17 @@ pub const BENCH_NOOP: u64 = 18;
 /// while the kernel starts and kills faulting processes beside it, then prints one `BENCH
 /// isolation` line whose checksum must match the one from the Linux side.
 pub const BENCH_SURVIVOR: u64 = 19;
+/// The filesystem modes (`kernel/src/fstest.rs`; the disk is a copy of
+/// crates/fs/ext2/tests/images/ext2-1k.img). `FS_READ`: contents, offsets, listing and fstat.
+pub const FS_READ: u64 = 20;
+/// Every refused call; the exit code names the failing check.
+pub const FS_ERRORS: u64 = 21;
+/// Ends with files open: `aux` says how (0 exit, 1 fault, 2 spin until killed).
+pub const FS_LEAVE_OPEN: u64 = 22;
+/// Checksums /pattern.bin several times, beside another process doing the same.
+pub const FS_CHECKSUM: u64 = 23;
+/// Holds a file open while the kernel unbinds the disk: reads must turn into `EIO`.
+pub const FS_UNBIND: u64 = 24;
 /// Colour of the marker pixel at (3, 2) that `FB_HOLD` draws, checked by the kernel self-test.
 pub const FB_MARKER: u32 = 0x0012_3456;
 
@@ -157,6 +170,11 @@ fn main(mode: u64, aux: u64) -> i64 {
         BENCH_SURVIVOR => bench_survivor(),
         SYS_SWEEP => sys_sweep(pid),
         REGS_SPIN => regs_spin(pid),
+        FS_READ => fs::read(),
+        FS_ERRORS => fs::errors(),
+        FS_LEAVE_OPEN => fs::leave_open(aux),
+        FS_CHECKSUM => fs::checksum(),
+        FS_UNBIND => fs::unbind(),
         PAN => {
             let user = sys::pan_probe(core::ptr::addr_of!(MARK) as u64);
             let kernel = sys::pan_probe(aux);
@@ -543,7 +561,7 @@ fn sys_sweep(pid: u64) -> i64 {
     // argument set, the special numbers (powers of two and their predecessors, the probe
     // number that must stay refused, the top of the range) with all of them.
     let small = [0, 1, u64::MAX, dots];
-    for nr in 11..=255u64 {
+    for nr in 17..=255u64 {
         for &a0 in &small {
             for &a1 in &small {
                 for &a2 in &small {
@@ -573,6 +591,24 @@ fn sys_sweep(pid: u64) -> i64 {
             for &a1 in &args {
                 for &a2 in &args {
                     s.call(nr, [a0, a1, a2], |r| r == ENOSYS);
+                }
+            }
+        }
+    }
+
+    // Files: this process has nothing open, so every descriptor is bad, and no argument here
+    // is an absolute path, so nothing opens whether or not a filesystem is mounted.
+    for &a0 in &args {
+        for &a1 in &args {
+            for &a2 in &args {
+                s.call(sys::OPEN, [a0, a1, a2], |r| {
+                    matches!(
+                        r,
+                        sys::EROFS | sys::ENOENT | sys::ENAMETOOLONG | EFAULT | EINVAL
+                    )
+                });
+                for nr in [sys::READ, sys::CLOSE, sys::LSEEK, sys::FSTAT, sys::GETDENTS] {
+                    s.call(nr, [a0, a1, a2], |r| r == sys::EBADF);
                 }
             }
         }

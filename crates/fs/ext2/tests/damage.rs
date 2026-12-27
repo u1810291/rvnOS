@@ -399,3 +399,38 @@ fn name_longer_than_255_without_file_types() {
     image.data[at + 8..at + 8 + 256].fill(b'a');
     assert_eq!(listing(image.data, "/nested"), Err(Error::Corrupt));
 }
+
+#[test]
+fn a_damaged_pointer_in_the_middle_ends_a_read_there() {
+    // The first and a later entry of the indirect block, which maps the file from block 12.
+    for entry in [0, 5] {
+        let mut image = Image::new();
+        let block = image.get32(image.pointer("/pattern.bin", 12)) as usize;
+        image.put32(block * BLOCK + 4 * entry, 192);
+        let file = open(image.data, "/pattern.bin").unwrap();
+        let good = (12 + entry) * BLOCK;
+        let mut buf = vec![0; 30_000];
+        assert_eq!(file.read_at(0, &mut buf), Ok(good), "entry {entry}");
+        assert!((0..good).all(|i| buf[i] == pattern(i)));
+        assert_eq!(file.read_at(good as u64, &mut buf), Err(Error::Corrupt));
+    }
+}
+
+#[test]
+fn a_directory_that_names_itself_stops_at_the_lookup_limit() {
+    let mut image = Image::new();
+    let nested = find(&image.clean, "/nested").unwrap().metadata().inode;
+    let at = image.entry("/nested", "a");
+    image.put32(at, nested as u32);
+    let fs = mount_bytes(image.data).unwrap();
+    let walk = |path: String| find(&fs, &path).map(|i| i.metadata().inode);
+    // `nested` and 127 times `a`: 128 components.
+    let deep = format!("/nested{}", "/a".repeat(127));
+    assert_eq!(walk(deep.clone()), Ok(nested));
+    assert_eq!(walk(format!("{deep}/a")), Err(Error::NameTooLong));
+    assert_eq!(walk(format!("{deep}/..")), Ok(nested));
+    assert_eq!(
+        walk(format!("/nested{}", "/a".repeat(2044))),
+        Err(Error::NameTooLong)
+    );
+}

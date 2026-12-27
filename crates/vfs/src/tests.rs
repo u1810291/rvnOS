@@ -1,6 +1,8 @@
+use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
 
@@ -251,4 +253,73 @@ fn the_table_fills_and_drains() {
     assert_eq!(t.drain().count(), 60);
     assert_eq!(t.get(3), Err(Error::BadDescriptor));
     assert_eq!(t.insert(0), Ok(3));
+}
+
+/// A damaged directory whose entry `a` is itself; counts the lookups.
+#[derive(Clone)]
+struct SelfLoop(Arc<AtomicUsize>);
+
+impl Inode for SelfLoop {
+    fn metadata(&self) -> Metadata {
+        Metadata {
+            inode: 1,
+            kind: Kind::Directory,
+            size: 0,
+            mode: 0,
+            links: 1,
+        }
+    }
+
+    fn read_at(&self, _: u64, _: &mut [u8]) -> Result<usize, Error> {
+        Err(Error::IsDirectory)
+    }
+
+    fn lookup(&self, _: &[u8]) -> Result<Arc<dyn Inode>, Error> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Ok(Arc::new(self.clone()))
+    }
+
+    fn read_dir(&self, _: u64) -> Result<Option<DirEntry>, Error> {
+        Ok(None)
+    }
+}
+
+impl FileSystem for SelfLoop {
+    fn root(&self) -> Result<Arc<dyn Inode>, Error> {
+        Ok(Arc::new(self.clone()))
+    }
+}
+
+/// The result of walking `path` and the lookups it took.
+fn loop_walk(path: &str) -> (Result<(), Error>, usize) {
+    let fs = SelfLoop(Arc::default());
+    let result = walk(&fs, path.as_bytes()).map(|_| ());
+    (result, fs.0.load(Ordering::Relaxed))
+}
+
+#[test]
+fn walk_stops_at_the_lookup_limit() {
+    let deep = "/a".repeat(128);
+    assert_eq!(loop_walk(&deep), (Ok(()), 128));
+    assert_eq!(loop_walk(&"/a".repeat(129)), (Err(Error::NameTooLong), 128));
+    assert_eq!(
+        loop_walk(&"/a".repeat(2048)),
+        (Err(Error::NameTooLong), 128)
+    );
+    // `..` looks nothing up, and gives no lookup back.
+    assert_eq!(loop_walk(&format!("{deep}/../..")), (Ok(()), 128));
+    assert_eq!(
+        loop_walk(&format!("{deep}/../a")),
+        (Err(Error::NameTooLong), 128)
+    );
+}
+
+#[test]
+fn an_entry_is_not_passed_until_the_cookie_moves() {
+    let mut d = open(b"/");
+    let first = d.next_entry().unwrap().unwrap();
+    assert_eq!(d.next_entry().unwrap().unwrap(), first);
+    assert_eq!(d.offset(), 0);
+    d.advance_to(first.next);
+    assert_ne!(d.next_entry().unwrap().unwrap(), first);
 }

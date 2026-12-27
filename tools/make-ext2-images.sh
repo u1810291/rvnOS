@@ -60,6 +60,8 @@ ext2=(-t ext2 -O "none,filetype,sparse_super" -E "root_owner=0:0,hash_seed=$uuid
 image ext2-1k.img 192k -b 1024 "${ext2[@]}"
 image ext2-2k.img 224k -b 2048 "${ext2[@]}"
 image ext2-4k.img 288k -b 4096 "${ext2[@]}"
+# Two block groups, and 128-byte inodes (the other images have 256-byte ones).
+image ext2-1k-groups.img 512k -b 1024 -g 256 -I 128 "${ext2[@]}"
 # Revision 0 has no feature flags, so no file types in directory entries.
 image ext2-rev0.img 192k -b 1024 -t ext2 \
     -E "revision=0,root_owner=0:0,hash_seed=$uuid" -d "$src"

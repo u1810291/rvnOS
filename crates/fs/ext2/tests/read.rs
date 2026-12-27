@@ -307,3 +307,62 @@ fn a_failing_disk_is_an_io_error() {
     assert_eq!(file.read_at(0, &mut [0; 8]), Err(Error::Io));
     assert_eq!(fs.root().err(), Some(Error::Io));
 }
+
+#[test]
+fn files_beyond_the_first_block_group() {
+    let data = image("ext2-1k-groups.img");
+    let word = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+    let (first, per_group, inodes_per_group) = (word(1024 + 20), word(1024 + 32), word(1024 + 40));
+    let inode_size = u16::from_le_bytes([data[1024 + 88], data[1024 + 89]]);
+    assert_eq!(inode_size, 128);
+    assert!((word(1024 + 4) - first).div_ceil(per_group) > 1);
+    let fs = mount("ext2-1k-groups.img");
+    for path in ["/hello.txt", "/pattern.bin", "/nested/a/b/deep.txt"] {
+        let number = find(&fs, path).unwrap().metadata().inode as u32;
+        let group = (number - 1) / inodes_per_group;
+        assert!(group > 0, "{path}: inode {number} is in the first group");
+        // The descriptor table is in the block after the superblock's.
+        let table = word(2 * 1024 + group as usize * 32 + 8);
+        let index = (number - 1) % inodes_per_group;
+        let block = word(table as usize * 1024 + index as usize * 128 + 40);
+        assert!(
+            (block - first) / per_group > 0,
+            "{path}: block {block} is in the first group"
+        );
+    }
+    // Their content is compared by the tests above, which run on this image too.
+}
+
+fn pattern_file(disk: &Arc<TestDisk>) -> Arc<dyn Inode> {
+    find(&Ext2::mount(disk.clone()).unwrap(), "/pattern.bin").unwrap()
+}
+
+#[test]
+fn an_error_after_some_bytes_returns_those_bytes() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let data = Arc::new(image("ext2-1k.img"));
+    // At offset 0 the requests are: the indirect block (looking ahead), the 12 direct
+    // blocks, the blocks after the indirect one.
+    for (offset, fails_from, got) in [(0, 2, 12 * 1024), (1, 2, 1023)] {
+        let disk = TestDisk::new(data.clone(), None);
+        let file = pattern_file(&disk);
+        disk.fail_from.store(disk.reads() + fails_from, Relaxed);
+        let mut buf = vec![0; 20_000];
+        let n = file.read_at(offset, &mut buf).unwrap();
+        assert_eq!(n, got, "offset {offset}");
+        assert!((0..n).all(|i| buf[i] == pattern(offset as usize + i)));
+        assert_eq!(file.read_at(offset + n as u64, &mut buf), Err(Error::Io));
+    }
+}
+
+#[test]
+fn a_failed_look_ahead_loses_nothing() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let disk = TestDisk::new(Arc::new(image("ext2-1k.img")), None);
+    let file = pattern_file(&disk);
+    // Only the look ahead into the indirect block fails; the next step reads it again.
+    disk.fail_only.store(disk.reads(), Relaxed);
+    let mut buf = vec![0; 20_000];
+    assert_eq!(file.read_at(0, &mut buf), Ok(20_000));
+    assert!((0..buf.len()).all(|i| buf[i] == pattern(i)));
+}

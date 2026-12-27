@@ -28,6 +28,7 @@ drivers (V8, E4).
             │ fdt · hal · mm (plan, allocators, page tables) · devgraph    │
             │ sched (scheduler policy) · elf (load plans)                  │
             │ blockdev · displaydev · inputdev (device classes)            │
+            │ vfs (files) · ext2 (read-only filesystem)                    │
             ├──────────────────────────────────────────────────────────────┤
   unsafe    │ kcore: entry.s, vectors.s, sysregs, exceptions, PSCI, timer, │
   (audited) │        GIC CPU iface, BootCell/IrqCell, MMIO claim registry, │
@@ -254,6 +255,8 @@ routines use `LDTR`/`STTR`, which PAN does not affect.
   scanout 0. The display probe draws the boot splash; when that flush completes, the
   timeline records `first-frame` (M3).
 - **User interface.** System calls:
+  - files (read-only, [`filesystem.md`](filesystem.md)): `open`, `read`, `close`, `lseek`,
+    `fstat`, `getdents`, with a descriptor table per process;
   - `read_input`: blocking, evdev-style events stamped in µs since kernel entry;
   - `display_info`;
   - `fb_map(va)`: maps the framebuffer read-write into the caller, which becomes the

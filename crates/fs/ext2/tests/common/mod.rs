@@ -11,7 +11,8 @@ use ext2::{Ext2, MountError};
 use vfs::{DirEntry, FileSystem, Inode};
 
 /// The ext2 images and their block sizes.
-pub const IMAGES: [(&str, u64); 4] = [
+pub const IMAGES: [(&str, u64); 5] = [
+    ("ext2-1k-groups.img", 1024),
     ("ext2-1k.img", 1024),
     ("ext2-2k.img", 2048),
     ("ext2-4k.img", 4096),
@@ -65,6 +66,8 @@ pub struct TestDisk {
     pub reads: AtomicU32,
     /// Requests from this one on fail.
     pub fail_from: AtomicU32,
+    /// This one request fails.
+    pub fail_only: AtomicU32,
 }
 
 impl TestDisk {
@@ -74,6 +77,7 @@ impl TestDisk {
             changed,
             reads: AtomicU32::new(0),
             fail_from: AtomicU32::new(u32::MAX),
+            fail_only: AtomicU32::new(u32::MAX),
         })
     }
 
@@ -93,7 +97,9 @@ impl BlockDevice for TestDisk {
 
     fn read(&self, sector: u64, buf: &mut [u8]) -> Result<(), Error> {
         let n = self.reads.fetch_add(1, Ordering::Relaxed);
-        if n >= self.fail_from.load(Ordering::Relaxed) {
+        if n >= self.fail_from.load(Ordering::Relaxed)
+            || n == self.fail_only.load(Ordering::Relaxed)
+        {
             return Err(Error::TimedOut);
         }
         check_request(self.capacity(), sector, buf.len(), false, true)?;

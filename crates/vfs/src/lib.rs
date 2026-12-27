@@ -11,6 +11,7 @@ extern crate alloc;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+pub mod abi;
 mod file;
 mod table;
 
@@ -21,6 +22,8 @@ pub use table::{Descriptors, FIRST_DESCRIPTOR, MAX_DESCRIPTORS};
 pub const NAME_MAX: usize = 255;
 /// Longest path, in bytes.
 pub const PATH_MAX: usize = 4096;
+/// Most names that one [`walk`] looks up.
+pub const LOOKUPS_MAX: usize = 128;
 
 /// Why a file operation failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,7 +102,9 @@ pub struct DirEntry {
 /// callers may read at once.
 pub trait Inode: Send + Sync {
     fn metadata(&self) -> Metadata;
-    /// Reads at `offset`, returning the bytes read. May be short; 0 only at or past the end.
+    /// Reads at `offset`, returning the bytes read. May be short; 0 only at or past the end,
+    /// or for an empty `buf`. An error after some bytes were read is left for the next call,
+    /// which starts after them.
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, Error>;
     fn lookup(&self, name: &[u8]) -> Result<Arc<dyn Inode>, Error>;
     /// The first entry at or after `cookie` (0 is the start), or `None` at the end.
@@ -113,7 +118,9 @@ pub trait FileSystem: Send + Sync {
 /// Finds the inode named by an absolute `path`.
 ///
 /// `..` returns to a directory already walked, never asking the disk, so a damaged directory
-/// cannot make a loop. Symbolic links are not followed.
+/// cannot make a loop. A directory that holds itself can still be entered again and again, so
+/// a path that needs more than [`LOOKUPS_MAX`] lookups is [`Error::NameTooLong`]. Symbolic links
+/// are not followed.
 pub fn walk(fs: &dyn FileSystem, path: &[u8]) -> Result<Arc<dyn Inode>, Error> {
     if path.is_empty() {
         return Err(Error::NotFound);
@@ -126,6 +133,7 @@ pub fn walk(fs: &dyn FileSystem, path: &[u8]) -> Result<Arc<dyn Inode>, Error> {
     }
     let mut current = fs.root()?;
     let mut parents: Vec<Arc<dyn Inode>> = Vec::new();
+    let mut lookups = 0;
     for name in path.split(|&b| b == b'/') {
         // Anything after a slash, even nothing, needs a directory before it.
         if current.metadata().kind != Kind::Directory {
@@ -142,6 +150,10 @@ pub fn walk(fs: &dyn FileSystem, path: &[u8]) -> Result<Arc<dyn Inode>, Error> {
                 if name.len() > NAME_MAX {
                     return Err(Error::NameTooLong);
                 }
+                if lookups == LOOKUPS_MAX {
+                    return Err(Error::NameTooLong);
+                }
+                lookups += 1;
                 let next = current.lookup(name)?;
                 if next.metadata().kind == Kind::Symlink {
                     return Err(Error::Unsupported);

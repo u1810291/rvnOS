@@ -5,6 +5,9 @@
 //! copy through `kcore::user::copy_*_user`, which check EL0 permissions and turn faults into
 //! `EFAULT`. Any other exception from EL0 kills only the faulting process.
 //!
+//! Files are read through `open`, `read` and the calls after them (`crate::files`); each
+//! process has its own descriptor table, emptied when it ends.
+//!
 //! Devices (K7) are reached through three calls for now: `read_input` (blocking, evdev-style
 //! events), `display_info` and `fill_rect`.
 
@@ -17,7 +20,9 @@ use kcore::exception::{Esr, TrapFrame};
 use kcore::mm::{AddressSpace, USER_BASE, USER_TOP};
 use kcore::sync::IrqCell;
 use mm::paging::Attributes;
+use vfs::Descriptors;
 
+use crate::fs::File;
 use crate::sched::{self, Tid};
 
 /// The first user program (user/init), built and embedded by kernel/build.rs.
@@ -57,11 +62,31 @@ pub mod sys {
     /// clock(which): 0 = the virtual counter (CNTVCT_EL0) in ticks, 1 = its frequency in Hz.
     /// EL0 cannot read the counter itself (CNTKCTL_EL1.EL0VCTEN stays 0), so benchmarks ask.
     pub const CLOCK: u64 = 10;
+    /// open(path, len, flags): a descriptor. `flags` must be 0 (read-only), else `EROFS`.
+    pub const OPEN: u64 = 11;
+    /// read(fd, buf, len): bytes read, at most 64 KiB per call; 0 at the end of the file.
+    pub const READ: u64 = 12;
+    /// close(fd).
+    pub const CLOSE: u64 = 13;
+    /// lseek(fd, offset, whence): the new offset. `whence`: 0 start, 1 current, 2 end.
+    pub const LSEEK: u64 = 14;
+    /// fstat(fd, buf): writes the 32-byte record of `vfs::abi::stat_record`.
+    pub const FSTAT: u64 = 15;
+    /// getdents(fd, buf, len): whole `linux_dirent64` records; the bytes written, 0 at the end.
+    pub const GETDENTS: u64 = 16;
     /// pan_probe(addr): self-test only (refused unless the self-test enabled it). Makes the
     /// kernel read `addr` with an ordinary load; returns 1 if that faulted (PAN working), 0
     /// if it succeeded.
     pub const PAN_PROBE: u64 = 0x100;
+    pub const ENOENT: i64 = -2;
     pub const EIO: i64 = -5;
+    pub const EBADF: i64 = -9;
+    pub const ENOTDIR: i64 = -20;
+    pub const EISDIR: i64 = -21;
+    pub const EMFILE: i64 = -24;
+    pub const EROFS: i64 = -30;
+    pub const ENAMETOOLONG: i64 = -36;
+    pub const EOPNOTSUPP: i64 = -95;
     pub const ENOMEM: i64 = -12;
     pub const EBUSY: i64 = -16;
     pub const EFAULT: i64 = -14;
@@ -98,6 +123,7 @@ struct Process {
     kill: bool,
     tid: Option<Tid>,
     bytes_written: u64,
+    files: Descriptors<Arc<File>>,
 }
 
 static PROCS: IrqCell<BTreeMap<Pid, Process>> = IrqCell::new(BTreeMap::new());
@@ -218,6 +244,7 @@ pub fn spawn(
                 kill: false,
                 tid: None,
                 bytes_written: 0,
+                files: Descriptors::new(),
             },
         )
     });
@@ -266,6 +293,36 @@ fn current_pid() -> Option<Pid> {
     BY_TID.with(|m| m.get(&tid).copied())
 }
 
+/// The open file behind `fd` of the current process.
+pub(crate) fn file(fd: u32) -> Result<Arc<File>, vfs::Error> {
+    let pid = current_pid().ok_or(vfs::Error::BadDescriptor)?;
+    PROCS.with(|p| p.get(&pid).ok_or(vfs::Error::BadDescriptor)?.files.get(fd))
+}
+
+/// Gives the current process a descriptor for `file`.
+pub(crate) fn add_file(file: &Arc<File>) -> Result<u32, vfs::Error> {
+    let pid = current_pid().ok_or(vfs::Error::BadDescriptor)?;
+    // The table gets a clone: a refused one only drops a count under the lock, and the file
+    // itself closes in the caller.
+    PROCS.with(|p| {
+        p.get_mut(&pid)
+            .ok_or(vfs::Error::BadDescriptor)?
+            .files
+            .insert(file.clone())
+    })
+}
+
+/// Takes `fd` out of the current process's table. The caller drops the file, outside the lock.
+pub(crate) fn remove_file(fd: u32) -> Result<Arc<File>, vfs::Error> {
+    let pid = current_pid().ok_or(vfs::Error::BadDescriptor)?;
+    PROCS.with(|p| {
+        p.get_mut(&pid)
+            .ok_or(vfs::Error::BadDescriptor)?
+            .files
+            .remove(fd)
+    })
+}
+
 /// Records the final status of the current process and ends its thread.
 fn finish(status: Status) -> ! {
     if let Some(pid) = current_pid() {
@@ -276,6 +333,12 @@ fn finish(status: Status) -> ! {
         // Threads in one process (plan step P3) break this: ownership must then be released
         // when the address space goes.
         release_framebuffer(pid);
+        // Open files close before the status says the process ended, outside the lock.
+        let files = PROCS.with(|p| {
+            p.get_mut(&pid)
+                .map(|proc_| core::mem::take(&mut proc_.files))
+        });
+        drop(files);
         let name = PROCS.with(|p| {
             p.get_mut(&pid).map(|proc_| {
                 proc_.status = status;
@@ -325,6 +388,12 @@ fn syscall(frame: &mut TrapFrame) {
             1 => kcore::timer::frequency() as i64,
             _ => sys::EINVAL,
         },
+        sys::OPEN => crate::files::open(a0, a1, a2),
+        sys::READ => crate::files::read(a0, a1, a2),
+        sys::CLOSE => crate::files::close(a0),
+        sys::LSEEK => crate::files::lseek(a0, a1 as i64, a2),
+        sys::FSTAT => crate::files::fstat(a0, a1),
+        sys::GETDENTS => crate::files::getdents(a0, a1, a2),
         sys::PAN_PROBE if PAN_PROBE_ENABLED.load(Ordering::Relaxed) => {
             i64::from(kcore::user::privileged_read_faults(a0))
         }

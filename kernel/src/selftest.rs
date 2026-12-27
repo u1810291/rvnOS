@@ -38,9 +38,11 @@ pub fn sync_hook(frame: &mut TrapFrame) -> bool {
     false
 }
 
-struct Results {
-    passed: u32,
-    total: u32,
+/// The count of checks, shared with `crate::fstest`.
+#[derive(Default)]
+pub(crate) struct Results {
+    pub(crate) passed: u32,
+    pub(crate) total: u32,
 }
 
 impl Results {
@@ -48,7 +50,7 @@ impl Results {
         kprintln!("TEST {name}: SKIP ({why})");
     }
 
-    fn check(&mut self, name: &str, ok: bool, detail: core::fmt::Arguments<'_>) {
+    pub(crate) fn check(&mut self, name: &str, ok: bool, detail: core::fmt::Arguments<'_>) {
         self.total += 1;
         if ok {
             self.passed += 1;
@@ -976,7 +978,7 @@ fn pingpong(side: usize) {
 }
 
 /// Waits (sleeping, so other threads on this CPU run) until `done()` or `timeout_ms`.
-fn wait_until(timeout_ms: u64, done: impl Fn() -> bool) -> bool {
+pub(crate) fn wait_until(timeout_ms: u64, done: impl Fn() -> bool) -> bool {
     let freq = kcore::timer::frequency();
     let start = kcore::timer::counter();
     while !done() {
@@ -993,7 +995,7 @@ fn wait_until(timeout_ms: u64, done: impl Fn() -> bool) -> bool {
 /// before the CPU that ran it has dropped the stack, and dropping it broadcasts a TLB
 /// invalidation, which is slow under load. So "the thread is gone" is not "its frames are back":
 /// a test that counts frames must wait for this first, or it samples a stack in flight.
-fn stacks_released() -> bool {
+pub(crate) fn stacks_released() -> bool {
     wait_until(3000, || {
         let want = sched::threads()
             .iter()

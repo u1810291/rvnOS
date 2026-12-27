@@ -13,6 +13,9 @@ const DIRECT: u64 = 12;
 const POINTERS: usize = 15;
 /// The most bytes of one disk request.
 const REQUEST_MAX: usize = 64 * 1024;
+/// The most bytes of a directory. A lookup reads the whole of it, and a damaged one may hold
+/// nothing anywhere, so this bounds the work of the call.
+const DIRECTORY_MAX: u64 = 1 << 20;
 
 pub(crate) struct Inode {
     volume: Arc<Volume>,
@@ -70,6 +73,10 @@ impl Inode {
                 || size > u64::from(volume.blocks_count) * block_size)
         {
             return Err(Error::Corrupt);
+        }
+        // A valid disk can hold a larger one.
+        if kind == Kind::Directory && size > DIRECTORY_MAX {
+            return Err(Error::Unsupported);
         }
         Ok(Self {
             volume: volume.clone(),
@@ -150,56 +157,68 @@ impl Inode {
             .read_disk(self.volume.sector_of(block), &mut cursor.data)
     }
 
+    /// An error after some bytes were read ends the read there: the next call meets it.
     fn read_data(&self, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
         let left = self.size.saturating_sub(offset);
         let length = usize::try_from(left).map_or(out.len(), |l| l.min(out.len()));
         let out = out.get_mut(..length).ok_or(Error::Invalid)?;
-        let block_size = self.volume.block_size as usize;
         let mut cursor = Cursor::default();
         let mut done = 0;
         while done < length {
-            let at = offset + done as u64;
-            let index = at / block_size as u64;
-            let start = (at % block_size as u64) as usize;
-            let rest = length - done;
-            let block = self.map(&mut cursor, index)?;
-            let mut count = rest.min(block_size - start);
-            match block {
-                None => out
-                    .get_mut(done..done + count)
-                    .ok_or(Error::Invalid)?
-                    .fill(0),
-                // Whole sectors go straight into the caller's buffer, and blocks that follow
-                // each other on the disk into the same request.
-                Some(block) if start.is_multiple_of(SECTOR_SIZE) && rest >= SECTOR_SIZE => {
-                    let want = (rest - rest % SECTOR_SIZE).min(REQUEST_MAX);
-                    count = want.min(block_size - start);
-                    let mut blocks = 1;
-                    while count < want
-                        && self.map(&mut cursor, index + blocks)?.map(u64::from)
-                            == Some(u64::from(block) + blocks)
-                    {
-                        count += (want - count).min(block_size);
-                        blocks += 1;
-                    }
-                    let sector = self.volume.sector_of(block) + (start / SECTOR_SIZE) as u64;
-                    let into = out.get_mut(done..done + count).ok_or(Error::Invalid)?;
-                    self.volume.read_disk(sector, into)?;
-                }
-                Some(block) => {
-                    self.load_block(&mut cursor, block)?;
-                    let from = cursor
-                        .data
-                        .get(start..start + count)
-                        .ok_or(Error::Corrupt)?;
-                    out.get_mut(done..done + count)
-                        .ok_or(Error::Invalid)?
-                        .copy_from_slice(from);
-                }
+            let rest = out.get_mut(done..).ok_or(Error::Invalid)?;
+            match self.read_some(&mut cursor, offset + done as u64, rest) {
+                Ok(count) => done += count,
+                Err(e) if done == 0 => return Err(e),
+                Err(_) => break,
             }
-            done += count;
         }
-        Ok(length)
+        Ok(done)
+    }
+
+    /// Reads the next bytes of the file at `at`, inside its size, into the start of `out`:
+    /// a hole, part of a block, or one request of blocks that follow each other on the disk.
+    fn read_some(&self, cursor: &mut Cursor, at: u64, out: &mut [u8]) -> Result<usize, Error> {
+        let block_size = self.volume.block_size as usize;
+        let index = at / block_size as u64;
+        let start = (at % block_size as u64) as usize;
+        let rest = out.len();
+        let block = self.map(cursor, index)?;
+        let mut count = rest.min(block_size - start);
+        match block {
+            None => out.get_mut(..count).ok_or(Error::Invalid)?.fill(0),
+            // Whole sectors go straight into the caller's buffer, and blocks that follow
+            // each other on the disk into the same request.
+            Some(block) if start.is_multiple_of(SECTOR_SIZE) && rest >= SECTOR_SIZE => {
+                let want = (rest - rest % SECTOR_SIZE).min(REQUEST_MAX);
+                count = want.min(block_size - start);
+                let mut blocks = 1;
+                // An error ahead only ends the run: the blocks before it are still read, and
+                // the next step maps that block again.
+                while count < want
+                    && matches!(
+                        self.map(cursor, index + blocks),
+                        Ok(Some(next)) if u64::from(next) == u64::from(block) + blocks
+                    )
+                {
+                    count += (want - count).min(block_size);
+                    blocks += 1;
+                }
+                let sector = self.volume.sector_of(block) + (start / SECTOR_SIZE) as u64;
+                let into = out.get_mut(..count).ok_or(Error::Invalid)?;
+                self.volume.read_disk(sector, into)?;
+            }
+            Some(block) => {
+                self.load_block(cursor, block)?;
+                let from = cursor
+                    .data
+                    .get(start..start + count)
+                    .ok_or(Error::Corrupt)?;
+                out.get_mut(..count)
+                    .ok_or(Error::Invalid)?
+                    .copy_from_slice(from);
+            }
+        }
+        Ok(count)
     }
 }
 
@@ -235,5 +254,74 @@ impl vfs::Inode for Inode {
             return Err(Error::NotDirectory);
         }
         self.entry_from(cookie)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    use blockdev::BlockDevice;
+    use blockdev::ram::RamDisk;
+
+    use super::*;
+    use crate::{Ext2, ROOT_INODE};
+
+    /// A disk that can fail one request, leaving zeros in the buffer: a failed transfer may
+    /// have written part of it.
+    struct FailOnce {
+        disk: RamDisk,
+        fail: AtomicBool,
+    }
+
+    impl BlockDevice for FailOnce {
+        fn capacity(&self) -> u64 {
+            self.disk.capacity()
+        }
+
+        fn read_only(&self) -> bool {
+            true
+        }
+
+        fn read(&self, sector: u64, buf: &mut [u8]) -> Result<(), blockdev::Error> {
+            if self.fail.swap(false, Ordering::Relaxed) {
+                buf.fill(0);
+                return Err(blockdev::Error::TimedOut);
+            }
+            self.disk.read(sector, buf)
+        }
+
+        fn write(&self, _: u64, _: &[u8]) -> Result<(), blockdev::Error> {
+            panic!("a read-only filesystem wrote");
+        }
+
+        fn flush(&self) -> Result<(), blockdev::Error> {
+            panic!("a read-only filesystem flushed");
+        }
+
+        fn shutdown(&self) -> Result<(), blockdev::Error> {
+            panic!("a filesystem shut a disk down");
+        }
+    }
+
+    #[test]
+    fn a_failed_read_leaves_no_pointer_block_in_the_cursor() {
+        let image = include_bytes!("../tests/images/ext2-1k.img");
+        let disk = Arc::new(FailOnce {
+            disk: RamDisk::from_bytes(image.to_vec()),
+            fail: AtomicBool::new(false),
+        });
+        let fs = Ext2::mount(disk.clone()).unwrap();
+        let root = Inode::load(&fs.volume, ROOT_INODE).unwrap();
+        let number = root.find(b"sparse.bin").unwrap().unwrap();
+        let file = Inode::load(&fs.volume, number).unwrap();
+        let mut cursor = Cursor::default();
+        // Block 20 is under the single indirect block, block 400 under the double one: both
+        // are held at the first depth.
+        let first = file.map(&mut cursor, 20).unwrap();
+        assert!(first.is_some());
+        disk.fail.store(true, Ordering::Relaxed);
+        assert_eq!(file.map(&mut cursor, 400), Err(Error::Io));
+        assert_eq!(file.map(&mut cursor, 20), Ok(first));
     }
 }
