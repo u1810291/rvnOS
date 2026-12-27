@@ -29,6 +29,97 @@ use mm::zones::{self, MAX_ZONES};
 
 use crate::sync::IrqCell;
 
+/// Why bringing up memory management failed (`enable` and what it calls). Always fatal at boot,
+/// but typed so the report, the tests and the caller can tell the causes apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MmuError {
+    AlreadyEnabled,
+    /// The CPU has no 4 KiB translation granule.
+    NoGranule4K,
+    /// No usable RAM range is large enough for the early page-table pool.
+    NoEarlyPool,
+    /// The root translation table could not be allocated.
+    NoRootTable,
+    /// A range set ran out of room.
+    RangeCapacity,
+    /// Building the kernel's page tables failed.
+    PageMap(MapError),
+    Zones(zones::ZoneError),
+    /// Two released frame ranges overlap.
+    FrameOverlap,
+    NoHeapMemory,
+    NoHeapMetadata,
+}
+
+impl core::fmt::Display for MmuError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::AlreadyEnabled => f.write_str("MMU already enabled"),
+            Self::NoGranule4K => f.write_str("CPU does not support the 4 KiB translation granule"),
+            Self::NoEarlyPool => f.write_str("no usable RAM for the early page-table pool"),
+            Self::NoRootTable => f.write_str("page map: no root table"),
+            Self::RangeCapacity => f.write_str("memory map: too many ranges"),
+            Self::PageMap(e) => f.write_str(match e {
+                MapError::Unaligned => "page map: unaligned range",
+                MapError::OutOfRange => "page map: address beyond 48 bits",
+                MapError::WritableAndExecutable => "page map: W^X violation",
+                MapError::ExecutableDevice => "page map: executable device memory",
+                MapError::UserDevice => "page map: device memory in user space",
+                MapError::OutOfTables => "page map: out of page-table frames",
+                MapError::Conflict { .. } => "page map: conflicting mapping",
+            }),
+            Self::Zones(e) => core::fmt::Display::fmt(e, f),
+            Self::FrameOverlap => f.write_str("frame zone: overlapping usable ranges"),
+            Self::NoHeapMemory => f.write_str("no RAM for the heap"),
+            Self::NoHeapMetadata => f.write_str("no RAM for heap metadata"),
+        }
+    }
+}
+
+impl From<MapError> for MmuError {
+    fn from(e: MapError) -> Self {
+        Self::PageMap(e)
+    }
+}
+
+impl From<zones::ZoneError> for MmuError {
+    fn from(e: zones::ZoneError) -> Self {
+        Self::Zones(e)
+    }
+}
+
+/// [`probe_unmapped`] refused: the address is mapped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MappedError;
+
+/// Why a user mapping or a write into a user address space failed. Recoverable: the caller
+/// (the process loader, `fb_map`) decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserMapError {
+    /// `pages * PAGE_SIZE` overflows.
+    TooLarge,
+    /// Not page aligned, outside the user range, or without user attributes.
+    BadRange,
+    /// No frame for a user page.
+    OutOfMemory,
+    /// The range collides with an existing mapping, or page-table frames ran out.
+    Conflict,
+    /// A write reached a user address that is not mapped.
+    Unmapped,
+}
+
+impl core::fmt::Display for UserMapError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::TooLarge => "mapping too large",
+            Self::BadRange => "not a page-aligned user range with user attributes",
+            Self::OutOfMemory => "out of memory for user pages",
+            Self::Conflict => "user mapping conflicts or out of page tables",
+            Self::Unmapped => "write to an unmapped user address",
+        })
+    }
+}
+
 pub mod kstack;
 pub use kstack::KernelStack;
 
@@ -130,19 +221,18 @@ fn map_linear<M: TableMemory>(
     root: u64,
     r: PhysRange,
     attrs: Attributes,
-) -> Result<usize, &'static str> {
+) -> Result<usize, MmuError> {
     if r.is_empty() {
         return Ok(0);
     }
-    paging::map(mem, root, phys_to_virt(r.start), r.start, r.len(), attrs).map_err(|e| match e {
-        MapError::Unaligned => "page map: unaligned range",
-        MapError::OutOfRange => "page map: address beyond 48 bits",
-        MapError::WritableAndExecutable => "page map: W^X violation",
-        MapError::ExecutableDevice => "page map: executable device memory",
-        MapError::UserDevice => "page map: device memory in user space",
-        MapError::OutOfTables => "page map: out of page-table frames",
-        MapError::Conflict { .. } => "page map: conflicting mapping",
-    })
+    Ok(paging::map(
+        mem,
+        root,
+        phys_to_virt(r.start),
+        r.start,
+        r.len(),
+        attrs,
+    )?)
 }
 
 struct Zone {
@@ -181,9 +271,9 @@ pub fn is_enabled() -> bool {
 }
 
 /// Builds the kernel's address space from `plan` and enables the MMU, frames and heap.
-pub fn enable(plan: &Plan) -> Result<Report, &'static str> {
+pub fn enable(plan: &Plan) -> Result<Report, MmuError> {
     if is_enabled() {
-        return Err("MMU already enabled");
+        return Err(MmuError::AlreadyEnabled);
     }
     assert!(
         crate::irq::are_masked(),
@@ -191,7 +281,7 @@ pub fn enable(plan: &Plan) -> Result<Report, &'static str> {
     );
     let mmfr0 = read_sysreg!("id_aa64mmfr0_el1");
     if (mmfr0 >> 28) & 0xf == 0xf {
-        return Err("CPU does not support the 4 KiB translation granule");
+        return Err(MmuError::NoGranule4K);
     }
     // TCR_EL1.IPS uses the PARange encoding; capped at 48 bits (no 52-bit descriptors).
     let pa_range = (mmfr0 & 0xf).min(5);
@@ -206,7 +296,7 @@ pub fn enable(plan: &Plan) -> Result<Report, &'static str> {
             start: r.start,
             end: r.start + EARLY_POOL_PAGES * PAGE_SIZE,
         })
-        .ok_or("no usable RAM for the early page-table pool")?;
+        .ok_or(MmuError::NoEarlyPool)?;
     let mut next = pool.start;
     let mut tables = PhysTables {
         alloc: || {
@@ -219,7 +309,7 @@ pub fn enable(plan: &Plan) -> Result<Report, &'static str> {
         allocated: 0,
     };
 
-    let root = paging::new_root(&mut tables).map_err(|_| "page map: no root table")?;
+    let root = paging::new_root(&mut tables).map_err(|_| MmuError::NoRootTable)?;
     let image = image_layout();
     let mut mapped = 0;
     mapped += map_linear(&mut tables, root, image.text, Attributes::KERNEL_TEXT)?;
@@ -227,7 +317,7 @@ pub fn enable(plan: &Plan) -> Result<Report, &'static str> {
     mapped += map_linear(&mut tables, root, image.data, Attributes::KERNEL_DATA)?;
     let mut ram: RangeSet<{ mm::plan::MAX_RANGES }> = plan.map;
     ram.remove(image.whole)
-        .map_err(|_| "memory map: too many ranges")?;
+        .map_err(|_| MmuError::RangeCapacity)?;
     for r in ram.as_slice() {
         mapped += map_linear(&mut tables, root, *r, Attributes::KERNEL_DATA)?;
     }
@@ -331,9 +421,8 @@ unsafe fn enable_mmu(root: u64) {
     isb();
 }
 
-fn init_frames(plan: &Plan, consumed: PhysRange) -> Result<(usize, usize), &'static str> {
-    let layout =
-        zones::layout(plan.ram.as_slice(), &plan.usable, consumed).map_err(|e| e.as_str())?;
+fn init_frames(plan: &Plan, consumed: PhysRange) -> Result<(usize, usize), MmuError> {
+    let layout = zones::layout(plan.ram.as_slice(), &plan.usable, consumed)?;
     let mut total = 0;
     FRAMES.with(|state| {
         for (slot, zone) in state.zones.iter_mut().zip(layout.zones()) {
@@ -350,7 +439,7 @@ fn init_frames(plan: &Plan, consumed: PhysRange) -> Result<(usize, usize), &'sta
             for (first, count) in layout.releases(zone) {
                 frames
                     .release(first, count)
-                    .map_err(|_| "frame zone: overlapping usable ranges")?;
+                    .map_err(|_| MmuError::FrameOverlap)?;
             }
             total += frames.free_units();
             *slot = Some(Zone {
@@ -465,14 +554,14 @@ pub fn alloc_frames(pages: usize, align_pages: usize) -> Option<OwnedFrames> {
     Some(OwnedFrames { pa, pages })
 }
 
-fn init_heap() -> Result<u64, &'static str> {
+fn init_heap() -> Result<u64, MmuError> {
     let (free, _) = frame_stats();
     let size = (free as u64 * PAGE_SIZE / 8).clamp(HEAP_MIN, HEAP_MAX) & !(PAGE_SIZE - 1);
     let units = (size / GRANULE) as usize;
     let words = bitmap::words_for(units);
     let meta_pages = ((words * 8) as u64).div_ceil(PAGE_SIZE) as usize;
-    let base = alloc_pages_raw((size / PAGE_SIZE) as usize, 1).ok_or("no RAM for the heap")?;
-    let meta = alloc_pages_raw(meta_pages, 1).ok_or("no RAM for heap metadata")?;
+    let base = alloc_pages_raw((size / PAGE_SIZE) as usize, 1).ok_or(MmuError::NoHeapMemory)?;
+    let meta = alloc_pages_raw(meta_pages, 1).ok_or(MmuError::NoHeapMetadata)?;
     // SAFETY: freshly allocated, mapped RW frames that are never freed: this slice is their
     // only owner.
     let storage = unsafe { core::slice::from_raw_parts_mut(phys_to_virt(meta) as *mut u64, words) };
@@ -553,7 +642,7 @@ unsafe impl GlobalAlloc for KernelAllocator {
 static ALLOCATOR: KernelAllocator = KernelAllocator;
 
 /// Maps a newly claimed MMIO range as Device memory. No-op while the MMU is off.
-pub(crate) fn map_device(r: PhysRange) -> Result<(), &'static str> {
+pub(crate) fn map_device(r: PhysRange) -> Result<(), MmuError> {
     ROOT.with(|root| {
         let Some(root) = *root else { return Ok(()) };
         let mut tables = PhysTables {
@@ -601,9 +690,9 @@ pub fn is_writable(va: u64) -> bool {
 /// Loads from `va`, which must be unmapped, so the load takes a translation fault. Lets the
 /// self-test prove that unmapped memory really faults. Refuses mapped addresses (a load from
 /// mapped MMIO could have side effects).
-pub fn probe_unmapped(va: u64) -> Result<(), &'static str> {
+pub fn probe_unmapped(va: u64) -> Result<(), MappedError> {
     if translate(va).is_some() {
-        return Err("address is mapped");
+        return Err(MappedError);
     }
     // SAFETY: `va` is unmapped, so the load faults and touches no memory or device; the
     // synchronous exception path decides what happens next.
@@ -694,19 +783,19 @@ impl AddressSpace {
     }
 
     /// Maps `pages` fresh zero-filled pages at `va` with user attributes `attrs`.
-    pub fn map_zeroed(&self, va: u64, pages: usize, attrs: Attributes) -> Result<(), &'static str> {
+    pub fn map_zeroed(&self, va: u64, pages: usize, attrs: Attributes) -> Result<(), UserMapError> {
         let len = (pages as u64)
             .checked_mul(PAGE_SIZE)
-            .ok_or("mapping too large")?;
+            .ok_or(UserMapError::TooLarge)?;
         if !attrs.user
             || !va.is_multiple_of(PAGE_SIZE)
             || va < USER_BASE
             || va.checked_add(len).is_none_or(|e| e > USER_TOP)
         {
-            return Err("not a page-aligned user range with user attributes");
+            return Err(UserMapError::BadRange);
         }
         for i in 0..pages as u64 {
-            let page = alloc_pages_raw(1, 1).ok_or("out of memory for user pages")?;
+            let page = alloc_pages_raw(1, 1).ok_or(UserMapError::OutOfMemory)?;
             zero_frame(page);
             let mut new_tables = alloc::vec::Vec::new();
             let result = {
@@ -735,7 +824,7 @@ impl AddressSpace {
             });
             if result.is_err() {
                 let _ = free_pages_raw(page, 1);
-                return Err("user mapping conflicts or out of page tables");
+                return Err(UserMapError::Conflict);
             }
         }
         // New entries only: visible to the walker after a barrier, no TLB maintenance.
@@ -753,16 +842,16 @@ impl AddressSpace {
         pa: u64,
         pages: usize,
         attrs: Attributes,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), UserMapError> {
         let len = (pages as u64)
             .checked_mul(PAGE_SIZE)
-            .ok_or("mapping too large")?;
+            .ok_or(UserMapError::TooLarge)?;
         if !attrs.user
             || !(va | pa).is_multiple_of(PAGE_SIZE)
             || va < USER_BASE
             || va.checked_add(len).is_none_or(|e| e > USER_TOP)
         {
-            return Err("not a page-aligned user range with user attributes");
+            return Err(UserMapError::BadRange);
         }
         let mut new_tables = alloc::vec::Vec::new();
         let result = {
@@ -778,7 +867,7 @@ impl AddressSpace {
         };
         self.frames
             .with(|f| f.tables.extend_from_slice(&new_tables));
-        result.map_err(|_| "user mapping conflicts or out of page tables")?;
+        result.map_err(|_| UserMapError::Conflict)?;
         // SAFETY: barrier only.
         unsafe { asm!("dsb ishst", options(nostack, preserves_flags)) };
         Ok(())
@@ -798,13 +887,11 @@ impl AddressSpace {
 
     /// Writes `bytes` at user address `va` through the kernel's view of the frames (for the
     /// loader; works on read-only user pages too). Every page must be mapped for EL0.
-    pub fn write(&self, va: u64, bytes: &[u8]) -> Result<(), &'static str> {
+    pub fn write(&self, va: u64, bytes: &[u8]) -> Result<(), UserMapError> {
         let mut done = 0usize;
         while done < bytes.len() {
             let addr = va + done as u64;
-            let (pa, _) = self
-                .translate(addr)
-                .ok_or("write to an unmapped user address")?;
+            let (pa, _) = self.translate(addr).ok_or(UserMapError::Unmapped)?;
             let in_page = (PAGE_SIZE - (addr % PAGE_SIZE)) as usize;
             let n = in_page.min(bytes.len() - done);
             // SAFETY: `pa..pa + n` lies in one user page owned by this address space and

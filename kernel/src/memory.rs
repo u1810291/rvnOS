@@ -5,11 +5,42 @@ use kcore::boot::BootInfo;
 use mm::plan::{self, Plan, Reservation};
 use mm::range::PhysRange;
 
+/// Why the memory plan could not be made or the memory manager could not start. Fatal at boot
+/// (`main` panics with the text), but typed so the cause is not a string match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryError {
+    BadImageRange,
+    BadDtbRange,
+    /// More distinct ranges than the plan can hold.
+    RangeCapacity,
+    /// The device tree describes no RAM left after reservations.
+    NoUsableRam,
+    Mmu(kcore::mm::MmuError),
+}
+
+impl core::fmt::Display for MemoryError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::BadImageRange => f.write_str("bad image range"),
+            Self::BadDtbRange => f.write_str("bad DTB range"),
+            Self::RangeCapacity => f.write_str("memory map has too many ranges"),
+            Self::NoUsableRam => f.write_str("no usable RAM in the device tree"),
+            Self::Mmu(e) => core::fmt::Display::fmt(e, f),
+        }
+    }
+}
+
+impl From<kcore::mm::MmuError> for MemoryError {
+    fn from(e: kcore::mm::MmuError) -> Self {
+        Self::Mmu(e)
+    }
+}
+
 fn range(r: Region) -> Option<PhysRange> {
     PhysRange::new(r.base, r.size)
 }
 
-pub fn plan(fdt: &Fdt, info: &BootInfo) -> Result<Plan, &'static str> {
+pub fn plan(fdt: &Fdt, info: &BootInfo) -> Result<Plan, MemoryError> {
     let ram = fdt.memory().filter_map(range);
     let reservations = fdt
         .reserved_memory()
@@ -25,17 +56,19 @@ pub fn plan(fdt: &Fdt, info: &BootInfo) -> Result<Plan, &'static str> {
                 no_map: false,
             })
         }));
-    let image = PhysRange::new(info.load_base, info.image_size).ok_or("bad image range")?;
-    let dtb = PhysRange::new(info.dtb_phys, fdt.total_size() as u64).ok_or("bad DTB range")?;
-    let plan = plan::compute(ram, reservations, &[image, dtb])
-        .map_err(|_| "memory map has too many ranges")?;
+    let image =
+        PhysRange::new(info.load_base, info.image_size).ok_or(MemoryError::BadImageRange)?;
+    let dtb =
+        PhysRange::new(info.dtb_phys, fdt.total_size() as u64).ok_or(MemoryError::BadDtbRange)?;
+    let plan =
+        plan::compute(ram, reservations, &[image, dtb]).map_err(|_| MemoryError::RangeCapacity)?;
     if plan.usable.total() == 0 {
-        return Err("no usable RAM in the device tree");
+        return Err(MemoryError::NoUsableRam);
     }
     Ok(plan)
 }
 
-pub fn init(fdt: &Fdt, info: &BootInfo) -> Result<(), &'static str> {
+pub fn init(fdt: &Fdt, info: &BootInfo) -> Result<(), MemoryError> {
     let plan = plan(fdt, info)?;
     let report = kcore::mm::enable(&plan)?;
     crate::timeline::record("mmu-on", report.mmu_on_at);

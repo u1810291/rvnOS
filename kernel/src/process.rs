@@ -115,6 +115,43 @@ pub fn init() {
     });
 }
 
+/// Why a process could not be started. Recoverable: the caller decides (boot prints it and goes
+/// on to the shell; a test counts it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpawnError {
+    /// The bytes are not a loadable AArch64 ELF.
+    NotElf,
+    /// Out of ASIDs or memory for a new address space.
+    NoAddressSpace,
+    /// A segment's address range overflows.
+    BadSegment,
+    /// A segment (or the stack) would lie outside user space.
+    OutsideUserSpace,
+    /// Mapping or filling user memory failed.
+    Map(kcore::mm::UserMapError),
+    /// The scheduler could not create the thread.
+    NoThread,
+}
+
+impl core::fmt::Display for SpawnError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::NotElf => f.write_str("not a loadable AArch64 ELF"),
+            Self::NoAddressSpace => f.write_str("no address space (out of ASIDs or memory)"),
+            Self::BadSegment => f.write_str("bad segment"),
+            Self::OutsideUserSpace => f.write_str("segment outside user space"),
+            Self::Map(e) => core::fmt::Display::fmt(e, f),
+            Self::NoThread => f.write_str("cannot create the process thread"),
+        }
+    }
+}
+
+impl From<kcore::mm::UserMapError> for SpawnError {
+    fn from(e: kcore::mm::UserMapError) -> Self {
+        Self::Map(e)
+    }
+}
+
 fn attrs_for(seg: &elf::Segment) -> Attributes {
     if seg.executable {
         Attributes::USER_TEXT
@@ -126,9 +163,9 @@ fn attrs_for(seg: &elf::Segment) -> Attributes {
 }
 
 /// Loads `image` into a new address space. Returns it and the entry address.
-fn load(bytes: &[u8]) -> Result<(Arc<AddressSpace>, u64), &'static str> {
-    let image = elf::parse(bytes).map_err(|_| "not a loadable AArch64 ELF")?;
-    let aspace = AddressSpace::new().ok_or("no address space (out of ASIDs or memory)")?;
+fn load(bytes: &[u8]) -> Result<(Arc<AddressSpace>, u64), SpawnError> {
+    let image = elf::parse(bytes).map_err(|_| SpawnError::NotElf)?;
+    let aspace = AddressSpace::new().ok_or(SpawnError::NoAddressSpace)?;
     // Position-independent images go at the bottom of user space; static ones must already
     // lie inside it.
     let base = if image.position_independent {
@@ -139,11 +176,11 @@ fn load(bytes: &[u8]) -> Result<(Arc<AddressSpace>, u64), &'static str> {
     for seg in &image.segments {
         let (lo, hi) = seg.pages();
         let (start, end) = (
-            base.checked_add(lo).ok_or("bad segment")?,
-            base.checked_add(hi).ok_or("bad segment")?,
+            base.checked_add(lo).ok_or(SpawnError::BadSegment)?,
+            base.checked_add(hi).ok_or(SpawnError::BadSegment)?,
         );
         if start < USER_BASE || end > STACK_TOP - (STACK_PAGES as u64) * mm::PAGE_SIZE {
-            return Err("segment outside user space");
+            return Err(SpawnError::OutsideUserSpace);
         }
         aspace.map_zeroed(
             start,
@@ -167,7 +204,7 @@ pub fn spawn(
     cpu: usize,
     arg0: u64,
     arg1: u64,
-) -> Result<Pid, &'static str> {
+) -> Result<Pid, SpawnError> {
     let (aspace, entry) = load(bytes)?;
     let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
     PROCS.with(|p| {
@@ -199,7 +236,7 @@ pub fn spawn(
         }
         None => {
             PROCS.with(|p| p.remove(&pid));
-            Err("cannot create the process thread")
+            Err(SpawnError::NoThread)
         }
     }
 }
