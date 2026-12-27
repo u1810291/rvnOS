@@ -114,6 +114,7 @@ pub fn run(fdt: &Fdt, info: Option<&BootInfo>, slow: bool) -> bool {
     user_tests(&mut r);
     device_tests(&mut r);
     driver_lifecycle_tests(&mut r);
+    pci_graph_test(&mut r);
 
     kprintln!("selftest: {}/{} passed", r.passed, r.total);
     r.passed == r.total
@@ -548,6 +549,22 @@ fn driver_lifecycle_tests(r: &mut Results) {
         format_args!(
             "{gpio} while {keys} is bound: {in_use:?}; both removed {removed:?}, again {again:?}; keys first {early:?}; both bound {bound:?}; GIC {fixed:?}; unknown {unknown:?}; graph as before {restored}"
         ),
+    );
+}
+
+/// PCI functions are devices of the graph (D2.6), found by their own path.
+fn pci_graph_test(r: &mut Results) {
+    use crate::devices::{self, LifecycleError};
+
+    let Some(path) = devices::path_of("virtio-pci") else {
+        r.skip("pci-graph", "no virtio-pci device");
+        return;
+    };
+    let removed = devices::unbind(&path);
+    r.check(
+        "pci-graph",
+        removed == Err(LifecycleError::Fixed),
+        format_args!("{path}: unbind {removed:?}"),
     );
 }
 

@@ -1,8 +1,10 @@
 //! Device binding: the early console, then the dependency graph for everything else.
 //!
-//! Every driver is listed in [`DRIVERS`] with the DT `compatible` strings it handles and the
-//! supplier properties it can do without. `devgraph` turns the DT into a graph, and each
-//! probe runs once, after its suppliers, and is timed against [`PROBE_BUDGET_MS`]. With one
+//! Every driver is listed in [`DRIVERS`] with the DT `compatible` strings it handles (or the
+//! PCI functions it matches) and the supplier properties it can do without. `devgraph` turns
+//! the DT into a graph; PCI functions that a driver claims join it once their host bridge has
+//! enumerated them. Each probe runs once, after its suppliers, and is timed against
+//! [`PROBE_BUDGET_MS`]. With one
 //! CPU and no threads a probe cannot be preempted, so the budget is checked when it returns
 //! (reported as OVER BUDGET); drivers bound their own polling. Preemptive timeouts need
 //! kernel threads (K5).
@@ -18,8 +20,8 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use devgraph::dt::{self, DriverMatch, DtGraph};
-use devgraph::{NodeId, Outcome, ProbeError, RebindError, RemoveError, Summary};
+use devgraph::dt::{self, DriverMatch, Unmanaged};
+use devgraph::{Graph, NodeId, Outcome, ProbeError, RebindError, RemoveError, Summary};
 use fdt::{Fdt, Node};
 use kcore::resources::{OwnedMmio, claim_mmio, claim_owned};
 use kcore::sync::{BootCell, IrqCell};
@@ -30,6 +32,7 @@ use samsung_uart::SamsungUart;
 use crate::cmdline::Cmdline;
 use crate::console::EarlyConsole;
 use crate::interrupts::Line;
+use crate::pci::PciFunction;
 use crate::wait::SleepLock;
 
 pub const PROBE_BUDGET_MS: u64 = 50;
@@ -91,11 +94,15 @@ enum ProbeFn {
     Instance(fn(&Probe) -> Result<Arc<dyn Driver>, ProbeError>),
     /// A driver that keeps its state in statics and stays for the whole boot.
     Fixed(fn(&Probe) -> Result<(), ProbeError>),
+    /// As `Fixed`, for a PCI function.
+    FixedPci(fn(&'static PciFunction) -> Result<(), ProbeError>),
 }
 
 pub struct DriverEntry {
     pub name: &'static str,
     pub matches: DriverMatch<'static>,
+    /// The PCI functions it drives (`None`: a device-tree driver).
+    pci: Option<fn(&PciFunction) -> bool>,
     probe: ProbeFn,
 }
 
@@ -107,7 +114,12 @@ const fn driver<D: Driver + 'static>(
     name: &'static str,
     compatible: &'static [&'static str],
 ) -> DriverEntry {
-    entry(name, compatible, ProbeFn::Instance(probe_instance::<D>))
+    entry(
+        name,
+        compatible,
+        None,
+        ProbeFn::Instance(probe_instance::<D>),
+    )
 }
 
 const fn fixed(
@@ -115,12 +127,21 @@ const fn fixed(
     compatible: &'static [&'static str],
     probe: fn(&Probe) -> Result<(), ProbeError>,
 ) -> DriverEntry {
-    entry(name, compatible, ProbeFn::Fixed(probe))
+    entry(name, compatible, None, ProbeFn::Fixed(probe))
+}
+
+const fn fixed_pci(
+    name: &'static str,
+    matches: fn(&PciFunction) -> bool,
+    probe: fn(&'static PciFunction) -> Result<(), ProbeError>,
+) -> DriverEntry {
+    entry(name, &[], Some(matches), ProbeFn::FixedPci(probe))
 }
 
 const fn entry(
     name: &'static str,
     compatible: &'static [&'static str],
+    pci: Option<fn(&PciFunction) -> bool>,
     probe: ProbeFn,
 ) -> DriverEntry {
     DriverEntry {
@@ -129,6 +150,7 @@ const fn entry(
             compatible,
             optional: &[],
         },
+        pci,
         probe,
     }
 }
@@ -144,6 +166,11 @@ pub static DRIVERS: &[DriverEntry] = &[
     driver::<crate::gpio::Gpio>("pl061-gpio", &["arm,pl061"]),
     driver::<crate::gpio::GpioKeys>("gpio-keys", &["gpio-keys"]),
     fixed("virtio-mmio", &["virtio,mmio"], crate::virtio::probe),
+    fixed_pci(
+        "virtio-pci",
+        crate::pci::is_virtio,
+        crate::pci::probe_virtio,
+    ),
     fixed("smmu-v3", &["arm,smmu-v3"], crate::iommu::probe),
     fixed("pci-host", &["pci-host-ecam-generic"], crate::pci::probe),
     fixed("pl011", &["arm,pl011"], secondary_uart),
@@ -182,9 +209,45 @@ pub fn console_from_dt(fdt: &Fdt) -> Result<EarlyConsole, &'static str> {
     }
 }
 
+/// The driver (an index into [`DRIVERS`]) of a PCI function, if one claims it.
+pub fn pci_driver(function: &PciFunction) -> Option<usize> {
+    DRIVERS
+        .iter()
+        .position(|d| d.pci.is_some_and(|matches| matches(function)))
+}
+
+/// Where a node of the device graph was found. Displays as the device's path.
+#[derive(Clone, Copy)]
+// A node is nearly every entry, and was the whole payload before: boxing it saves nothing.
+#[allow(clippy::large_enum_variant)]
+enum Source {
+    Dt(Node<'static>),
+    Pci(&'static PciFunction),
+}
+
+impl core::fmt::Display for Source {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Dt(node) => write!(f, "{}", node.path()),
+            Self::Pci(function) => {
+                write!(f, "{}/{}", function.bridge_node().path(), function.addr)
+            }
+        }
+    }
+}
+
+/// A node of the device graph and its driver (an index into [`DRIVERS`]).
+#[derive(Clone, Copy)]
+struct Payload {
+    source: Source,
+    driver: usize,
+}
+
 struct Devices {
     fdt: Fdt<'static>,
-    graph: IrqCell<DtGraph<'static>>,
+    graph: IrqCell<Graph<Payload>>,
+    /// Suppliers in the DT that no driver claims.
+    unmanaged: Vec<Unmanaged<'static>>,
     /// The instance of every bound [`Driver`].
     instances: IrqCell<Instances>,
     /// Held across [`bind`] and [`unbind`]: one change to the graph at a time.
@@ -200,44 +263,58 @@ static DEVICES: BootCell<Devices> = BootCell::new();
 /// Builds and runs the device graph. Call once, with interrupts masked.
 pub fn probe_all(fdt: Fdt<'static>, cmdline: &Cmdline<'static>) -> Summary {
     let matches: Vec<DriverMatch> = DRIVERS.iter().map(|d| d.matches).collect();
-    let mut g = dt::build(&fdt, &matches);
+    let dt = dt::build(&fdt, &matches);
+    let unmanaged = dt.unmanaged;
+    let mut graph = dt.graph.map(|b| Payload {
+        source: Source::Dt(b.node),
+        driver: b.driver,
+    });
     crate::timeline::mark("graph-built");
     let console = fdt.stdout().map(|(n, _)| n.offset());
-    let early: Vec<usize> = g
-        .graph
+    let early: Vec<usize> = graph
         .entries()
         .iter()
         .enumerate()
         .filter(|(_, e)| {
-            Some(e.payload.node.offset()) == console
+            matches!(e.payload.source, Source::Dt(n) if Some(n.offset()) == console)
                 || (DRIVERS[e.payload.driver].name == "psci" && crate::power::available())
         })
         .map(|(id, _)| id)
         .collect();
     for id in early {
-        g.graph.mark_early(id);
+        graph.mark_early(id);
     }
     let fault = cmdline.value("devgraph.fail");
     let mut instances = Instances::new();
-    let summary = g
-        .graph
-        .run(budget(), kcore::timer::counter, |id, b, _deadline| {
-            if fault.is_some_and(|c| b.node.is_compatible(c)) {
+    let summary = loop {
+        let summary = graph.run(budget(), kcore::timer::counter, |id, p, _deadline| {
+            if fault.is_some_and(|c| matches!(p.source, Source::Dt(n) if n.is_compatible(c))) {
                 return Err(ProbeError::TimedOut); // injected
             }
-            let p = Probe { node: b.node, fdt };
-            match DRIVERS[b.driver].probe {
-                ProbeFn::Instance(probe) => {
-                    instances.insert(id, probe(&p)?);
+            match (DRIVERS[p.driver].probe, p.source) {
+                (ProbeFn::Instance(probe), Source::Dt(node)) => {
+                    instances.insert(id, probe(&Probe { node, fdt })?);
                     Ok(())
                 }
-                ProbeFn::Fixed(probe) => probe(&p),
+                (ProbeFn::Fixed(probe), Source::Dt(node)) => probe(&Probe { node, fdt }),
+                (ProbeFn::FixedPci(probe), Source::Pci(function)) => probe(function),
+                _ => Err(ProbeError::Failed("driver is for another bus")),
             }
         });
+        // A host bridge probed in this run has enumerated more devices.
+        let found = crate::pci::take_found();
+        if found.is_empty() {
+            break summary;
+        }
+        for function in found {
+            add_function(&mut graph, function);
+        }
+    };
     crate::timeline::mark("probed");
     let devices = DEVICES.set(Devices {
         fdt,
-        graph: IrqCell::new(g),
+        graph: IrqCell::new(graph),
+        unmanaged,
         instances: IrqCell::new(instances),
         changing: SleepLock::new(),
         fault,
@@ -248,10 +325,42 @@ pub fn probe_all(fdt: Fdt<'static>, cmdline: &Cmdline<'static>) -> Summary {
     summary
 }
 
+/// Adds a node for `function` if a driver claims it, after its host bridge, its IOMMU and its
+/// interrupt controller. A supplier without a node is left to the probe's own check.
+fn add_function(graph: &mut Graph<Payload>, function: &'static PciFunction) {
+    let Some(driver) = pci_driver(function) else {
+        return;
+    };
+    let bridge = function.bridge_node().offset();
+    let iommu = function.iommu();
+    let interrupts = function.interrupt_parent().map(|n| n.offset());
+    let id = graph.add(Payload {
+        source: Source::Pci(function),
+        driver,
+    });
+    let suppliers: Vec<NodeId> = graph
+        .entries()
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| {
+            let Source::Dt(node) = e.payload.source else {
+                return false;
+            };
+            node.offset() == bridge
+                || Some(node.offset()) == interrupts
+                || iommu.is_some_and(|p| node.prop_u32("phandle") == Some(p))
+        })
+        .map(|(supplier, _)| supplier)
+        .collect();
+    for supplier in suppliers {
+        graph.depend(id, supplier);
+    }
+}
+
 pub fn summary() -> Option<(Summary, Option<&'static str>)> {
     DEVICES
         .get()
-        .map(|d| (d.graph.with(|g| g.graph.summary()), d.fault))
+        .map(|d| (d.graph.with(|g| g.summary()), d.fault))
 }
 
 fn budget() -> u64 {
@@ -261,7 +370,7 @@ fn budget() -> u64 {
 /// Why [`bind`] or [`unbind`] did nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LifecycleError {
-    /// No such device-tree node, or no driver for it.
+    /// No such device, or no driver for it.
     NoDevice,
     /// The driver stays for the whole boot (it does not implement [`Driver`]).
     Fixed,
@@ -276,9 +385,9 @@ impl core::fmt::Display for LifecycleError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let device = |f: &mut core::fmt::Formatter<'_>, why: &str, id: NodeId| match DEVICES
             .get()
-            .map(|d| d.graph.with(|g| g.graph.entries()[id].payload.node))
+            .map(|d| d.graph.with(|g| g.entries()[id].payload.source))
         {
-            Some(node) => write!(f, "{why} {}", node.path()),
+            Some(source) => write!(f, "{why} {source}"),
             None => f.write_str(why),
         };
         match *self {
@@ -299,14 +408,14 @@ impl core::fmt::Display for LifecycleError {
 }
 
 impl Devices {
-    fn find(&self, path: &str) -> Result<(NodeId, dt::Binding<'static>), LifecycleError> {
-        let bindings: Vec<dt::Binding> = self
+    fn find(&self, path: &str) -> Result<(NodeId, Payload), LifecycleError> {
+        let payloads: Vec<Payload> = self
             .graph
-            .with(|g| g.graph.entries().iter().map(|e| e.payload).collect());
-        bindings
+            .with(|g| g.entries().iter().map(|e| e.payload).collect());
+        payloads
             .into_iter()
             .enumerate()
-            .find(|(_, b)| alloc::format!("{}", b.node.path()) == path)
+            .find(|(_, p)| alloc::format!("{}", p.source) == path)
             .ok_or(LifecycleError::NoDevice)
     }
 }
@@ -316,19 +425,22 @@ impl Devices {
 pub fn unbind(path: &str) -> Result<(), LifecycleError> {
     let d = DEVICES.get().ok_or(LifecycleError::NoDevice)?;
     let _changing = d.changing.lock();
-    let (id, binding) = d.find(path)?;
-    if matches!(DRIVERS[binding.driver].probe, ProbeFn::Fixed(_)) {
+    let (id, payload) = d.find(path)?;
+    if matches!(
+        DRIVERS[payload.driver].probe,
+        ProbeFn::Fixed(_) | ProbeFn::FixedPci(_)
+    ) {
         return Err(LifecycleError::Fixed);
     }
     d.graph
-        .with(|g| g.graph.check_remove(id))
+        .with(|g| g.check_remove(id))
         .map_err(LifecycleError::Remove)?;
     let instance = d
         .instances
         .with(|i| i.get(&id).cloned())
         .ok_or(LifecycleError::Remove(RemoveError::NotBound))?;
     instance.remove().map_err(LifecycleError::Refused)?;
-    d.graph.with(|g| g.graph.mark_removed(id));
+    d.graph.with(|g| g.mark_removed(id));
     // Both references go here, outside the locks: usually the last ones, which gives the
     // registers back.
     drop(d.instances.with(|i| i.remove(&id)));
@@ -346,7 +458,7 @@ pub fn shutdown() {
     };
     let _changing = d.changing.lock();
     crate::disks::shutdown();
-    let order = d.graph.with(|g| g.graph.shutdown_order());
+    let order = d.graph.with(|g| g.shutdown_order());
     // Cloned out first: a driver is never called with an IrqCell locked.
     let instances: Vec<Arc<dyn Driver>> = d
         .instances
@@ -361,37 +473,35 @@ pub fn shutdown() {
 pub fn bind(path: &str) -> Result<(), LifecycleError> {
     let d = DEVICES.get().ok_or(LifecycleError::NoDevice)?;
     let _changing = d.changing.lock();
-    let (id, binding) = d.find(path)?;
-    let ProbeFn::Instance(probe) = DRIVERS[binding.driver].probe else {
+    let (id, payload) = d.find(path)?;
+    // Instance drivers are device-tree drivers.
+    let (ProbeFn::Instance(probe), Source::Dt(node)) =
+        (DRIVERS[payload.driver].probe, payload.source)
+    else {
         return Err(LifecycleError::Fixed);
     };
     d.graph
-        .with(|g| g.graph.check_rebind(id))
+        .with(|g| g.check_rebind(id))
         .map_err(LifecycleError::Rebind)?;
     let start = kcore::timer::counter();
-    let result = probe(&Probe {
-        node: binding.node,
-        fdt: d.fdt,
-    });
+    let result = probe(&Probe { node, fdt: d.fdt });
     let end = kcore::timer::counter();
     let result = result.map(|instance| {
         d.instances.with(|i| i.insert(id, instance));
     });
-    d.graph
-        .with(|g| g.graph.record(id, start, end, budget(), result));
+    d.graph.with(|g| g.record(id, start, end, budget(), result));
     result.map_err(LifecycleError::Probe)
 }
 
 /// Path of the first device that driver `driver` matches.
 pub fn path_of(driver: &str) -> Option<alloc::string::String> {
-    let node = DEVICES.get()?.graph.with(|g| {
-        g.graph
-            .entries()
+    let source = DEVICES.get()?.graph.with(|g| {
+        g.entries()
             .iter()
             .find(|e| DRIVERS[e.payload.driver].name == driver)
-            .map(|e| e.payload.node)
+            .map(|e| e.payload.source)
     })?;
-    Some(alloc::format!("{}", node.path()))
+    Some(alloc::format!("{source}"))
 }
 
 pub fn print() {
@@ -404,9 +514,9 @@ pub fn print() {
 fn print_devices(d: &Devices, quiet: bool) {
     // A copy: printing takes too long to hold the lock (it masks interrupts).
     let graph = d.graph.with(|g| g.clone());
-    let s = graph.graph.summary();
+    let s = graph.summary();
     let freq = kcore::timer::frequency();
-    let entries = graph.graph.entries();
+    let entries = graph.entries();
     let total: u64 = entries.iter().map(|e| e.end.saturating_sub(e.start)).sum();
     kprintln!(
         "  devices    : {} nodes in {} waves: {} bound, {} early, {} absent; {} failed, {} timed out, {} skipped, {} in cycles; {} optional edges relaxed; probes {} us",
@@ -446,7 +556,7 @@ fn print_devices(d: &Devices, quiet: bool) {
             wave,
             e.outcome.label(),
             name,
-            e.payload.node.path()
+            e.payload.source
         );
         match e.outcome {
             Outcome::Bound | Outcome::Failed(_) | Outcome::TimedOut | Outcome::Absent => {
@@ -457,7 +567,7 @@ fn print_devices(d: &Devices, quiet: bool) {
         match e.outcome {
             Outcome::Failed(why) => kprint!("  ({why})"),
             Outcome::Skipped { blocked_by } => {
-                kprint!("  (blocked by {})", entries[blocked_by].payload.node.path())
+                kprint!("  (blocked by {})", entries[blocked_by].payload.source)
             }
             _ => {}
         }
@@ -467,7 +577,7 @@ fn print_devices(d: &Devices, quiet: bool) {
         if !e.deps.is_empty() && !quiet {
             kprint!("  <-");
             for &dep in &e.deps {
-                kprint!(" {}", entries[dep].payload.node.path());
+                kprint!(" {}", entries[dep].payload.source);
             }
         }
         kprintln!();
@@ -476,7 +586,7 @@ fn print_devices(d: &Devices, quiet: bool) {
         kprintln!("  devices    : {n} {name} node(s) absent (empty slot or no device)");
     }
     let mut suppliers: BTreeMap<usize, (Node<'static>, usize)> = BTreeMap::new();
-    for u in &graph.unmanaged {
+    for u in &d.unmanaged {
         suppliers
             .entry(u.supplier.offset())
             .or_insert((u.supplier, 0))

@@ -335,6 +335,9 @@ routines use `LDTR`/`STTR`, which PAN does not affect.
   - **Building the graph.** `devgraph::dt::build` binds every available node whose most
     specific `compatible` is in the driver table. It adds an edge per supplier reference and
     one to the nearest bound ancestor (the parent bus).
+  - **PCI functions.** The host bridge's probe enumerates the bus. Each function a driver claims
+    is then added to the graph, under the path `<bridge path>/<address>`. It depends on the
+    bridge, its IOMMU and its interrupt controller, and the graph runs again to probe it.
   - **Optional edges.** A driver may declare supplier properties optional. Those edges order
     probes when possible and are relaxed only to break a cycle. The mainline GS101 DT needs
     this for its CMU ⇄ sysreg pairs.

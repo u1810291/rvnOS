@@ -29,8 +29,12 @@ Status key: done, in progress, planned. Each step is one branch from `main`, wit
   binding before a supplier. `interrupts::release` disables an SPI and waits for a running
   handler; `OwnedMmio` gives the register claim back. PL031, PL061 and `gpio-keys` use it
   (`TEST driver-rebind`, `driver-suppliers`, `irq-release`).
-- Still to do: move the other drivers in `DRIVERS` (marked `fixed`) onto the trait. PCI
-  functions are not graph nodes, so the virtio devices behind PCI need that first.
+- Done: D2.6 PCI functions are nodes of the device graph. The host bridge enumerates the bus;
+  each function a driver claims gets a node with its own path (`/pcie@10000000/00:02.0`). It
+  is probed after its host bridge, IOMMU and interrupt controller, and a refused function
+  shows as FAILED.
+- Still to do: move the other drivers in `DRIVERS` (marked `fixed`) onto the trait, the
+  virtio ones included.
 - Done: D2.5 orderly shutdown. `power::request` (safe in interrupt context) wakes a "power"
   thread, which calls `devices::shutdown` and then PSCI. `BlockDevice::shutdown` flushes a disk
   and takes it out of service (`disks::shutdown`, every disk, last registered first);
