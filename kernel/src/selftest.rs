@@ -1451,6 +1451,78 @@ fn device_tests(r: &mut Results) {
         None => r.skip("virtio-input", "no virtio input device"),
     }
     iommu_tests(r);
+    irq_context_test(r);
+}
+
+/// One handler instance: its own counter and its own tag, so two instances of the same type
+/// can be told apart by which one ran.
+struct CountingIrq {
+    hits: core::sync::atomic::AtomicU32,
+}
+
+impl crate::interrupts::IrqHandler for CountingIrq {
+    fn handle(&self) {
+        self.hits.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Interrupt handlers that carry their own state (D2.2): two instances of one handler type on
+/// two lines each count only their own interrupts, a taken line is refused, and a released line
+/// no longer reaches the handler.
+fn irq_context_test(r: &mut Results) {
+    use crate::interrupts::{self, IrqError};
+    use core::sync::atomic::Ordering::SeqCst;
+    use gic_v3::Trigger;
+    const A: u32 = 4; // SGIs 0-3 are the kernel's own IPIs
+    const B: u32 = 5;
+    fn leaked() -> &'static CountingIrq {
+        alloc::boxed::Box::leak(alloc::boxed::Box::new(CountingIrq {
+            hits: core::sync::atomic::AtomicU32::new(0),
+        }))
+    }
+    let (a, b) = (leaked(), leaked());
+    // An SGI is enabled on the CPU that registers it: send to that CPU.
+    let aff = kcore::cpu::affinity();
+    let reg_a = interrupts::register_handler(A, Trigger::Edge, a);
+    let reg_b = interrupts::register_handler(B, Trigger::Edge, b);
+    let same_cpu = kcore::cpu::affinity() == aff;
+    let taken = interrupts::register_handler(A, Trigger::Edge, b);
+    for _ in 0..3 {
+        interrupts::send_sgi(A, aff);
+    }
+    interrupts::send_sgi(B, aff);
+    let arrived = wait_until(1000, || {
+        a.hits.load(SeqCst) >= 3 && b.hits.load(SeqCst) >= 1
+    });
+    let (hits_a, hits_b) = (a.hits.load(SeqCst), b.hits.load(SeqCst));
+    let released = interrupts::release(A);
+    let unhandled = interrupts::unhandled_count();
+    interrupts::send_sgi(A, aff);
+    let counted = wait_until(1000, || interrupts::unhandled_count() > unhandled);
+    let after = a.hits.load(SeqCst);
+    let freed = interrupts::release(B);
+    if !same_cpu {
+        r.skip(
+            "irq-context",
+            "the test thread moved CPUs while registering",
+        );
+        return;
+    }
+    r.check(
+        "irq-context",
+        reg_a.is_ok()
+            && reg_b.is_ok()
+            && taken == Err(IrqError::InUse)
+            && arrived
+            && (hits_a, hits_b) == (3, 1)
+            && released
+            && counted
+            && after == 3
+            && freed,
+        format_args!(
+            "register {reg_a:?}/{reg_b:?}; a taken line {taken:?}; instance A heard {hits_a} of 3, instance B {hits_b} of 1; released {released}; after release A still {after}, interrupt counted unhandled {counted}"
+        ),
+    );
 }
 
 /// DMA isolation (K8): what the disk can and cannot reach through its IOMMU domain, and

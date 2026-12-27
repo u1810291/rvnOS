@@ -93,7 +93,10 @@ pub fn bind(dev: &'static Device) -> Result<(), BlockError> {
         return Err(BlockError::AlreadyBound);
     }
     DEV.set(dev);
-    dev.register_irq(on_irq)?;
+    // This disk's own handler: it carries the device, so it does not look it up in a static.
+    dev.register_handler(alloc::boxed::Box::leak(alloc::boxed::Box::new(DiskIrq {
+        dev,
+    })))?;
     attach(dev)
 }
 
@@ -136,11 +139,16 @@ fn attach(dev: &'static Device) -> Result<(), BlockError> {
     Ok(())
 }
 
-fn on_irq() {
-    if let Some(dev) = DEV.get() {
-        dev.ack_interrupt();
+/// The disk's interrupt handler, one per bound device.
+struct DiskIrq {
+    dev: &'static Device,
+}
+
+impl crate::interrupts::IrqHandler for DiskIrq {
+    fn handle(&self) {
+        self.dev.ack_interrupt();
+        WAITER.wake();
     }
-    WAITER.wake();
 }
 
 /// Takes the disk out of service: resets the device, frees (and unmaps) its buffers, and
