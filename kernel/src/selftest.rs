@@ -1656,6 +1656,61 @@ fn block_tests(r: &mut Results, capacity: u64) {
             && partial == Err(block::BlockError::NotWholeSectors),
         format_args!("read past the end -> {beyond:?}; partial sector -> {partial:?}"),
     );
+    block_class_test(r, capacity);
+}
+
+/// The disk as a member of the block device class: found in the registry, used through the
+/// trait only, refused with the class's own errors, withdrawn on unbind, listed again on rebind.
+fn block_class_test(r: &mut Results, capacity: u64) {
+    use crate::block::SECTOR_SIZE;
+    use blockdev::Error;
+    let Some((id, disk)) = crate::disks::first() else {
+        r.check(
+            "block-class",
+            false,
+            format_args!("a disk is bound but the registry is empty"),
+        );
+        return;
+    };
+    let listed = crate::disks::count();
+    let mut sector = [0u8; SECTOR_SIZE];
+    let read = disk.read(5.min(capacity - 1), &mut sector);
+    let pattern = sector
+        .iter()
+        .enumerate()
+        .all(|(j, &b)| b == disk_pattern(5.min(capacity - 1), j));
+    let beyond = disk.read(capacity, &mut sector);
+    let partial = disk.read(0, &mut sector[..100]);
+
+    let unbound = crate::block::unbind();
+    let after_unbind = crate::disks::count();
+    let gone = crate::disks::get(id).is_none();
+    let stale = disk.read(0, &mut sector);
+    let rebound = crate::block::rebind();
+    let again = crate::disks::first();
+    let new_id = again.as_ref().map(|(i, _)| *i);
+    let works = again
+        .as_ref()
+        .is_some_and(|(_, d)| d.read(0, &mut sector).is_ok());
+    r.check(
+        "block-class",
+        listed == 1
+            && read.is_ok()
+            && pattern
+            && disk.capacity() == capacity
+            && beyond == Err(Error::OutOfRange)
+            && partial == Err(Error::NotWholeSectors)
+            && unbound.is_ok()
+            && after_unbind == 0
+            && gone
+            && stale == Err(Error::NotBound)
+            && rebound.is_ok()
+            && new_id.is_some_and(|n| n != id)
+            && works,
+        format_args!(
+            "{listed} disk listed, read {read:?} pattern {pattern}; past the end {beyond:?}; partial {partial:?}; unbind {unbound:?} leaves {after_unbind} listed, old handle {stale:?}; rebind {rebound:?} as {new_id:?} (was {id:?}), read works {works}"
+        ),
+    );
 }
 
 fn display_test(r: &mut Results, w: u32, h: u32) {

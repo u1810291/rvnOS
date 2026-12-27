@@ -10,7 +10,8 @@
 //! driver (unmapping its buffers) and detaches the domain, so the device reaches nothing
 //! until it is bound again.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use alloc::sync::Arc;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use kcore::sync::{BootCell, IrqCell};
 pub use virtio_blk::SECTOR_SIZE;
@@ -30,6 +31,9 @@ static DISK: SleepLock<Blk> = SleepLock::new();
 static DOMAIN: IrqCell<Option<Domain>> = IrqCell::new(None);
 static WAITER: Waiter = Waiter::new();
 static CAPACITY: AtomicU64 = AtomicU64::new(0);
+static READ_ONLY: AtomicBool = AtomicBool::new(false);
+/// The disk's entry in the block class registry while it is in service.
+static CLASS_ID: IrqCell<Option<blockdev::Id>> = IrqCell::new(None);
 
 /// Why a disk operation failed. Recoverable for a request (the caller decides), contained for a
 /// bind (the disk stays unbound).
@@ -124,8 +128,11 @@ fn attach(dev: &'static Device) -> Result<(), BlockError> {
         }
     );
     CAPACITY.store(blk.capacity(), Ordering::Relaxed);
+    READ_ONLY.store(blk.read_only(), Ordering::Relaxed);
     DOMAIN.with(|d| *d = dma.domain());
     DISK.install(blk);
+    let id = crate::disks::register(Arc::new(Disk));
+    CLASS_ID.with(|c| *c = Some(id));
     Ok(())
 }
 
@@ -140,6 +147,10 @@ fn on_irq() {
 /// detaches its IOMMU domain.
 pub fn unbind() -> Result<(), BlockError> {
     let dev = DEV.get().ok_or(BlockError::NoDisk)?;
+    // Out of the registry first, so nobody finds a disk that is about to go.
+    if let Some(id) = CLASS_ID.with(|c| c.take()) {
+        crate::disks::unregister(id);
+    }
     let blk = DISK.take().ok_or(BlockError::NotBound)?;
     drop(blk); // transport first: the device is reset before its buffers are freed
     dev.set_bus_master(false);
@@ -238,5 +249,49 @@ pub fn allocator() -> dma::Allocator {
     match domain() {
         Some(d) => dma::Allocator::Mapped(d),
         None => dma::Allocator::Direct,
+    }
+}
+
+/// The disk as a member of the block device class.
+struct Disk;
+
+/// The disk's size, or `NotBound` once it is out of service: a request to a disk that is gone
+/// must say so, not claim its range is wrong (its capacity reads as 0).
+fn in_service() -> Result<u64, blockdev::Error> {
+    capacity().ok_or(blockdev::Error::NotBound)
+}
+
+impl From<BlockError> for blockdev::Error {
+    fn from(e: BlockError) -> Self {
+        match e {
+            BlockError::NoDisk | BlockError::NotBound => Self::NotBound,
+            BlockError::NotWholeSectors => Self::NotWholeSectors,
+            BlockError::TimedOut => Self::TimedOut,
+            other => Self::Device(other.as_str()),
+        }
+    }
+}
+
+impl blockdev::BlockDevice for Disk {
+    fn capacity(&self) -> u64 {
+        capacity().unwrap_or(0)
+    }
+
+    fn read_only(&self) -> bool {
+        READ_ONLY.load(Ordering::Relaxed)
+    }
+
+    fn read(&self, sector: u64, buf: &mut [u8]) -> Result<(), blockdev::Error> {
+        blockdev::check_request(in_service()?, sector, buf.len(), false, self.read_only())?;
+        crate::block::read(sector, buf).map_err(Into::into)
+    }
+
+    fn write(&self, sector: u64, data: &[u8]) -> Result<(), blockdev::Error> {
+        blockdev::check_request(in_service()?, sector, data.len(), true, self.read_only())?;
+        crate::block::write(sector, data).map_err(Into::into)
+    }
+
+    fn flush(&self) -> Result<(), blockdev::Error> {
+        crate::block::flush().map_err(Into::into)
     }
 }
