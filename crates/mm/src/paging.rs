@@ -258,6 +258,42 @@ fn map_one<M: TableMemory>(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnmapError {
+    /// `va` is not mapped.
+    NotMapped,
+    /// `va` lies inside a 2 MiB or 1 GiB block: removing one page would mean splitting it.
+    InBlock,
+    NotCanonical,
+}
+
+/// Removes the 4 KiB mapping at `va` (which must be a page, not part of a block) and returns the
+/// physical address it mapped. The intermediate tables stay. The caller must invalidate the TLB
+/// for `va` on every CPU before reusing the address or the frame.
+pub fn unmap_page<M: TableMemory>(mem: &mut M, root: u64, va: u64) -> Result<u64, UnmapError> {
+    if !is_canonical(va) {
+        return Err(UnmapError::NotCanonical);
+    }
+    let mut table = root;
+    for level in 0..3 {
+        let e = mem.read(table, index(va, level));
+        if e & VALID == 0 {
+            return Err(UnmapError::NotMapped);
+        }
+        if is_leaf(e, level) {
+            return Err(UnmapError::InBlock);
+        }
+        table = e & ADDR_MASK;
+    }
+    let i = index(va, 3);
+    let e = mem.read(table, i);
+    if e & VALID == 0 {
+        return Err(UnmapError::NotMapped);
+    }
+    mem.write(table, i, 0);
+    Ok(e & ADDR_MASK)
+}
+
 /// Software walk: physical address and attributes of `va`, or `None` if unmapped.
 pub fn translate<M: TableMemory>(mem: &M, root: u64, va: u64) -> Option<(u64, Attributes)> {
     if !is_canonical(va) {
@@ -323,6 +359,79 @@ mod tests {
 
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn unmap_page_removes_only_that_page_and_the_address_can_be_mapped_again() {
+        let mut m = FakeMemory::new(16);
+        let root = new_root(&mut m).unwrap();
+        let va = 0xffff_8000_0001_0000;
+        map(
+            &mut m,
+            root,
+            va,
+            0x9000_0000,
+            4 * PAGE_SIZE,
+            Attributes::KERNEL_DATA,
+        )
+        .unwrap();
+        assert_eq!(unmap_page(&mut m, root, va + PAGE_SIZE), Ok(0x9000_1000));
+        assert_eq!(translate(&m, root, va + PAGE_SIZE), None);
+        for i in [0, 2, 3] {
+            assert_eq!(
+                translate(&m, root, va + i * PAGE_SIZE).map(|t| t.0),
+                Some(0x9000_0000 + i * PAGE_SIZE)
+            );
+        }
+        // Again: nothing there any more. Then map it somewhere else.
+        assert_eq!(
+            unmap_page(&mut m, root, va + PAGE_SIZE),
+            Err(UnmapError::NotMapped)
+        );
+        map(
+            &mut m,
+            root,
+            va + PAGE_SIZE,
+            0xa000_0000,
+            PAGE_SIZE,
+            Attributes::KERNEL_DATA,
+        )
+        .unwrap();
+        assert_eq!(
+            translate(&m, root, va + PAGE_SIZE).map(|t| t.0),
+            Some(0xa000_0000)
+        );
+    }
+
+    #[test]
+    fn unmap_page_refuses_blocks_and_missing_tables_without_changing_anything() {
+        let mut m = FakeMemory::new(16);
+        let root = new_root(&mut m).unwrap();
+        // 2 MiB aligned, so mapped as one block.
+        map(
+            &mut m,
+            root,
+            0xffff_0000_4000_0000,
+            0x4000_0000,
+            2 * MIB,
+            Attributes::KERNEL_DATA,
+        )
+        .unwrap();
+        let tables = m.tables.len();
+        assert_eq!(
+            unmap_page(&mut m, root, 0xffff_0000_4000_1000),
+            Err(UnmapError::InBlock)
+        );
+        assert!(translate(&m, root, 0xffff_0000_4000_1000).is_some());
+        assert_eq!(
+            unmap_page(&mut m, root, 0xffff_8000_0000_0000),
+            Err(UnmapError::NotMapped)
+        );
+        assert_eq!(
+            unmap_page(&mut m, root, 0x0001_0000_0000_0000),
+            Err(UnmapError::NotCanonical)
+        );
+        assert_eq!(m.tables.len(), tables);
+    }
 
     #[test]
     fn upper_half_maps_and_translates() {

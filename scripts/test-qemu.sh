@@ -203,6 +203,15 @@ log="$OUT/nosmp.log"; status=0
 scripts/qemu.sh --smp 4 --append "selftest poweroff nosmp" --timeout 30 </dev/null >"$log" 2>&1 || status=$?
 check "nosmp on 4 CPUs" '[[ $status -eq 0 ]] && grep -q "SELFTEST: PASS" "$log" && ! grep -q "CPUs ready" "$log"'
 
+# Tickless idle (F2): idle CPUs take (almost) no timer interrupts; tick=periodic is the rollback
+# and must keep the old rate (the row then only reports the baseline).
+log="$OUT/tickless.log"; status=0
+scripts/qemu.sh --smp 4 --append "selftest poweroff" --timeout 60 </dev/null >"$log" 2>&1 || status=$?
+check "tickless idle (-smp 4)" '[[ $status -eq 0 ]] && grep -q "SELFTEST: PASS" "$log" && grep -q "idle-wakeups: PASS.*(tickless)" "$log"'
+log="$OUT/tickperiodic.log"; status=0
+scripts/qemu.sh --smp 4 --append "selftest poweroff tick=periodic" --timeout 60 </dev/null >"$log" 2>&1 || status=$?
+check "tick=periodic rollback (-smp 4)" '[[ $status -eq 0 ]] && grep -q "SELFTEST: PASS" "$log" && grep -q "idle-wakeups: PASS.*(periodic)" "$log"'
+
 # Failure path: an unhandled exception must be reported and must not hang.
 log="$OUT/crashtest.log"; status=0
 scripts/qemu.sh --append "crashtest poweroff" --timeout 30 </dev/null >"$log" 2>&1 || status=$?
@@ -211,6 +220,20 @@ if [[ $status -eq 0 ]] && grep -q "KERNEL PANIC" "$log" && grep -q "BRK (AArch64
 else
   echo "crashtest: FAIL ($log, exit $status)" | tee -a "$summary"; fail=1
 fi
+
+# F3 (docs/kernel/KERNEL-STACK-GUARDS.md): a kernel thread that overflows its stack must end in a
+# classified report from the guard page, on its own emergency stack, not corrupt a neighbour.
+log="$OUT/stackcrash.log"; status=0
+scripts/qemu.sh --smp 2 --append "stackcrash poweroff" --timeout 40 </dev/null >"$log" 2>&1 || status=$?
+if [[ $status -eq 0 ]] && grep -q "KERNEL STACK OVERFLOW on cpu" "$log" && grep -q "data abort (EC 0x25" "$log" && ! grep -q "unhandled exception" "$log"; then
+  echo "stack-overflow: PASS (guard page fault reported with SP, ELR and FAR, powered off)" | tee -a "$summary"
+else
+  echo "stack-overflow: FAIL ($log, exit $status)" | tee -a "$summary"; fail=1
+fi
+# Rollback: kstack=linear keeps contiguous unguarded stacks and the selftest still passes.
+log="$OUT/kstack-linear.log"; status=0
+scripts/qemu.sh --smp 4 --append "selftest poweroff kstack=linear" --timeout 150 </dev/null >"$log" 2>&1 || status=$?
+check "kstack=linear rollback (-smp 4)" '[[ $status -eq 0 ]] && grep -q "SELFTEST: PASS" "$log" && grep -q "kstack-guard: PASS.*kstack=linear" "$log"'
 
 # Fatal-fault policy (F1, docs/kernel/FATAL-FAULTS.md, test REL-001): each kind of fatal fault, on
 # four CPUs, produces exactly one complete report, stops the other CPUs (except the one that hangs

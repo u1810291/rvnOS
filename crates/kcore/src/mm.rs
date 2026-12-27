@@ -28,6 +28,9 @@ use mm::zones::{self, MAX_ZONES};
 
 use crate::sync::IrqCell;
 
+pub mod kstack;
+pub use kstack::KernelStack;
+
 /// Page tables for the initial map come from here (raven-sized RAM needs about 20).
 const EARLY_POOL_PAGES: u64 = 64;
 pub const MAX_FRAME_ALIGN_PAGES: usize = (zones::ZONE_ALIGN / PAGE_SIZE) as usize;

@@ -115,10 +115,14 @@ limit used and under the load applied**, nothing more.
   scheduled for a second threshold. That needs per-thread timestamps in the scheduler and is not
   included. REL-005 (a lock-order checker) is not included either; the lock-wait limit finds a
   deadlock after the fact, not the cycle before it.
-* **A CPU that stops ticking on purpose would be reported.** Today idle CPUs keep ticking. Tickless
-  idle (F2, `TICKLESS-IDLE.md`, PR #11) suspends the tick on idle CPUs, so merging it needs an idle
-  exemption: a suspended CPU must be skipped by the heartbeat check, or timed from its wake-up. This is
-  to be done when the two branches meet; it is not testable here.
+* **Tickless idle is exempt, so a hang while idle is not seen by the heartbeat.** F2 stops the tick
+  on idle CPUs. `tick::idle_enter` and `idle_leave` call `watchdog::set_idle`: the heartbeat check
+  skips an idle CPU, and on leaving idle its heartbeat restarts from that moment, so idle time never
+  counts against the limit (idle ticks are also left out of the measured gaps). A CPU that hangs
+  with interrupts masked while it is in idle is therefore not reported by the heartbeat; the bounded
+  lock wait still applies. This was added when F4 met F2 in `main`, and checked by the full suite
+  on the merged tree (idle soak, induced hangs); the 20 s soak and the induced-hang rows ran with
+  tickless idle on.
 * **A long legitimate critical section would trip it.** Anything that holds a lock or masks interrupts
   for longer than the limit is reported as a hang. The measured maxima in QEMU are far below 1000 ms;
   the phone's are unknown.

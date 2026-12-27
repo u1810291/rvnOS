@@ -27,8 +27,6 @@ pub use sched::PRIORITIES;
 pub const IPI_RESCHED: u32 = 2;
 /// Two ticks (20 ms at 100 Hz).
 const SLICE_TICKS: u32 = 2;
-/// 32 KiB kernel stacks.
-const STACK_PAGES: usize = 8;
 pub const PRIO_HIGH: u8 = 0;
 pub const PRIO_NORMAL: u8 = 1;
 pub const PRIO_LOW: u8 = 2;
@@ -80,6 +78,7 @@ pub fn init_secondary(cpu: usize) -> Result<(), &'static str> {
 
 fn idle_main(_: usize) {
     loop {
+        crate::tick::idle_enter();
         kcore::cpu::wait_for_interrupt();
     }
 }
@@ -106,7 +105,7 @@ fn spawn_inner(
         // Create the context before the thread becomes runnable, under the scheduler lock,
         // so no CPU can pick it up half-built.
         let tid = s.next_tid();
-        let ctx = kcore::thread::create(tid, thread_main, tid, STACK_PAGES, aspace)?;
+        let ctx = kcore::thread::create(tid, thread_main, tid, aspace)?;
         let added = s.add(cpu, priority, idle, false).ok()?;
         if added != tid {
             return None;
@@ -203,6 +202,16 @@ pub fn on_timer(cpu: usize, now: u64, tick: bool) {
     }
 }
 
+/// Whether the calling CPU is running its idle thread.
+pub fn current_is_idle() -> bool {
+    let cpu = kcore::cpu::id();
+    SCHED.with(|s| {
+        s.as_ref()
+            .and_then(|s| s.current(cpu).and_then(|t| s.thread(t)))
+            .is_some_and(|t| t.idle)
+    })
+}
+
 /// The earliest counter value at which a sleeper on `cpu` is due, if any.
 pub fn next_wake(cpu: usize) -> Option<u64> {
     SCHED.with(|s| s.as_ref().and_then(|s| s.next_wake(cpu)))
@@ -234,6 +243,13 @@ fn reschedule() {
         switch.next as u64,
         switch.prev.map_or(u64::MAX, |p| p as u64),
     );
+    // Leaving idle for a thread that runs: the periodic tick resumes before it does.
+    if !SCHED.with(|s| {
+        s.as_ref()
+            .is_some_and(|s| s.thread(switch.next).is_some_and(|t| t.idle))
+    }) {
+        crate::tick::idle_leave();
+    }
     let Some(next) = CONTEXTS.with(|c| c.get(&switch.next).cloned()) else {
         panic!("sched: thread {} has no context", switch.next);
     };
@@ -346,6 +362,25 @@ pub fn exit() -> ! {
     let _ = SCHED.with(|s| s.as_mut().map(|s| s.exit_current(cpu)));
     reschedule();
     panic!("sched: exited thread was scheduled again");
+}
+
+/// Where a thread's kernel stack is: lowest and one-past-highest address, and the unmapped guard
+/// range below it (`None` with `kstack=linear`).
+#[derive(Debug, Clone, Copy)]
+pub struct StackInfo {
+    pub bottom: u64,
+    pub top: u64,
+    pub guard: Option<(u64, u64)>,
+}
+
+pub fn stack_info(tid: Tid) -> Option<StackInfo> {
+    let ctx = CONTEXTS.with(|c| c.get(&tid).cloned())?;
+    let stack = ctx.stack()?;
+    Some(StackInfo {
+        bottom: stack.bottom(),
+        top: stack.top(),
+        guard: stack.guard(),
+    })
 }
 
 /// One thread as the panic report shows it.

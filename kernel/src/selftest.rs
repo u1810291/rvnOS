@@ -106,6 +106,8 @@ pub fn run(fdt: &Fdt, info: Option<&BootInfo>, slow: bool) -> bool {
     heap_test(&mut r);
     smp_tests(&mut r);
     sched_tests(&mut r, slow);
+    kstack_tests(&mut r);
+    idle_wakeup_test(&mut r);
     watchdog_tests(&mut r);
     user_tests(&mut r);
     device_tests(&mut r);
@@ -453,13 +455,18 @@ fn watchdog_tests(r: &mut Results) {
         let before: Vec<u64> = (0..n).map(crate::watchdog::last_beat).collect();
         sched::sleep_ms(50); // five ticks
         let stuck: Vec<usize> = (0..n)
-            .filter(|&c| kcore::smp::is_online(c) && crate::watchdog::last_beat(c) <= before[c])
+            .filter(|&c| {
+                kcore::smp::is_online(c)
+                    && crate::watchdog::last_beat(c) <= before[c]
+                    // Tickless idle stops the tick on purpose (watchdog::set_idle).
+                    && !crate::watchdog::is_idle(c)
+            })
             .collect();
         r.check(
             "watchdog-heartbeat",
             stuck.is_empty(),
             format_args!(
-                "limit {} ms, {n} CPUs, CPUs whose heartbeat did not advance: {stuck:?}",
+                "limit {} ms, {n} CPUs, CPUs neither beating nor idle: {stuck:?}",
                 crate::watchdog::limit_ms()
             ),
         );
@@ -639,6 +646,171 @@ fn wait_until(timeout_ms: u64, done: impl Fn() -> bool) -> bool {
 
 fn gone(tids: &[usize]) -> bool {
     tids.iter().all(|&t| sched::thread(t).is_none())
+}
+
+static GATE: AtomicBool = AtomicBool::new(false);
+static STALE_VA: AtomicU64 = AtomicU64::new(0);
+
+fn gated(_: usize) {
+    while !GATE.load(Ordering::Acquire) {
+        sched::yield_now();
+    }
+}
+
+fn nothing(_: usize) {}
+
+/// Whether a read of `va` on this CPU takes a translation fault (the sync hook skips the load).
+fn faults_at(va: u64) -> bool {
+    EXPECTED_FAULT.store(va, Ordering::Relaxed);
+    let probe = kcore::mm::probe_unmapped(va);
+    let missed = EXPECTED_FAULT.swap(0, Ordering::Relaxed) != 0;
+    let dfsc = Esr(FAULT_ESR.load(Ordering::Relaxed)).iss() & 0x3f;
+    probe.is_ok() && !missed && (0x04..=0x07).contains(&dfsc)
+}
+
+/// 1 when this CPU takes a translation fault reading the old stack's address (so no stale TLB
+/// entry or mapping is left behind on it).
+fn stale_stack_faults() -> u64 {
+    u64::from(faults_at(STALE_VA.load(Ordering::Relaxed)))
+}
+
+/// F3: kernel stacks have an unmapped guard below them, the guard and the stack are removed on
+/// every CPU when the thread is reaped, and creating and exiting threads leaks nothing.
+fn kstack_tests(r: &mut Results) {
+    use kcore::mm::kstack;
+    if !sched::is_running() {
+        r.skip("kstack", "scheduler not running");
+        return;
+    }
+    let guarded = kstack::is_guarded();
+    let cpus = crate::smp::cpus().len().max(1);
+    let other = if cpus > 1 { 1 } else { 0 };
+    let baseline = sched::threads().len();
+
+    // Layout: the stack is mapped, the range below it is not, and a read there faults.
+    GATE.store(false, Ordering::Release);
+    let tid = sched::spawn(other, PRIO_NORMAL, "kstack", gated, 0);
+    let info = tid.and_then(sched::stack_info);
+    let layout_ok = info.is_some_and(|i| {
+        let mapped =
+            kcore::mm::translate(i.bottom).is_some() && kcore::mm::translate(i.top - 8).is_some();
+        let sized = i.top - i.bottom == 8 * 4096;
+        let guard_ok = match i.guard {
+            Some((lo, hi)) => {
+                guarded
+                    && hi == i.bottom
+                    && hi - lo == 8 * 4096
+                    && (lo..hi)
+                        .step_by(4096)
+                        .all(|p| kcore::mm::translate(p).is_none() && faults_at(p))
+                    && faults_at(i.bottom - 8)
+            }
+            None => !guarded,
+        };
+        mapped && sized && guard_ok
+    });
+    r.check(
+        "kstack-guard",
+        layout_ok,
+        format_args!(
+            "stack {:x?}, {}",
+            info.map(|i| (i.bottom, i.top)),
+            if guarded {
+                "guard below it unmapped, read faults"
+            } else {
+                "kstack=linear: no guard"
+            }
+        ),
+    );
+
+    // Reaping: the thread exits, its stack disappears from the CPU that ran it and from this one.
+    STALE_VA.store(info.map_or(0, |i| i.top - 4096), Ordering::Release);
+    GATE.store(true, Ordering::Release);
+    // The scheduler forgets the thread before the CPU that ran it lets go of its stack, so wait
+    // for the stack itself to disappear from the page tables before probing the CPUs.
+    let gone = wait_until(2000, || {
+        sched::threads().len() == baseline
+            && (!guarded || kcore::mm::translate(STALE_VA.load(Ordering::Relaxed)).is_none())
+    });
+    let here = stale_stack_faults() == 1;
+    let there = if other == 0 {
+        true
+    } else {
+        crate::smp::call(other, stale_stack_faults, 1000) == Some(1)
+    };
+    r.check(
+        "kstack-unmap",
+        !guarded || (gone && here && there),
+        format_args!(
+            "exited stack read faults on this CPU: {here}, on cpu{other}: {there}; thread gone: {gone}"
+        ),
+    );
+
+    // Churn: 1,000 threads created and exited, in batches, leave frames, slots and tables as
+    // they were after a first batch has built the stack region's page tables.
+    const BATCH: usize = 50;
+    let run_batches = |n: usize| {
+        for _ in 0..n {
+            for _ in 0..BATCH {
+                sched::spawn(other, PRIO_NORMAL, "churn", nothing, 0);
+            }
+            wait_until(3000, || sched::threads().len() == baseline);
+        }
+    };
+    run_batches(1);
+    let (free0, _) = kcore::mm::frame_stats();
+    let (live0, tables0) = kstack::stats();
+    let t0 = kcore::timer::counter();
+    run_batches(1000 / BATCH);
+    let per_thread_us =
+        kcore::timer::ticks_to_us(kcore::timer::counter() - t0, kcore::timer::frequency()) / 1000;
+    let back = wait_until(3000, || kcore::mm::frame_stats().0 == free0);
+    let (free1, _) = kcore::mm::frame_stats();
+    let (live1, tables1) = kstack::stats();
+    r.check(
+        "kstack-churn",
+        back && free1 == free0 && live1 == live0 && tables1 == tables0,
+        format_args!(
+            "1000 threads ({per_thread_us} us each to create, run and reap): free frames {free0} -> {free1}, live guarded stacks {live0} -> {live1}, stack-region tables {tables0} -> {tables1}"
+        ),
+    );
+}
+
+/// ENR-001: timer interrupts per CPU while the whole system is idle (the boot thread sleeps,
+/// so every CPU runs its idle thread). Reports the count; the pass limit is set by the mode.
+fn idle_wakeup_test(r: &mut Results) {
+    if !sched::is_running() || !crate::tick::running() {
+        r.skip("idle-wakeups", "scheduler or timer not running");
+        return;
+    }
+    const WINDOW_MS: u64 = 500;
+    let cpus = crate::smp::cpus().len().max(1);
+    let before: Vec<u64> = (0..cpus).map(crate::tick::fires_on).collect();
+    let t0 = kcore::timer::counter();
+    sched::sleep_ms(WINDOW_MS);
+    let elapsed = kcore::timer::counter() - t0;
+    let fires: Vec<u64> = (0..cpus)
+        .map(|c| crate::tick::fires_on(c) - before[c])
+        .collect();
+    let us = kcore::timer::ticks_to_us(elapsed, kcore::timer::frequency());
+    // Tickless: the only timer interrupt allowed is the boot thread's own sleep deadline (CPU 0),
+    // plus a little slack for a tick that was already armed when a CPU went idle. With
+    // `tick=periodic` the row only reports the baseline (about HZ per second per CPU).
+    const TICKLESS_LIMIT: u64 = 3;
+    let ok =
+        elapsed > 0 && (!crate::tick::tickless() || fires.iter().all(|&f| f <= TICKLESS_LIMIT));
+    r.check(
+        "idle-wakeups",
+        ok,
+        format_args!(
+            "timer interrupts per CPU in {us} us idle: {fires:?} ({})",
+            if crate::tick::tickless() {
+                "tickless"
+            } else {
+                "periodic"
+            }
+        ),
+    );
 }
 
 fn sched_tests(r: &mut Results, slow: bool) {

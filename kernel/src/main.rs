@@ -52,6 +52,7 @@ mod sched;
 mod selftest;
 mod shell;
 mod smp;
+mod stackcrash;
 mod tick;
 mod timeline;
 mod trace;
@@ -119,6 +120,7 @@ fn boot(info: &'static BootInfo) -> ! {
         }
     );
 
+    tick::init(cmdline.value("tick"));
     let devices = devices::probe_all(fdt, &cmdline);
     timeline::mark("devices");
     if interrupts::is_ready() {
@@ -130,6 +132,7 @@ fn boot(info: &'static BootInfo) -> ! {
         kprintln!("boot: continuing with a degraded device set");
     }
     if interrupts::is_ready() {
+        kcore::mm::kstack::set_linear(cmdline.value("kstack") == Some("linear"));
         match sched::init() {
             Ok(()) => timeline::mark("sched"),
             Err(e) => kprintln!("boot: scheduler not started: {e}"),
@@ -166,6 +169,9 @@ fn boot(info: &'static BootInfo) -> ! {
     }
     if cmdline.has("crashtest") {
         crashtest::run(cmdline.value("crashtest"), cmdline.value("soak"));
+    }
+    if cmdline.has("stackcrash") {
+        stackcrash::run();
     }
     if cmdline.has("poweroff") {
         power::off();

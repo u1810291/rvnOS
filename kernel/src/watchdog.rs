@@ -12,7 +12,7 @@
 //!
 //! Everything here is lock-free: the watchdog must not wait for the thing it is watching.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use kcore::smp::MAX_CPUS;
 use sched::watchdog::{Setting, counts_to_ms, ms_to_counts, parse, stalled_for};
@@ -26,6 +26,9 @@ static BEAT: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 static MAX_GAP: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 /// Counter value at which a checking CPU first saw each CPU online without a heartbeat.
 static SEEN: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// Set while a CPU is in tickless idle (F2): its periodic tick is stopped on purpose, so a quiet
+/// heartbeat there is not a hang. A CPU that hangs while idle is not caught by the heartbeat.
+static IDLE: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 /// The limit in counter values; 0 while off or not yet armed.
 static LIMIT: AtomicU64 = AtomicU64::new(0);
 
@@ -54,11 +57,21 @@ pub fn init(arg: Option<&str>) {
     kprintln!("  watchdog   : armed, {ms} ms (heartbeat of every CPU, lock waits)");
 }
 
+/// Marks `cpu` as entering (`true`) or leaving (`false`) tickless idle. Lock-free. On leaving, the
+/// heartbeat restarts from now, so the time spent idle never counts against the limit.
+pub fn set_idle(cpu: usize, idle: bool) {
+    let Some(flag) = IDLE.get(cpu) else { return };
+    if !idle {
+        BEAT[cpu].store(kcore::timer::counter(), Ordering::Relaxed);
+    }
+    flag.store(idle, Ordering::Release);
+}
+
 /// Called from every timer interrupt, with the counter value read at its entry.
 pub fn on_tick(cpu: usize, now: u64) {
     let Some(beat) = BEAT.get(cpu) else { return };
     let previous = beat.swap(now, Ordering::Relaxed);
-    if previous != 0 && previous < now {
+    if previous != 0 && previous < now && !IDLE[cpu].load(Ordering::Relaxed) {
         MAX_GAP[cpu].fetch_max(now - previous, Ordering::Relaxed);
     }
     let limit = LIMIT.load(Ordering::Acquire);
@@ -67,7 +80,7 @@ pub fn on_tick(cpu: usize, now: u64) {
     }
     let cpus = crate::smp::cpus().len().min(MAX_CPUS);
     for (peer, slot) in BEAT.iter().enumerate().take(cpus) {
-        if peer == cpu || !kcore::smp::is_online(peer) {
+        if peer == cpu || !kcore::smp::is_online(peer) || IDLE[peer].load(Ordering::Acquire) {
             continue;
         }
         let mut last = slot.load(Ordering::Relaxed);
@@ -90,6 +103,11 @@ pub fn on_tick(cpu: usize, now: u64) {
             );
         }
     }
+}
+
+/// Whether `cpu` is in tickless idle, where a quiet heartbeat is expected.
+pub fn is_idle(cpu: usize) -> bool {
+    IDLE.get(cpu).is_some_and(|f| f.load(Ordering::Acquire))
 }
 
 pub fn is_armed() -> bool {
