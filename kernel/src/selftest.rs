@@ -104,6 +104,7 @@ pub fn run(fdt: &Fdt, info: Option<&BootInfo>, slow: bool) -> bool {
     mmu_tests(&mut r, console.map(|c| c.base));
     frame_test(&mut r, info);
     heap_test(&mut r);
+    error_tests(&mut r);
     alloc_failure_tests(&mut r);
     smp_tests(&mut r);
     sched_tests(&mut r, slow);
@@ -523,6 +524,55 @@ fn watchdog_tests(r: &mut Results) {
     kprintln!(
         "watchdog: longest gap between timer interrupts so far, per CPU (us): {:?}; longest lock wait {wait} us",
         &gaps[..n]
+    );
+}
+
+/// R8 (docs/kernel/ERRORS.md): recoverable failures come back as typed errors, the caller sees
+/// which one, and a failed attempt gives back everything it took.
+fn error_tests(r: &mut Results) {
+    use alloc::string::ToString;
+    use kcore::mm::{AddressSpace, USER_BASE, UserMapError};
+    use mm::PAGE_SIZE;
+    use mm::paging::Attributes;
+    if !sched::is_running() {
+        r.skip("typed-errors", "scheduler not running");
+        return;
+    }
+    let (frames_before, _) = kcore::mm::frame_stats();
+    // Not an ELF: the spawn fails with its own variant and starts nothing.
+    let not_elf = process::spawn("garbage", b"not an ELF", 0, 0, 0);
+    let attrs = Attributes::USER_DATA;
+    let mapped = AddressSpace::new().map(|a| {
+        let page = |va| a.map_zeroed(va, 1, attrs);
+        (
+            page(USER_BASE + 1),                        // not page aligned
+            a.map_zeroed(USER_BASE, usize::MAX, attrs), // length overflows
+            page(USER_BASE),                            // fine
+            page(USER_BASE),                            // already mapped
+            a.write(USER_BASE + 16 * PAGE_SIZE, &[1]),  // nothing mapped there
+        )
+    });
+    let (frames_after, _) = kcore::mm::frame_stats();
+    let ok = not_elf == Err(process::SpawnError::NotElf)
+        && mapped
+            == Some((
+                Err(UserMapError::BadRange),
+                Err(UserMapError::TooLarge),
+                Ok(()),
+                Err(UserMapError::Conflict),
+                Err(UserMapError::Unmapped),
+            ))
+        && frames_after == frames_before
+        // The reports people grep keep their text.
+        && process::SpawnError::NotElf.to_string() == "not a loadable AArch64 ELF"
+        && UserMapError::BadRange.to_string()
+            == "not a page-aligned user range with user attributes";
+    r.check(
+        "typed-errors",
+        ok,
+        format_args!(
+            "spawn(garbage) = {not_elf:?}; user mapping errors {mapped:?}; free frames {frames_before} -> {frames_after}"
+        ),
     );
 }
 
