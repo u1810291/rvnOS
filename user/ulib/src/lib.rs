@@ -24,6 +24,7 @@ pub mod sys {
 
     pub const EIO: i64 = -5;
     pub const EBUSY: i64 = -16;
+    pub const ENOMEM: i64 = -12;
     pub const EFAULT: i64 = -14;
     pub const ENODEV: i64 = -19;
     pub const EINVAL: i64 = -22;
