@@ -51,6 +51,11 @@ This describes the model that exists today (D1, and D2 up to the `Driver` trait,
    ```
    `remove` must also withdraw the device from any list consumers find it in. Do not hold a lock
    that `handle` takes while calling `release`: it waits for the handler.
+
+   `shutdown` is optional. It runs when the machine is about to power off or reset, from a thread,
+   on consumers before their suppliers. Stop what the next kernel would not expect (an armed
+   alarm, DMA) and return in bounded time. The instance stays bound and `remove` is not called.
+   Disks are not drivers' business here: the block class's `BlockDevice::shutdown` flushes them.
 5. Add one line to `DRIVERS` in `kernel/src/devices.rs`:
    `driver::<crate::my_device::My>("my-device", &["vendor,my-device"])`.
 6. Run `cargo test`, `cargo kclippy`, `scripts/test-qemu.sh`.
@@ -66,5 +71,5 @@ This describes the model that exists today (D1, and D2 up to the `Driver` trait,
 ## Limits today
 
 Drivers listed as `fixed` in `DRIVERS` predate the trait: one instance (except disks) and no
-removal. There is no shutdown, suspend or resume hook, and no clock, reset or regulator consumer
+removal. There is no suspend or resume hook, and no clock, reset or regulator consumer
 API. Interrupt lines are not shared. See IMPLEMENTATION-PLAN.md.

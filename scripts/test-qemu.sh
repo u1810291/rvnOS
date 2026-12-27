@@ -196,25 +196,47 @@ scripts/qemu.sh --smp 4 --append "selftest selftest.slow poweroff" --timeout 180
 check "rtc alarm interrupt (SPI)" '[[ $status -eq 0 ]] && grep -q "TEST rtc-alarm-irq: PASS" "$log" && grep -q "SELFTEST: PASS" "$log"'
 check "no lost wake-ups across 1,000,000 cross-CPU park/unpark hand-offs" '[[ $status -eq 0 ]] && grep -q "TEST sched-wakeup: PASS (1000000 park/unpark hand-offs .*none lost" "$log"'
 
-# Power button: QEMU system_powerdown pulses PL061 GPIO 3 -> gpio-keys -> orderly power-off.
-# The second run presses it after the self-test removed and rebound both drivers (D2.4).
-power_key() { # name, append
-log="$OUT/$1.log"; status=0
-sock="$(mktemp -u "${TMPDIR:-/tmp}/qemu-mon.XXXXXX").sock"
-scripts/qemu.sh --smp 4 --timeout 60 --append "$2" -- -monitor "unix:$sock,server,nowait" </dev/null >"$log" 2>&1 &
-qpid=$!
-for _ in $(seq 1 400); do grep -q "shell: type" "$log" 2>/dev/null && break; sleep 0.1; done
-echo system_powerdown | python3 tools/qmon.py "$sock" >/dev/null 2>&1 || true
-wait "$qpid" || status=$?
-rm -f "$sock"
+# Power button: QEMU system_powerdown pulses PL061 GPIO 3 -> gpio-keys -> the power thread, which
+# flushes the disks and stops the drivers before PSCI (D2.5). The second run presses it after the
+# self-test removed and rebound both drivers (D2.4).
+power_key() { # name, append, text to wait for before a second press ("" = one press), qemu.sh args...
+  local name=$1 append=$2 second=$3; shift 3
+  log="$OUT/$name.log"; status=0
+  local sock; sock="$(mktemp -u "${TMPDIR:-/tmp}/qemu-mon.XXXXXX").sock"
+  scripts/qemu.sh --smp 4 --timeout 60 "$@" --append "$append" -- -monitor "unix:$sock,server,nowait" </dev/null >"$log" 2>&1 &
+  local qpid=$!
+  for _ in $(seq 1 400); do grep -q "shell: type" "$log" 2>/dev/null && break; sleep 0.1; done
+  echo system_powerdown | python3 tools/qmon.py "$sock" >/dev/null 2>&1 || true
+  if [[ -n $second ]]; then
+    for _ in $(seq 1 100); do grep -q "$second" "$log" 2>/dev/null && break; sleep 0.1; done
+    # At once: a repeat that must be ignored. After the repeat window: the real second press.
+    echo system_powerdown | python3 tools/qmon.py "$sock" >/dev/null 2>&1 || true
+    sleep 1.5
+    echo system_powerdown | python3 tools/qmon.py "$sock" >/dev/null 2>&1 || true
+  fi
+  wait "$qpid" || status=$?
+  rm -f "$sock"
 }
-power_key power-key ""
+power_key power-key "" ""
 check "power key (system_powerdown -> GPIO 3 -> PSCI off)" \
-  '[[ $status -eq 0 ]] && grep -q "gpio-keys: power key pressed (GPIO 3)" "$log" && grep -q "power: PSCI SYSTEM_OFF" "$log"'
+  '[[ $status -eq 0 ]] && grep -q "gpio-keys: power key pressed (GPIO 3)" "$log" && grep -q "power: shutting down" "$log" && grep -q "power: PSCI SYSTEM_OFF" "$log"'
 
-power_key power-key-rebound "selftest"
+power_key power-key-rebound "selftest" ""
 check "power key after its drivers were removed and bound again" \
   '[[ $status -eq 0 ]] && grep -q "TEST driver-rebind: PASS" "$log" && grep -q "TEST driver-suppliers: PASS" "$log" && grep -q "gpio-keys: power key pressed (GPIO 3)" "$log" && grep -q "power: PSCI SYSTEM_OFF" "$log"'
+
+# Both disks are flushed and taken out of service before the machine is switched off.
+python3 tools/make-test-disk.py "$OUT/disk.img"
+python3 tools/make-test-disk.py "$OUT/disk2.img" 1024
+power_key power-key-disks "" "" --pci --disk "$OUT/disk.img" --disk2 "$OUT/disk2.img"
+check "power key flushes the disks" \
+  '[[ $status -eq 0 ]] && [[ $(grep -c "safe to power off" "$log") -eq 2 ]] && [[ $(awk "/safe to power off/ {n++} /power: PSCI SYSTEM_OFF/ {if (n == 2) ok = 1} END {print ok + 0}" "$log") -eq 1 ]]'
+
+# A device that never finishes shutting down must not trap the machine on: a second press
+# powers off at once, but not one so soon that it is the button bouncing.
+power_key power-key-stalled "shutdown.stall" "power: stalled"
+check "second power key press does not wait, a bounce is ignored" \
+  '[[ $status -eq 0 ]] && grep -q "power: stalled (shutdown.stall)" "$log" && grep -q "power: already shutting down" "$log" && grep -q "power: second request, not waiting for devices" "$log" && grep -q "power: PSCI SYSTEM_OFF" "$log"'
 
 # Uniprocessor path still works: one CPU, and SMP disabled on four.
 log="$OUT/up.log"; status=0

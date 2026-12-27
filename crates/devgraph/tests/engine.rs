@@ -247,3 +247,47 @@ fn early_and_cyclic_devices_have_no_lifecycle() {
     assert_eq!(g.check_rebind(console), Err(RebindError::AlreadyBound));
     assert_eq!(g.check_rebind(a), Err(RebindError::NotProbeable));
 }
+
+#[test]
+fn shutdown_stops_consumers_before_their_suppliers() {
+    // gic <- {timer, gpio} <- keys, as in the diamond; probe order is gic, gpio, timer, keys.
+    let mut g = Graph::new();
+    let [keys, gpio, timer, gic] = ["keys", "gpio", "timer", "gic"].map(|n| g.add(n));
+    g.depend(keys, gpio);
+    g.depend(keys, timer);
+    g.depend(gpio, gic);
+    g.depend(timer, gic);
+    g.run(1000, clock(), |_, _, _| Ok(()));
+    let order = g.shutdown_order();
+    assert_eq!(order, [keys, timer, gpio, gic]);
+    let at = |n| order.iter().position(|&x| x == n).unwrap();
+    for (consumer, supplier) in [(keys, gpio), (keys, timer), (gpio, gic), (timer, gic)] {
+        assert!(at(consumer) < at(supplier));
+    }
+}
+
+#[test]
+fn shutdown_leaves_out_removed_failed_and_early_nodes() {
+    let mut g = Graph::new();
+    let console = g.add("console");
+    let gic = g.add("gic");
+    let rtc = g.add("rtc");
+    let gpio = g.add("gpio");
+    let bad = g.add("bad");
+    let blocked = g.add("blocked");
+    g.depend(rtc, gic);
+    g.depend(gpio, gic);
+    g.depend(blocked, bad);
+    g.mark_early(console);
+    g.run(1000, clock(), |_, name, _| {
+        if *name == "bad" {
+            Err(ProbeError::Failed("no"))
+        } else {
+            Ok(())
+        }
+    });
+    g.mark_removed(rtc);
+    let order = g.shutdown_order();
+    assert_eq!(order, [gpio, gic]);
+    assert!(Graph::<&str>::new().shutdown_order().is_empty());
+}

@@ -318,6 +318,18 @@ impl<T> Graph<T> {
         }
     }
 
+    /// The bound nodes in the order to shut them down: the reverse of probe order, so a
+    /// consumer comes before every supplier it was probed on top of. Early nodes (console,
+    /// PSCI) stay up, and nodes that failed, were removed or never probed have nothing to stop.
+    pub fn shutdown_order(&self) -> Vec<NodeId> {
+        let mut order: Vec<NodeId> = (0..self.entries.len())
+            .filter(|&i| self.entries[i].outcome == Outcome::Bound)
+            .collect();
+        order.sort_by_key(|&i| (self.entries[i].wave, i));
+        order.reverse();
+        order
+    }
+
     /// Records that the driver of `id` let go of it (after [`Self::check_remove`]).
     pub fn mark_removed(&mut self, id: NodeId) {
         self.entries[id].outcome = Outcome::Removed;

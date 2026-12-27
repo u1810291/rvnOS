@@ -4,6 +4,7 @@ extern crate std;
 
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use crate::{BlockDevice, Error, SECTOR_SIZE, check_request};
@@ -12,6 +13,7 @@ pub struct RamDisk {
     data: Mutex<Vec<u8>>,
     read_only: bool,
     flushes: Mutex<u32>,
+    down: AtomicBool,
 }
 
 impl RamDisk {
@@ -20,6 +22,7 @@ impl RamDisk {
             data: Mutex::new(vec![0; sectors as usize * SECTOR_SIZE]),
             read_only: false,
             flushes: Mutex::new(0),
+            down: AtomicBool::new(false),
         }
     }
 
@@ -44,6 +47,16 @@ impl RamDisk {
     }
 }
 
+impl RamDisk {
+    fn in_service(&self) -> Result<(), Error> {
+        if self.down.load(Ordering::Acquire) {
+            Err(Error::NotBound)
+        } else {
+            Ok(())
+        }
+    }
+}
+
 impl BlockDevice for RamDisk {
     fn capacity(&self) -> u64 {
         (self.data.lock().unwrap().len() / SECTOR_SIZE) as u64
@@ -54,6 +67,7 @@ impl BlockDevice for RamDisk {
     }
 
     fn read(&self, sector: u64, buf: &mut [u8]) -> Result<(), Error> {
+        self.in_service()?;
         check_request(self.capacity(), sector, buf.len(), false, self.read_only)?;
         let at = sector as usize * SECTOR_SIZE;
         buf.copy_from_slice(&self.data.lock().unwrap()[at..at + buf.len()]);
@@ -61,6 +75,7 @@ impl BlockDevice for RamDisk {
     }
 
     fn write(&self, sector: u64, data: &[u8]) -> Result<(), Error> {
+        self.in_service()?;
         check_request(self.capacity(), sector, data.len(), true, self.read_only)?;
         let at = sector as usize * SECTOR_SIZE;
         self.data.lock().unwrap()[at..at + data.len()].copy_from_slice(data);
@@ -68,6 +83,15 @@ impl BlockDevice for RamDisk {
     }
 
     fn flush(&self) -> Result<(), Error> {
+        self.in_service()?;
+        *self.flushes.lock().unwrap() += 1;
+        Ok(())
+    }
+
+    fn shutdown(&self) -> Result<(), Error> {
+        if self.down.swap(true, Ordering::AcqRel) {
+            return Err(Error::NotBound);
+        }
         *self.flushes.lock().unwrap() += 1;
         Ok(())
     }

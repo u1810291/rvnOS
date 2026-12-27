@@ -79,6 +79,11 @@ pub trait Driver: Send + Sync {
     /// device must still work. Called from a thread; devices that depend on this one are
     /// already removed. The registers are given back when the last reference drops.
     fn remove(&self) -> Result<(), &'static str>;
+
+    /// The machine is about to turn off or reset: stop the interrupts and DMA the next kernel
+    /// would not expect. Takes bounded time. The instance stays bound. Called from a thread,
+    /// consumers before their suppliers. Most devices need nothing.
+    fn shutdown(&self) {}
 }
 
 #[derive(Clone, Copy)]
@@ -329,6 +334,26 @@ pub fn unbind(path: &str) -> Result<(), LifecycleError> {
     drop(d.instances.with(|i| i.remove(&id)));
     drop(instance);
     Ok(())
+}
+
+/// Stops every device for power-off or reset: the disks are made durable first, then each
+/// bound instance gets [`Driver::shutdown`], consumers before their suppliers. Holds the
+/// change lock to the end, so no bind or unbind interleaves. Call from a thread.
+pub fn shutdown() {
+    let Some(d) = DEVICES.get() else {
+        crate::disks::shutdown();
+        return;
+    };
+    let _changing = d.changing.lock();
+    crate::disks::shutdown();
+    let order = d.graph.with(|g| g.graph.shutdown_order());
+    // Cloned out first: a driver is never called with an IrqCell locked.
+    let instances: Vec<Arc<dyn Driver>> = d
+        .instances
+        .with(|i| order.iter().filter_map(|id| i.get(id).cloned()).collect());
+    for instance in instances {
+        instance.shutdown();
+    }
 }
 
 /// Probes the device at `path` again after [`unbind`] or a failed probe. Refused until its

@@ -31,8 +31,15 @@ Status key: done, in progress, planned. Each step is one branch from `main`, wit
   (`TEST driver-rebind`, `driver-suppliers`, `irq-release`).
 - Still to do: move the other drivers in `DRIVERS` (marked `fixed`) onto the trait. PCI
   functions are not graph nodes, so the virtio devices behind PCI need that first.
-- Still to do: `shutdown`. The one useful case today is flushing disks, which sleeps, while the
-  power key powers off from interrupt context: power-off has to move to a thread first.
+- Done: D2.5 orderly shutdown. `power::request` (safe in interrupt context) wakes a "power"
+  thread, which calls `devices::shutdown` and then PSCI. `BlockDevice::shutdown` flushes a disk
+  and takes it out of service (`disks::shutdown`, every disk, last registered first);
+  `Driver::shutdown` (default: nothing; the RTC masks its alarm) runs on the bound instances,
+  consumers before suppliers (`Graph::shutdown_order`). The power key, the shell's
+  `poweroff` and `reboot`, and the `poweroff` boot argument use it. A second request
+  more than a second after the first powers off at once, so a hung driver cannot trap the
+  machine and a bouncing button cannot skip the flush; `shutdown.stall`
+  tests that. Fatal paths and the bench exits still power off at once (`TEST disk-shutdown`).
 - Device classes behind traits: block, character, network, input, display. Existing virtio
   drivers move onto them.
 - Consumer APIs a Pixel driver needs: clock, reset, power domain, regulator, GPIO, pinctrl.
