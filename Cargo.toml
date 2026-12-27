@@ -25,6 +25,7 @@ members = [
     "crates/drivers/pl061",
     "crates/drivers/pl031",
     "crates/drivers/amba",
+    "crates/drivers/template",
 ]
 # Crates that build and unit-test on the development host (`cargo test`).
 # `kernel` and `kcore` only build for the bare-metal target (see scripts/build.sh).
@@ -49,6 +50,7 @@ default-members = [
     "crates/drivers/pl061",
     "crates/drivers/pl031",
     "crates/drivers/amba",
+    "crates/drivers/template",
 ]
 
 [workspace.package]
