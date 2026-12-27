@@ -17,6 +17,8 @@
 
 extern crate alloc;
 
+pub mod watchdog;
+
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 

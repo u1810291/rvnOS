@@ -261,6 +261,47 @@ fatal_case tick "panic inside the tick handler" " irq "
 fatal_case secondary "where   : cpu1" "cpu0: stopped"
 fatal_case peer-hang "cpu0: reporting" "cpu1: NOT STOPPED"
 
+# Soft watchdog (F4, docs/kernel/WATCHDOG.md, test REL-002): both induced hangs end in one complete
+# report, and the stall it reports is no shorter than the limit and at most three ticks longer.
+watchdog_case() { # name, qemu cpus, watchdog argument, crash kind, limit in ms, then required strings
+  local name="$1" cpus="$2" arg="$3" kind="$4" limit="$5"; shift 5
+  local log="$OUT/watchdog-$name.log" status=0 ok=1 missing="" age
+  scripts/qemu.sh --smp "$cpus" --append "crashtest=$kind $arg poweroff" --timeout 60 </dev/null >"$log" 2>&1 || status=$?
+  [[ $status -eq 0 && $(grep -c "KERNEL PANIC" "$log") -eq 1 ]] || ok=0
+  for pat in "WATCHDOG: " "(limit $limit ms)" "trace   :" "end of panic report" "$@"; do
+    grep -qF -- "$pat" "$log" || { ok=0; missing="$missing [$pat]"; }
+  done
+  age=$(grep -oE '(no timer interrupt for|waited) [0-9]+ ms' "$log" | head -1 | grep -oE '[0-9]+')
+  if [[ -z $age || $age -lt $limit || $age -gt $((limit + 30)) ]]; then ok=0; missing="$missing [stall ${age:-?} ms not in $limit..$((limit + 30))]"; fi
+  if [[ $ok == 1 ]]; then
+    echo "watchdog $name: PASS (stopped after $age ms, limit $limit ms, one report)" | tee -a "$summary"
+  else
+    echo "watchdog $name: FAIL ($log, exit $status, missing:$missing)" | tee -a "$summary"; fail=1
+  fi
+}
+watchdog_case masked-loop 2 "watchdog=200" hang-masked 200 "detected on cpu0" "cpu1: NOT STOPPED"
+watchdog_case lock-deadlock 2 "watchdog=200" hang-deadlock 200 "ms for lock" "held by cpu"
+watchdog_case default-limit 4 "" hang-masked 1000 "detected on cpu" "NOT STOPPED"
+
+# Rollback: with watchdog=off the same hang goes unnoticed (the harness timeout ends it).
+log="$OUT/watchdog-off.log"; status=0
+scripts/qemu.sh --smp 2 --append "crashtest=hang-masked watchdog=off poweroff" --timeout 8 </dev/null >"$log" 2>&1 || status=$?
+if [[ $status -ne 0 ]] && ! grep -q "KERNEL PANIC" "$log" && grep -q "watchdog   : off" "$log"; then
+  echo "watchdog=off rollback: PASS (the hang is not reported, as intended)" | tee -a "$summary"
+else
+  echo "watchdog=off rollback: FAIL ($log, exit $status)" | tee -a "$summary"; fail=1
+fi
+
+# False positives: four CPUs under lock contention, sleeps and non-yielding work for 20 s with the
+# default limit. The 1-hour run of REL-002 is documented in WATCHDOG.md.
+log="$OUT/watchdog-soak.log"; status=0
+scripts/qemu.sh --smp 4 --append "crashtest=soak soak=20 poweroff" --timeout 90 </dev/null >"$log" 2>&1 || status=$?
+if [[ $status -eq 0 ]] && grep -q "crashtest: soak done" "$log" && ! grep -q "KERNEL PANIC" "$log"; then
+  echo "watchdog soak: PASS ($(grep -o 'longest timer gap per CPU (us) \[[0-9, ]*\]' "$log"), no false positive)" | tee -a "$summary"
+else
+  echo "watchdog soak: FAIL ($log, exit $status)" | tee -a "$summary"; fail=1
+fi
+
 # Overflow checks (F5, docs/kernel/ALLOC-FAILURE.md, risk R10): integer overflow in the release
 # kernel is a panic with the full report, not a silent wrap.
 fatal_case overflow "attempt to add with overflow"

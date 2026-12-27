@@ -13,7 +13,7 @@
 
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 static ATOMICS: AtomicBool = AtomicBool::new(false);
 
@@ -25,6 +25,27 @@ pub(crate) fn enable_atomics() {
 pub fn atomics_enabled() -> bool {
     ATOMICS.load(Ordering::Acquire)
 }
+
+/// Longest wait for a [`SpinLock`], in counter values, before the waiter panics (0: wait for
+/// ever). Set by the kernel's soft watchdog; a lock held this long means a deadlock or a CPU
+/// that hung inside the critical section.
+static WAIT_LIMIT: AtomicU64 = AtomicU64::new(0);
+/// Longest wait that ended normally, in counter values (a measurement for choosing the limit).
+static MAX_WAIT: AtomicU64 = AtomicU64::new(0);
+
+/// Makes a [`SpinLock`] wait longer than `counts` counter values a panic naming the lock and
+/// its holder. 0 turns the check off.
+pub fn set_lock_wait_limit(counts: u64) {
+    WAIT_LIMIT.store(counts, Ordering::Relaxed);
+}
+
+/// Longest completed [`SpinLock`] wait so far, in counter values.
+pub fn max_lock_wait() -> u64 {
+    MAX_WAIT.load(Ordering::Relaxed)
+}
+
+/// Spins checked between two reads of the counter while waiting for a lock.
+const SPINS_PER_CHECK: u32 = 1 << 10;
 
 /// A value written once during boot (interrupts masked, one CPU), then read-only.
 pub struct BootCell<T> {
@@ -127,12 +148,57 @@ impl SpinLock {
         );
         if atomics_enabled() {
             let ticket = self.next.fetch_add(1, Ordering::Relaxed);
-            while self.serving.load(Ordering::Acquire) != ticket {
-                core::hint::spin_loop();
+            // The uncontended path reads no timer: only a wait that has begun is timed.
+            if self.serving.load(Ordering::Acquire) != ticket {
+                self.wait_for(ticket);
             }
             self.owner.store(Self::me(), Ordering::Relaxed);
         } else {
             self.owner.store(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Waits for `ticket` to be served, and panics if that takes longer than the watchdog's
+    /// limit: the holder is hung or the locks are taken in a cycle.
+    #[cold]
+    #[track_caller]
+    fn wait_for(&self, ticket: u32) {
+        let start = crate::timer::counter();
+        let mut spins = 0u32;
+        while self.serving.load(Ordering::Acquire) != ticket {
+            core::hint::spin_loop();
+            spins += 1;
+            if spins.is_multiple_of(SPINS_PER_CHECK) {
+                let waited = crate::timer::counter().wrapping_sub(start);
+                let limit = WAIT_LIMIT.load(Ordering::Relaxed);
+                if limit != 0 && waited > limit {
+                    self.wait_timed_out(waited, limit);
+                }
+            }
+        }
+        MAX_WAIT.fetch_max(
+            crate::timer::counter().wrapping_sub(start),
+            Ordering::Relaxed,
+        );
+    }
+
+    #[cold]
+    #[track_caller]
+    fn wait_timed_out(&self, waited: u64, limit: u64) -> ! {
+        let freq = crate::timer::frequency();
+        let waited_ms = crate::timer::ticks_to_us(waited, freq) / 1000;
+        let limit_ms = crate::timer::ticks_to_us(limit, freq) / 1000;
+        let me = crate::cpu::id();
+        match self.owner.load(Ordering::Relaxed) {
+            0 => panic!(
+                "WATCHDOG: cpu{me} waited {waited_ms} ms for lock {self:p} (limit {limit_ms} ms), \
+                 holder not visible"
+            ),
+            o => panic!(
+                "WATCHDOG: cpu{me} waited {waited_ms} ms for lock {self:p} (limit {limit_ms} ms), \
+                 held by cpu{}",
+                o - 1
+            ),
         }
     }
 

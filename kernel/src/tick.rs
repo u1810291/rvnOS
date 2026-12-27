@@ -82,6 +82,7 @@ pub fn idle_enter() {
             return;
         }
         s.idle = true;
+        crate::watchdog::set_idle(cpu, true);
         program(
             s,
             sched::timer_target(true, s.deadline, crate::sched::next_wake(cpu)),
@@ -99,6 +100,7 @@ pub fn idle_leave() {
             return;
         }
         s.idle = false;
+        crate::watchdog::set_idle(cpu, false);
         s.deadline = kcore::timer::counter() + period;
         program(
             s,
@@ -153,6 +155,7 @@ fn on_tick() {
     let period = period();
     let cpu = kcore::cpu::id();
     let now = kcore::timer::counter();
+    crate::watchdog::on_tick(cpu, now);
     let tick_due = STATE[cpu].with(|s| {
         s.fires += 1;
         if s.idle || now < s.deadline {

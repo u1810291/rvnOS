@@ -58,6 +58,7 @@ mod timeline;
 mod trace;
 mod virtio;
 mod wait;
+mod watchdog;
 
 use fdt::Fdt;
 use kcore::boot::BootInfo;
@@ -142,6 +143,7 @@ fn boot(info: &'static BootInfo) -> ! {
         smp::start(&fdt);
         timeline::mark("smp");
     }
+    watchdog::init(cmdline.value("watchdog"));
     timeline::mark("ready");
     kprintln!(
         "boot: ready, {} us after kernel entry",
@@ -166,7 +168,11 @@ fn boot(info: &'static BootInfo) -> ! {
         power::off();
     }
     if cmdline.has("crashtest") {
-        crashtest::run(cmdline.value("crashtest"), cmdline.value("allocfail"));
+        crashtest::run(
+            cmdline.value("crashtest"),
+            cmdline.value("soak"),
+            cmdline.value("allocfail"),
+        );
     }
     if cmdline.has("stackcrash") {
         stackcrash::run();
