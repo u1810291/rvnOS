@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Boots the kernel Image on QEMU virt (GICv3).
 # Usage: scripts/qemu.sh [--el2 | --hvf] [--cpu cortex-a76] [--smp 1] [--mem 128M]
-#                        [--devices | --pci [--no-iommu | --iommu-bypass]] [--disk PATH] [--append "args"]
+#                        [--devices | --pci [--no-iommu | --iommu-bypass]] [--disk PATH] [--disk2 PATH] [--append "args"]
 #                        [--timeout SEC] [--image PATH] [-- extra QEMU args]
 # --devices attaches a virtio disk (--disk, default target/qemu-disk.img, created with the
 # self-test pattern by tools/make-test-disk.py if missing), a virtio GPU and a virtio keyboard
@@ -17,7 +17,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 EL2=""; ACCEL=(); CPU=cortex-a76; SMP=1; MEM=128M; APPEND=""; TIMEOUT=0; IMAGE=target/kernel/release/Image; EXTRA=()
-DEVICES=(); DISK=target/qemu-disk.img; WANT_DEVICES=0; WANT_PCI=0; IOMMU=",iommu=smmuv3"; PLATFORM=1
+DEVICES=(); DISK=target/qemu-disk.img; DISK2=""; WANT_DEVICES=0; WANT_PCI=0; IOMMU=",iommu=smmuv3"; PLATFORM=1
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --el2) EL2=",virtualization=on"; shift ;;
@@ -33,6 +33,7 @@ while [[ $# -gt 0 ]]; do
     --no-iommu) IOMMU=""; shift ;;
     --iommu-bypass) PLATFORM=0; shift ;;
     --disk) DISK="$2"; shift 2 ;;
+    --disk2) DISK2="$2"; shift 2 ;;
     --) shift; EXTRA=("$@"); break ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
@@ -50,6 +51,11 @@ elif [[ $WANT_PCI == 1 ]]; then
   MODERN="disable-legacy=on,romfile="; [[ -n $IOMMU && $PLATFORM == 1 ]] && MODERN="$MODERN,iommu_platform=on"
   DEVICES=(-drive "file=$DISK,if=none,format=raw,id=disk0" -device "virtio-blk-pci,drive=disk0,$MODERN"
            -device "virtio-gpu-pci,$MODERN" -device "virtio-keyboard-pci,$MODERN")
+fi
+if [[ -n $DISK2 ]]; then
+  [[ ${#DEVICES[@]} -gt 0 ]] || { echo "--disk2 needs --devices or --pci" >&2; exit 2; }
+  SECOND="virtio-blk-device,drive=disk1"; [[ $WANT_PCI == 1 ]] && SECOND="virtio-blk-pci,drive=disk1,$MODERN"
+  DEVICES+=(-drive "file=$DISK2,if=none,format=raw,id=disk1" -device "$SECOND")
 fi
 # QEMU adds a default virtio-net-pci when no NIC is given, and that needs efi-virtio.rom, which distro
 # packages (Ubuntu) do not ship. The kernel has no network driver; the NIC stays as a function it must

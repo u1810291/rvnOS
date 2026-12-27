@@ -121,6 +121,19 @@ for config in "virtio-mmio --devices" "pci-direct --pci --no-iommu"; do
     '[[ $status -eq 0 ]] && grep -q "SELFTEST: PASS" "$log" && grep -q "TEST virtio-blk-write: PASS" "$log" && grep -q "TEST virtio-gpu-frame: PASS" "$log" && grep -q "TEST iommu: SKIP (no IOMMU)" "$log" && python3 tools/check-qemu-output.py disk "$OUT/disk.img"'
 done
 
+# Two disks of different sizes (D2.3): two instances of one driver, on every transport. Each
+# image must end up with its own identity, so a request that reached the wrong disk shows.
+for config in "mmio --devices" "pci-direct --pci --no-iommu" "pci-smmu --pci"; do
+  read -r name args <<<"$config"
+  log="$OUT/two-disks-$name.log"; status=0
+  python3 tools/make-test-disk.py "$OUT/disk.img"
+  python3 tools/make-test-disk.py "$OUT/disk2.img" 1024
+  # shellcheck disable=SC2086
+  scripts/qemu.sh --smp 4 $args --disk "$OUT/disk.img" --disk2 "$OUT/disk2.img" --append "selftest poweroff" --timeout 60 </dev/null >"$log" 2>&1 || status=$?
+  check "two disks ($name)" \
+    '[[ $status -eq 0 ]] && grep -q "SELFTEST: PASS" "$log" && grep -q "TEST virtio-blk-multi: PASS" "$log" && python3 tools/check-qemu-output.py disk-id "$OUT/disk.img" && python3 tools/check-qemu-output.py disk-id "$OUT/disk2.img"'
+done
+
 # A device behind the SMMU that does not use it (no VIRTIO_F_ACCESS_PLATFORM: it would take
 # IOVAs for physical addresses) is refused; nothing else is affected.
 log="$OUT/iommu-bypass.log"; status=0

@@ -3,6 +3,7 @@
 //! consumers (a filesystem, later) find disks here and use only the trait.
 
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 
 use blockdev::{BlockDevice, Id, Registry};
 use kcore::sync::IrqCell;
@@ -25,6 +26,11 @@ pub fn get(id: Id) -> Option<Arc<dyn BlockDevice>> {
 /// The first disk in service.
 pub fn first() -> Option<(Id, Arc<dyn BlockDevice>)> {
     REGISTRY.with(|r| r.first())
+}
+
+/// Every disk in service, in the order they were registered.
+pub fn ids() -> Vec<Id> {
+    REGISTRY.with(|r| r.ids().collect())
 }
 
 pub fn count() -> usize {

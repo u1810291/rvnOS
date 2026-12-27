@@ -1729,6 +1729,106 @@ fn block_tests(r: &mut Results, capacity: u64) {
         format_args!("read past the end -> {beyond:?}; partial sector -> {partial:?}"),
     );
     block_class_test(r, capacity);
+    multi_disk_test(r);
+}
+
+/// What `virtio-blk-multi` stores in the second-to-last sector of every disk, followed by that
+/// disk's own size (little-endian u64): tools/check-qemu-output.py `disk-id` compares it with
+/// the image, so a write that went to the wrong disk shows.
+const DISK_ID_TAG: &[u8] = b"D2 disk identity";
+const MULTI_ROUNDS: usize = 64;
+static MULTI_GOOD: AtomicUsize = AtomicUsize::new(0);
+static MULTI_DONE: AtomicUsize = AtomicUsize::new(0);
+
+fn disk_identity(capacity: u64) -> [u8; blockdev::SECTOR_SIZE] {
+    let mut data = [0u8; blockdev::SECTOR_SIZE];
+    let n = DISK_ID_TAG.len();
+    data[..n].copy_from_slice(DISK_ID_TAG);
+    data[n..n + 8].copy_from_slice(&capacity.to_le_bytes());
+    data
+}
+
+/// Reads the identity sector `MULTI_ROUNDS` times; returns how many reads were correct.
+fn identity_reads(disk: &dyn blockdev::BlockDevice) -> usize {
+    let capacity = disk.capacity();
+    let want = disk_identity(capacity);
+    let mut back = [0u8; blockdev::SECTOR_SIZE];
+    (0..MULTI_ROUNDS)
+        .filter(|_| {
+            back.fill(0);
+            disk.read(capacity.saturating_sub(2), &mut back).is_ok() && back == want
+        })
+        .count()
+}
+
+fn identity_reader(id: usize) {
+    if let Some(disk) = crate::disks::get(blockdev::Id(id as u32)) {
+        MULTI_GOOD.store(identity_reads(&*disk), Ordering::Relaxed);
+    }
+    MULTI_DONE.store(1, Ordering::Release);
+}
+
+/// Two disks are two instances: each keeps its own data, both serve requests at the same
+/// time from two CPUs, and unbinding the primary leaves the other in service.
+fn multi_disk_test(r: &mut Results) {
+    let ids = crate::disks::ids();
+    if ids.len() < 2 {
+        r.skip("virtio-blk-multi", "fewer than two disks");
+        return;
+    }
+    let disks: Vec<_> = ids.iter().filter_map(|&i| crate::disks::get(i)).collect();
+    let mut sizes: Vec<u64> = disks.iter().map(|d| d.capacity()).collect();
+    sizes.sort_unstable();
+    sizes.dedup();
+    let distinct = sizes.len() == ids.len() && sizes[0] >= 3;
+    // Every write lands before any read, so a mix-up cannot be hidden by the next write.
+    let written = distinct
+        && disks.iter().all(|d| {
+            let c = d.capacity();
+            d.write(c - 2, &disk_identity(c)).is_ok() && d.flush().is_ok()
+        });
+
+    let me = kcore::cpu::id();
+    let other = (0..kcore::smp::MAX_CPUS)
+        .find(|&c| c != me && kcore::smp::is_online(c))
+        .unwrap_or(me);
+    let spawned = sched::spawn(
+        other,
+        PRIO_NORMAL,
+        "disk-reader",
+        identity_reader,
+        ids[1].0 as usize,
+    );
+    let here = identity_reads(&*disks[0]);
+    let finished =
+        spawned.is_some() && wait_until(10_000, || MULTI_DONE.load(Ordering::Acquire) == 1);
+    let there = MULTI_GOOD.load(Ordering::Relaxed);
+
+    // block_class_test rebound the primary, so it is the newest entry, not the first.
+    let unbound = crate::block::unbind();
+    let left = crate::disks::ids();
+    let survivor = left
+        .first()
+        .and_then(|&i| crate::disks::get(i))
+        .map_or(0, |d| identity_reads(&*d));
+    let rebound = crate::block::rebind();
+    r.check(
+        "virtio-blk-multi",
+        written
+            && finished
+            && here == MULTI_ROUNDS
+            && there == MULTI_ROUNDS
+            && unbound.is_ok()
+            && left.len() == ids.len() - 1
+            && survivor == MULTI_ROUNDS
+            && rebound.is_ok()
+            && crate::disks::count() == ids.len(),
+        format_args!(
+            "{} disks, sizes {sizes:?} sectors, identities written {written}; concurrent reads correct {here} and {there} of {MULTI_ROUNDS} (CPUs {me} and {other}); primary unbound {unbound:?}: {} left, reads correct {survivor}; rebind {rebound:?}",
+            ids.len(),
+            left.len()
+        ),
+    );
 }
 
 /// The disk as a member of the block device class: found in the registry, used through the
@@ -1759,28 +1859,31 @@ fn block_class_test(r: &mut Results, capacity: u64) {
     let gone = crate::disks::get(id).is_none();
     let stale = disk.read(0, &mut sector);
     let rebound = crate::block::rebind();
-    let again = crate::disks::first();
+    // The rebound disk is the newest entry (another disk may now be the first).
+    let again = crate::disks::ids()
+        .last()
+        .and_then(|&i| crate::disks::get(i).map(|d| (i, d)));
     let new_id = again.as_ref().map(|(i, _)| *i);
     let works = again
         .as_ref()
         .is_some_and(|(_, d)| d.read(0, &mut sector).is_ok());
     r.check(
         "block-class",
-        listed == 1
+        listed >= 1
             && read.is_ok()
             && pattern
             && disk.capacity() == capacity
             && beyond == Err(Error::OutOfRange)
             && partial == Err(Error::NotWholeSectors)
             && unbound.is_ok()
-            && after_unbind == 0
+            && after_unbind == listed - 1
             && gone
             && stale == Err(Error::NotBound)
             && rebound.is_ok()
             && new_id.is_some_and(|n| n != id)
             && works,
         format_args!(
-            "{listed} disk listed, read {read:?} pattern {pattern}; past the end {beyond:?}; partial {partial:?}; unbind {unbound:?} leaves {after_unbind} listed, old handle {stale:?}; rebind {rebound:?} as {new_id:?} (was {id:?}), read works {works}"
+            "{listed} disk(s) listed, read {read:?} pattern {pattern}; past the end {beyond:?}; partial {partial:?}; unbind {unbound:?} leaves {after_unbind} listed, old handle {stale:?}; rebind {rebound:?} as {new_id:?} (was {id:?}), read works {works}"
         ),
     );
 }
