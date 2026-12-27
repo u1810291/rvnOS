@@ -269,6 +269,12 @@ fn current_pid() -> Option<Pid> {
 /// Records the final status of the current process and ends its thread.
 fn finish(status: Status) -> ! {
     if let Some(pid) = current_pid() {
+        // Before the address space, which still maps the framebuffer, is dropped: the display
+        // may be removed and its frames freed from here on. Safe only because a process has one
+        // thread, this one, which never returns to EL0. Dropping the address space later
+        // leaves shared frames alone and invalidates its ASID before the ASID is used again.
+        // Threads in one process (plan step P3) break this: ownership must then be released
+        // when the address space goes.
         release_framebuffer(pid);
         let name = PROCS.with(|p| {
             p.get_mut(&pid).map(|proc_| {
@@ -395,31 +401,23 @@ pub(crate) fn take_input(max: u64) -> Result<(usize, Vec<u8>), i64> {
     Ok((events.len(), bytes))
 }
 
-/// Process that owns the framebuffer (0: none).
-static FB_OWNER: AtomicU64 = AtomicU64::new(0);
-
 /// The compositor, if any.
 pub fn framebuffer_owner() -> Option<Pid> {
-    Some(FB_OWNER.load(Ordering::Acquire)).filter(|&p| p != 0)
+    crate::display::owner()
 }
 
 fn release_framebuffer(pid: Pid) {
-    let _ = FB_OWNER.compare_exchange(pid, 0, Ordering::AcqRel, Ordering::Relaxed);
+    crate::display::release(pid);
 }
 
 fn fb_map(va: u64) -> i64 {
     let Some(pid) = current_pid() else {
         return sys::EINVAL;
     };
-    let Some(fb) = crate::display::framebuffer() else {
-        return sys::ENODEV;
+    let fb = match crate::display::claim(pid) {
+        Ok(fb) => fb,
+        Err(e) => return display_errno(e),
     };
-    if FB_OWNER
-        .compare_exchange(0, pid, Ordering::AcqRel, Ordering::Relaxed)
-        .is_err()
-    {
-        return sys::EBUSY;
-    }
     let pages = fb.bytes.div_ceil(mm::PAGE_SIZE as usize);
     let mapped = kcore::thread::current()
         .and_then(|t| t.address_space().cloned())
@@ -440,6 +438,7 @@ fn display_errno(e: crate::display::DisplayError) -> i64 {
     use crate::display::DisplayError;
     match e {
         DisplayError::NoDisplay => sys::ENODEV,
+        DisplayError::Busy => sys::EBUSY,
         DisplayError::Gpu(_) => sys::EIO,
     }
 }

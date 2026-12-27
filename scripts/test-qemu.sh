@@ -109,6 +109,14 @@ scripts/qemu.sh --devices --disk "$OUT/disk.img" --append "selftest poweroff" --
 check "virtio legacy transport refused (3 probes failed, everything else passes)" \
   '[[ $status -eq 0 ]] && [[ $(grep -c "FAILED   virtio-mmio.*legacy transport" "$log") -eq 3 ]] && grep -q "TEST virtio-blk: SKIP" "$log" && [[ $(grep -c "^TEST .*: FAIL" "$log") -eq 1 ]] && grep -q "TEST devgraph: FAIL" "$log"'
 
+# The display's removal and rebinding tests (D2.7); reads $log.
+display_rebinding() {
+  local test
+  for test in display-rebind display-unbind-busy display-unbind-mapped display-unbind-refused display-probe-undo; do
+    grep -q "TEST $test: PASS" "$log" || return 1
+  done
+}
+
 # The same devices without the SMMU: on virtio-mmio slots (K7) and as PCI functions, both
 # with direct DMA (physical bus addresses). Device tests pass; the IOMMU tests skip.
 for config in "virtio-mmio --devices" "pci-direct --pci --no-iommu"; do
@@ -118,11 +126,12 @@ for config in "virtio-mmio --devices" "pci-direct --pci --no-iommu"; do
   # shellcheck disable=SC2086
   scripts/qemu.sh --smp 4 $args --disk "$OUT/disk.img" --append "selftest poweroff" --timeout 60 </dev/null >"$log" 2>&1 || status=$?
   check "devices with direct DMA ($name)" \
-    '[[ $status -eq 0 ]] && grep -q "SELFTEST: PASS" "$log" && grep -q "TEST virtio-blk-write: PASS" "$log" && grep -q "TEST virtio-gpu-frame: PASS" "$log" && grep -q "TEST iommu: SKIP (no IOMMU)" "$log" && python3 tools/check-qemu-output.py disk "$OUT/disk.img"'
+    '[[ $status -eq 0 ]] && grep -q "SELFTEST: PASS" "$log" && grep -q "TEST virtio-blk-write: PASS" "$log" && grep -q "TEST virtio-gpu-frame: PASS" "$log" && grep -q "TEST iommu: SKIP (no IOMMU)" "$log" && grep -q "TEST map-shared-conflict: PASS" "$log" && python3 tools/check-qemu-output.py disk "$OUT/disk.img"'
   # Removing and rebinding the disk (D2.7); only PCI has a function to remove by path.
   pci=SKIP; [[ $name == pci-* ]] && pci=PASS
   check "disk removal and rebinding ($name)" \
     'grep -q "TEST disk-rebind: PASS" "$log" && grep -q "TEST disk-unbind-busy: PASS" "$log" && grep -q "TEST disk-unbind-refused: PASS" "$log" && grep -q "TEST disk-probe-undo: PASS" "$log" && grep -q "TEST disk-shutdown: PASS" "$log" && grep -q "TEST pci-graph: $pci" "$log"'
+  check "display removal and rebinding ($name)" "display_rebinding"
 done
 
 # Two disks of different sizes (D2.3): two instances of one driver, on every transport. Each
@@ -138,6 +147,17 @@ for config in "mmio --devices" "pci-direct --pci --no-iommu" "pci-smmu --pci"; d
     '[[ $status -eq 0 ]] && grep -q "SELFTEST: PASS" "$log" && grep -q "TEST virtio-blk-multi: PASS" "$log" && python3 tools/check-qemu-output.py disk-id "$OUT/disk.img" && python3 tools/check-qemu-output.py disk-id "$OUT/disk2.img"'
 done
 
+# Two displays (D2.7): a second virtio GPU, on virtio-mmio and on PCI behind the SMMU (there
+# it takes the slot after the keyboard, whose INTx line no other driven function uses).
+for config in "mmio --devices virtio-gpu-device" "pci-smmu --pci virtio-gpu-pci,disable-legacy=on,romfile=,iommu_platform=on"; do
+  read -r name args gpu <<<"$config"
+  log="$OUT/two-displays-$name.log"; status=0
+  python3 tools/make-test-disk.py "$OUT/disk.img"
+  scripts/qemu.sh --smp 4 "$args" --disk "$OUT/disk.img" --append "selftest poweroff" --timeout 60 -- -device "$gpu" </dev/null >"$log" 2>&1 || status=$?
+  check "two displays ($name)" \
+    '[[ $status -eq 0 ]] && grep -q "SELFTEST: PASS" "$log" && grep -q "TEST virtio-gpu-multi: PASS" "$log" && display_rebinding'
+done
+
 # PCI functions are nodes of the device graph (D2.6): each claimed function has its own path
 # and is probed after its host bridge and its IOMMU.
 log="$OUT/pci-graph.log"; status=0
@@ -147,6 +167,7 @@ check "PCI functions are in the device graph" \
   '[[ $status -eq 0 ]] && grep -q "SELFTEST: PASS" "$log" && [[ $(grep -E "DEV [0-9]+ +bound +virtio-pci +/pcie@10000000/00:0[0-9]\.0 " "$log" | grep -E "<-.* /pcie@10000000([[:space:]]|$)" | grep -Ec "<-.* /smmuv3@9050000([[:space:]]|$)") -eq 3 ]]'
 check "disk removal and rebinding (pci-smmu)" \
   'grep -q "TEST disk-rebind: PASS" "$log" && grep -q "TEST disk-unbind-busy: PASS" "$log" && grep -q "TEST disk-unbind-refused: PASS" "$log" && grep -q "TEST disk-probe-undo: PASS" "$log" && grep -q "TEST disk-shutdown: PASS" "$log" && grep -q "TEST pci-graph: PASS" "$log"'
+check "display removal and rebinding (pci-smmu)" "display_rebinding"
 
 # A device behind the SMMU that does not use it (no VIRTIO_F_ACCESS_PLATFORM: it would take
 # IOVAs for physical addresses) is refused, and the rest of the system is unaffected: the only

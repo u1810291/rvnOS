@@ -52,7 +52,7 @@ Steps P1 to P6 (parity) are not the finished reliability tasks F1 to F7 in
 
 ## D2.7: virtio drivers can be removed and bound again (size M)
 
-Design: [`virtio-driver-rebind.md`](../design/virtio-driver-rebind.md). Task A is done; B is next.
+Design: [`virtio-driver-rebind.md`](../design/virtio-driver-rebind.md). Tasks A and B are done; C is next.
 
 Why: disk, display and input leak their registers and state, so `unbind` refuses them, and only
 one display and one input device can exist.
@@ -125,7 +125,8 @@ mapping is not inherited.
 
 Order: threads in one process (today a process is one thread), futex wait and wake, pipes (they need
 P1's descriptors), then signals limited to kill, terminate, interrupt and child-exit. Detailed when
-P2 is done, because `exec` and `fork` fix the process structure it builds on.
+P2 is done, because `exec` and `fork` fix the process structure it builds on. Threads also require framebuffer ownership to end with the
+address space, not with the first thread to finish (`process::finish`).
 
 ## P4: users and permissions (size M)
 

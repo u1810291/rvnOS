@@ -6,7 +6,7 @@
 //!
 //! A driven device must be DMA-coherent (QEMU `virt` marks every virtio-mmio node
 //! `dma-coherent`, and its PCIe host bridge): the DMA buffers get no cache maintenance.
-//! Only the first device of each driven type is bound.
+//! Every disk and display is bound; only the first input device is.
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -22,6 +22,7 @@ use virtio::{MmioTransport, Transport as _};
 use crate::devices::{Driver, Probe};
 use crate::dma;
 use crate::interrupts::{IrqHandler, Line};
+use crate::iommu::Domain;
 use crate::pci::PciHw;
 
 /// Device registers (a whole claim, or a window of one). Clones share the claim, which is
@@ -115,6 +116,15 @@ pub struct Device {
     /// Where its interrupt arrives.
     pub line: Line,
     /// The IOMMU (phandle) and stream the device's DMA goes through.
+    pub iommu: Option<(u32, u32)>,
+}
+
+/// What the self-tests of refused removals and failed probes take hold of.
+pub struct Parts {
+    pub line: Line,
+    /// The instance's handler on `line`. Drop it before an unbind, which waits for it.
+    pub handler: Arc<dyn IrqHandler>,
+    /// The IOMMU (phandle) and stream of the device's DMA.
     pub iommu: Option<(u32, u32)>,
 }
 
@@ -309,6 +319,16 @@ impl Device {
             hw.set_bus_master(on);
         }
     }
+
+    /// Cuts the device off from memory: bus mastering off, then its IOMMU domain detached.
+    /// Reset the device first.
+    pub fn cut_off(&self, domain: Option<Domain>) -> Result<(), DeviceError> {
+        self.set_bus_master(false);
+        match domain {
+            Some(domain) => Ok(crate::iommu::detach(domain)?),
+            None => Ok(()),
+        }
+    }
 }
 
 /// Whether a service here drives virtio devices of type `device_id`.
@@ -323,7 +343,7 @@ pub fn drives(device_id: u32) -> bool {
 pub fn bind(dev: Device) -> Result<Arc<dyn Driver>, BindError> {
     match dev.device_id {
         virtio_blk::DEVICE_ID => crate::block::probe(dev).map_err(BindError::Block),
-        virtio_gpu::DEVICE_ID => crate::display::bind(dev).map_err(BindError::Display),
+        virtio_gpu::DEVICE_ID => crate::display::probe(dev).map_err(BindError::Display),
         _ => crate::input::bind(dev).map_err(BindError::Input),
     }
 }

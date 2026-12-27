@@ -1,7 +1,7 @@
 # Writing a driver
 
 This describes the model that exists today (D1, and D2 up to the
-removable virtio disk, D2.7 task A).
+removable virtio disk and display, D2.7 tasks A and B).
 
 ## Rules
 
@@ -95,6 +95,8 @@ Interrupts and teardown:
   are given back only then. So `remove` must cut every way to a new reference. A `Weak` is not
   enough by itself: a stale handle can upgrade it at any moment. `block.rs` empties a shared link
   under its lock.
+- A driver probed after boot waits in a thread. Call `Waiter::arm` before starting the device, or its
+  interrupt wakes nobody and every command runs to its timeout.
 - Treat a repeated button edge as contact bounce before giving it a meaning of its own.
 
 Disks and shared resources:
@@ -118,7 +120,7 @@ Tests:
 
 ## Limits today
 
-Drivers listed as `fixed` in `DRIVERS` stay for the whole boot. The virtio display and input
-drivers still have one instance and refuse removal (D2.7 tasks B and C). There is no suspend or resume hook, and no clock, reset or regulator consumer
+Drivers listed as `fixed` in `DRIVERS` stay for the whole boot. The virtio input driver
+still has one instance and refuses removal (D2.7 task C). There is no suspend or resume hook, and no clock, reset or regulator consumer
 API. Interrupt lines are not shared. See
 [the plan](../plans/driver-and-linux-parity-plan.md).

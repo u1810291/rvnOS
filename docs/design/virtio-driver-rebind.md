@@ -1,6 +1,6 @@
 # Removing and rebinding virtio drivers (D2.7)
 
-Status (2026-12-27): **task A (framework and disk) implemented; display (B) and input (C) not yet.**
+Status (2026-12-27): **tasks A (framework and disk) and B (display) implemented; input (C) not yet.**
 Step D2.7 of
 [`driver-and-linux-parity-plan.md`](../plans/driver-and-linux-parity-plan.md).
 
@@ -50,18 +50,31 @@ A probe that fails after taking the interrupt releases it.
 
 ## Display (task B)
 
-State moves from statics into an instance. Displays are kept in a list, and user space sees the first.
+State lives in one instance per GPU. Displays are kept in a list; the first is the active one, which
+user space sees. A display that is bound again goes to the end.
 
-`remove` first claims the framebuffer owner with a sentinel (0 to `u64::MAX`). If a process owns the
-framebuffer, removal is refused, because its mapped frames would otherwise be freed. `fb_map` must
-claim ownership *before* it looks up the framebuffer, or a removal could happen between the two.
+The framebuffer's owner is part of the display: free, a process, or "being removed". `fb_map` claims
+ownership *before* it looks up the framebuffer, or a removal could happen between the two. Removal
+is refused while a process owns the framebuffer, because its mapped frames would otherwise be freed.
+
+Remove order: mark the owner as "being removed", take the driver out, release the interrupt (if that
+fails, put everything back and refuse), and only then leave the list. Leaving earlier would let a
+process claim the second display while the first may still stay active. Drawing calls refuse a display
+that is being removed without queueing for its driver, or they would starve the removal.
+
+Two rules this depends on:
+
+- **Mapping is all or nothing.** `AddressSpace::map_shared` takes back what it wrote on an error.
+  Otherwise a failed `fb_map` would leave framebuffer pages mapped in a process that does not own them.
+- **A process has one thread.** Ownership ends before the address space is dropped, which is safe only
+  because that thread never returns to EL0. Threads in one process (step P3) must change this.
 
 ## Input (task C)
 
 One instance per device, all feeding one event queue. When the last device goes, readers asleep in
 `read_input` are woken and get an error.
 
-Until tasks B and C are done, display and input use a leaked instance that refuses removal.
+Until task C is done, input uses a leaked instance that refuses removal.
 
 ## Tests
 
@@ -73,8 +86,14 @@ Until tasks B and C are done, display and input use a leaked instance that refus
 | `disk-probe-undo` (new) | a probe that fails, before and after the handler is installed, gives everything back |
 | `disk-shutdown` | unbind and bind work after shutdown |
 | PCI graph | a real unbind/bind of a PCI function |
-| Display, input (tasks B and C) | two of each bind; unbinding a mapped display is refused; a sleeping reader wakes |
+| `display-rebind`, `-unbind-busy`, `-unbind-refused`, `-probe-undo` (new) | as for the disk |
+| `display-unbind-mapped` (new) | refused while a process owns the framebuffer, allowed after it exits |
+| `virtio-gpu-multi` (new) | two displays; removing the first leaves the second active |
+| `map-shared-conflict` (new) | a mapping that collides leaves nothing behind |
+| Input (task C) | two devices bind; a sleeping reader wakes |
 
 All run on virtio-mmio, PCI, and PCI behind the SMMU (the PCI graph test on PCI only).
 
-Not tested: the 1 s deadline in `unbind`, a failed domain detach, and a shutdown racing an unbind.
+Not tested: the 1 s deadline in `unbind`, a failed domain detach, a shutdown racing an
+unbind, a refused display removal while processes claim it, and in QEMU the TLB invalidation after a
+mapping fails part way (the page-table part has host tests).

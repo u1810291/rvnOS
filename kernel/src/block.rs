@@ -26,9 +26,9 @@ use virtio_blk::{Kind, MAX_SECTORS, VirtioBlk};
 
 use crate::devices::{Driver, LifecycleError};
 use crate::dma::{self, Buffer};
-use crate::interrupts::{IrqHandler, Line};
+use crate::interrupts::IrqHandler;
 use crate::iommu::Domain;
-use crate::virtio::{Device, Transport};
+use crate::virtio::{Device, Parts, Transport};
 use crate::wait::{SleepLock, Waiter, deadline_ms};
 
 type Blk = VirtioBlk<Transport, Buffer>;
@@ -183,10 +183,7 @@ impl Disk {
         let blk = match blk {
             Ok(blk) => blk,
             Err(e) => {
-                self.dev.set_bus_master(false);
-                if let Some(domain) = dma.domain() {
-                    let _ = crate::iommu::detach(domain);
-                }
+                let _ = self.dev.cut_off(dma.domain());
                 return Err(e);
             }
         };
@@ -248,13 +245,7 @@ impl Disk {
     /// Resets the device by dropping the driver, then cuts it off from memory.
     fn teardown(&self, blk: Blk) -> Result<(), BlockError> {
         drop(blk); // transport first: the device is reset before its buffers are freed
-        self.dev.set_bus_master(false);
-        match self.domain.with(|d| d.take()) {
-            Some(domain) => {
-                Ok(crate::iommu::detach(domain).map_err(crate::virtio::DeviceError::from)?)
-            }
-            None => Ok(()),
-        }
+        Ok(self.dev.cut_off(self.domain.with(|d| d.take()))?)
     }
 
     /// The disk's IOMMU domain, if it has one.
@@ -400,15 +391,6 @@ pub fn rebind() -> Result<(), LifecycleError> {
 pub fn primary_handle() -> Option<(blockdev::Id, Arc<dyn blockdev::BlockDevice>)> {
     let id = primary().ok()?.class_id.with(|c| *c)?;
     crate::disks::get(id).map(|d| (id, d))
-}
-
-/// What the self-tests of refused removals and failed probes take hold of.
-pub struct Parts {
-    pub line: Line,
-    /// The disk's handler on `line`. Drop it before [`unbind`], which waits for it.
-    pub handler: Arc<dyn IrqHandler>,
-    /// The IOMMU (phandle) and stream of the disk's DMA.
-    pub iommu: Option<(u32, u32)>,
 }
 
 /// The primary disk's [`Parts`].
