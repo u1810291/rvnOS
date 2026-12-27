@@ -236,19 +236,11 @@ pub fn init_secondary() -> Result<(), IrqError> {
     Ok(())
 }
 
-/// Decodes interrupt `index` of `node` and installs `handler` for it. Returns the INTID.
+/// Decodes interrupt `index` of `node` and installs `handler` for it. The line must be free.
+/// Returns the INTID.
 pub fn register_irq(node: Node<'static>, index: usize, handler: fn()) -> Result<u32, ProbeError> {
-    register_irq_with(node, index, leak(handler))
-}
-
-/// As [`register_irq`] for a handler that carries its device's state. The line must be free.
-pub fn register_irq_with(
-    node: Node<'static>,
-    index: usize,
-    handler: &'static dyn IrqHandler,
-) -> Result<u32, ProbeError> {
     let line = resolve(node, index)?;
-    register_handler(line.intid, line.trigger, handler)
+    register_handler(line.intid, line.trigger, leak(handler))
         .map_err(|e| ProbeError::Failed(e.as_str()))?;
     Ok(line.intid)
 }
@@ -290,24 +282,15 @@ pub fn resolve(node: Node<'static>, index: usize) -> Result<Line, ProbeError> {
     Ok(Line { intid, trigger })
 }
 
-/// Decodes `spec`, a specifier for the interrupt controller `parent` (a routed PCI INTx
-/// pin), and installs `handler` for it. Refuses a line that already has a handler: shared
-/// lines are not supported. Returns the INTID.
-pub fn register_exclusive_with(
-    parent: Node<'static>,
-    spec: &[u32],
-    handler: &'static dyn IrqHandler,
-) -> Result<u32, IrqError> {
+/// As [`resolve`] for `spec`, a specifier for the interrupt controller `parent` (a routed PCI
+/// INTx pin).
+pub fn resolve_spec(parent: Node<'static>, spec: &[u32]) -> Result<Line, IrqError> {
     let gic = GIC.get().ok_or(IrqError::NotReady)?;
     if parent.prop_u32("phandle") != Some(gic.phandle) || spec.len() != gic.cells {
         return Err(IrqError::WrongParent);
     }
     let (intid, trigger) = gic_v3::decode_specifier(spec).ok_or(IrqError::BadSpecifier)?;
-    if HANDLERS.with(|h| h.get(intid as usize).is_some_and(|h| h.is_some())) {
-        return Err(IrqError::InUse);
-    }
-    register_handler(intid, trigger, handler)?;
-    Ok(intid)
+    Ok(Line { intid, trigger })
 }
 
 /// Installs `handler` for `intid` and enables it: SGIs/PPIs on this CPU (and, through

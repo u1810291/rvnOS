@@ -33,7 +33,7 @@ use crate::cmdline::Cmdline;
 use crate::console::EarlyConsole;
 use crate::interrupts::Line;
 use crate::pci::PciFunction;
-use crate::wait::SleepLock;
+use crate::wait::{SleepLock, deadline_ms};
 
 pub const PROBE_BUDGET_MS: u64 = 50;
 
@@ -72,12 +72,6 @@ impl Probe {
 /// binds any number of devices, and each can be removed and bound again ([`unbind`],
 /// [`bind`]).
 pub trait Driver: Send + Sync {
-    /// Sets the device up. On an error everything acquired must be given back, which
-    /// `OwnedMmio` and dropping the half-built value do.
-    fn probe(p: &Probe) -> Result<Arc<Self>, ProbeError>
-    where
-        Self: Sized;
-
     /// Stops the device: no interrupt, no DMA, no longer offered to consumers. On an error the
     /// device must still work. Called from a thread; devices that depend on this one are
     /// already removed. The registers are given back when the last reference drops.
@@ -89,13 +83,21 @@ pub trait Driver: Send + Sync {
     fn shutdown(&self) {}
 }
 
+/// A [`Driver`] probed from a device-tree node. (A PCI driver's probe takes the
+/// [`PciFunction`].)
+pub trait DtDriver: Driver + Sized {
+    /// Sets the device up. On an error everything acquired must be given back, which
+    /// `OwnedMmio` and dropping the half-built value do.
+    fn probe(p: &Probe) -> Result<Arc<Self>, ProbeError>;
+}
+
 #[derive(Clone, Copy)]
 enum ProbeFn {
     Instance(fn(&Probe) -> Result<Arc<dyn Driver>, ProbeError>),
+    /// As `Instance`, for a PCI function.
+    InstancePci(fn(&'static PciFunction) -> Result<Arc<dyn Driver>, ProbeError>),
     /// A driver that keeps its state in statics and stays for the whole boot.
     Fixed(fn(&Probe) -> Result<(), ProbeError>),
-    /// As `Fixed`, for a PCI function.
-    FixedPci(fn(&'static PciFunction) -> Result<(), ProbeError>),
 }
 
 pub struct DriverEntry {
@@ -106,11 +108,11 @@ pub struct DriverEntry {
     probe: ProbeFn,
 }
 
-fn probe_instance<D: Driver + 'static>(p: &Probe) -> Result<Arc<dyn Driver>, ProbeError> {
+fn probe_instance<D: DtDriver + 'static>(p: &Probe) -> Result<Arc<dyn Driver>, ProbeError> {
     D::probe(p).map(|d| d as Arc<dyn Driver>)
 }
 
-const fn driver<D: Driver + 'static>(
+const fn driver<D: DtDriver + 'static>(
     name: &'static str,
     compatible: &'static [&'static str],
 ) -> DriverEntry {
@@ -128,14 +130,6 @@ const fn fixed(
     probe: fn(&Probe) -> Result<(), ProbeError>,
 ) -> DriverEntry {
     entry(name, compatible, None, ProbeFn::Fixed(probe))
-}
-
-const fn fixed_pci(
-    name: &'static str,
-    matches: fn(&PciFunction) -> bool,
-    probe: fn(&'static PciFunction) -> Result<(), ProbeError>,
-) -> DriverEntry {
-    entry(name, &[], Some(matches), ProbeFn::FixedPci(probe))
 }
 
 const fn entry(
@@ -165,11 +159,18 @@ pub static DRIVERS: &[DriverEntry] = &[
     driver::<crate::rtc::Rtc>("pl031-rtc", &["arm,pl031"]),
     driver::<crate::gpio::Gpio>("pl061-gpio", &["arm,pl061"]),
     driver::<crate::gpio::GpioKeys>("gpio-keys", &["gpio-keys"]),
-    fixed("virtio-mmio", &["virtio,mmio"], crate::virtio::probe),
-    fixed_pci(
+    // What a virtio probe makes depends on the device's type.
+    entry(
+        "virtio-mmio",
+        &["virtio,mmio"],
+        None,
+        ProbeFn::Instance(crate::virtio::probe),
+    ),
+    entry(
         "virtio-pci",
-        crate::pci::is_virtio,
-        crate::pci::probe_virtio,
+        &[],
+        Some(crate::pci::is_virtio),
+        ProbeFn::InstancePci(crate::pci::probe_virtio),
     ),
     fixed("smmu-v3", &["arm,smmu-v3"], crate::iommu::probe),
     fixed("pci-host", &["pci-host-ecam-generic"], crate::pci::probe),
@@ -229,9 +230,7 @@ impl core::fmt::Display for Source {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Dt(node) => write!(f, "{}", node.path()),
-            Self::Pci(function) => {
-                write!(f, "{}/{}", function.bridge_node().path(), function.addr)
-            }
+            Self::Pci(function) => write!(f, "{function}"),
         }
     }
 }
@@ -241,6 +240,15 @@ impl core::fmt::Display for Source {
 struct Payload {
     source: Source,
     driver: usize,
+}
+
+/// Probes a device whose driver makes an instance.
+fn probe_driver(payload: Payload, fdt: Fdt<'static>) -> Result<Arc<dyn Driver>, ProbeError> {
+    match (DRIVERS[payload.driver].probe, payload.source) {
+        (ProbeFn::Instance(probe), Source::Dt(node)) => probe(&Probe { node, fdt }),
+        (ProbeFn::InstancePci(probe), Source::Pci(function)) => probe(function),
+        _ => Err(ProbeError::Failed("driver is for another bus")),
+    }
 }
 
 struct Devices {
@@ -292,13 +300,11 @@ pub fn probe_all(fdt: Fdt<'static>, cmdline: &Cmdline<'static>) -> Summary {
                 return Err(ProbeError::TimedOut); // injected
             }
             match (DRIVERS[p.driver].probe, p.source) {
-                (ProbeFn::Instance(probe), Source::Dt(node)) => {
-                    instances.insert(id, probe(&Probe { node, fdt })?);
+                (ProbeFn::Fixed(probe), Source::Dt(node)) => probe(&Probe { node, fdt }),
+                _ => {
+                    instances.insert(id, probe_driver(*p, fdt)?);
                     Ok(())
                 }
-                (ProbeFn::Fixed(probe), Source::Dt(node)) => probe(&Probe { node, fdt }),
-                (ProbeFn::FixedPci(probe), Source::Pci(function)) => probe(function),
-                _ => Err(ProbeError::Failed("driver is for another bus")),
             }
         });
         // A host bridge probed in this run has enumerated more devices.
@@ -420,16 +426,34 @@ impl Devices {
     }
 }
 
+/// How long [`unbind`] waits for calls in progress on a removed device.
+const RELEASE_TIMEOUT_MS: u64 = 1000;
+
+/// Waits until `instance` is the only reference left; `false` at the deadline.
+fn wait_for_last_reference(instance: &Arc<dyn Driver>) -> bool {
+    let deadline = deadline_ms(RELEASE_TIMEOUT_MS);
+    while Arc::strong_count(instance) > 1 {
+        if kcore::timer::counter() >= deadline {
+            return false;
+        }
+        // Sleeping lets the holder run; before the scheduler there is nothing to switch to.
+        if crate::sched::current().is_some() {
+            crate::sched::park_timeout(1);
+        } else {
+            core::hint::spin_loop();
+        }
+    }
+    true
+}
+
 /// Removes the driver from the device at `path`. Refused while a device that depends on it is
-/// bound. Call from a thread.
+/// bound. On success its registers have been given back, unless a call on it was still running
+/// after [`RELEASE_TIMEOUT_MS`] (printed). Call from a thread.
 pub fn unbind(path: &str) -> Result<(), LifecycleError> {
     let d = DEVICES.get().ok_or(LifecycleError::NoDevice)?;
     let _changing = d.changing.lock();
     let (id, payload) = d.find(path)?;
-    if matches!(
-        DRIVERS[payload.driver].probe,
-        ProbeFn::Fixed(_) | ProbeFn::FixedPci(_)
-    ) {
+    if matches!(DRIVERS[payload.driver].probe, ProbeFn::Fixed(_)) {
         return Err(LifecycleError::Fixed);
     }
     d.graph
@@ -441,9 +465,15 @@ pub fn unbind(path: &str) -> Result<(), LifecycleError> {
         .ok_or(LifecycleError::Remove(RemoveError::NotBound))?;
     instance.remove().map_err(LifecycleError::Refused)?;
     d.graph.with(|g| g.mark_removed(id));
-    // Both references go here, outside the locks: usually the last ones, which gives the
-    // registers back.
+    // References go outside the locks: the last one gives the registers back.
     drop(d.instances.with(|i| i.remove(&id)));
+    // A thread may still be inside a call that began before the removal.
+    if !wait_for_last_reference(&instance) {
+        kprintln!(
+            "  devices    : {}: still in use; its registers are not given back yet",
+            payload.source
+        );
+    }
     drop(instance);
     Ok(())
 }
@@ -474,17 +504,14 @@ pub fn bind(path: &str) -> Result<(), LifecycleError> {
     let d = DEVICES.get().ok_or(LifecycleError::NoDevice)?;
     let _changing = d.changing.lock();
     let (id, payload) = d.find(path)?;
-    // Instance drivers are device-tree drivers.
-    let (ProbeFn::Instance(probe), Source::Dt(node)) =
-        (DRIVERS[payload.driver].probe, payload.source)
-    else {
+    if matches!(DRIVERS[payload.driver].probe, ProbeFn::Fixed(_)) {
         return Err(LifecycleError::Fixed);
-    };
+    }
     d.graph
         .with(|g| g.check_rebind(id))
         .map_err(LifecycleError::Rebind)?;
     let start = kcore::timer::counter();
-    let result = probe(&Probe { node, fdt: d.fdt });
+    let result = probe_driver(payload, d.fdt);
     let end = kcore::timer::counter();
     let result = result.map(|instance| {
         d.instances.with(|i| i.insert(id, instance));

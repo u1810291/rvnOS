@@ -20,6 +20,7 @@
 //! and are reported with the device's name; the kernel carries on.
 
 use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use devgraph::ProbeError;
@@ -52,7 +53,7 @@ pub struct Fault {
 struct Attached {
     ctx: Context<DmaBuffer>,
     generation: u64,
-    label: &'static str,
+    label: Arc<str>,
 }
 
 struct State {
@@ -184,7 +185,7 @@ impl core::fmt::Display for IommuError {
 
 /// Gives stream `sid` (of the IOMMU `phandle`) an empty domain. `label` names the device in
 /// fault reports.
-pub fn attach(phandle: u32, sid: u32, label: &'static str) -> Result<Domain, IommuError> {
+pub fn attach(phandle: u32, sid: u32, label: Arc<str>) -> Result<Domain, IommuError> {
     if !is_bound(phandle) {
         return Err(IommuError::NotBound);
     }
@@ -233,7 +234,7 @@ pub fn attach_scratch() -> Result<Domain, IommuError> {
             .ok_or(IommuError::NoFreeStream)?;
         Ok::<_, IommuError>((*PHANDLE.get().ok_or(IommuError::NoIommu)?, sid))
     })?;
-    attach(phandle, sid, "scratch (no device)")
+    attach(phandle, sid, "scratch (no device)".into())
 }
 
 /// Points the domain's stream back at abort and drops its context. Buffers still mapped in
@@ -404,7 +405,11 @@ fn on_event() {
         else {
             return;
         };
-        let label = |sid: u32| contexts.get(&sid).map_or("no attached device", |a| a.label);
+        let label = |sid: u32| {
+            contexts
+                .get(&sid)
+                .map_or("no attached device", |a| &*a.label)
+        };
         let mut burst: Option<Burst> = None;
         let (_, overflow) = smmu.drain_events(|e| {
             *faults += 1;

@@ -1,6 +1,7 @@
 # Writing a driver
 
-This describes the model that exists today (D1, and D2 up to the `Driver` trait, D2.4).
+This describes the model that exists today (D1, and D2 up to the
+removable virtio drivers, D2.7).
 
 ## Rules
 
@@ -29,7 +30,7 @@ This describes the model that exists today (D1, and D2 up to the `Driver` trait,
    ```rust
    pub struct My { chip: MyDriver<OwnedMmio>, line: Line }
 
-   impl Driver for My {
+   impl DtDriver for My {
        fn probe(p: &Probe) -> Result<Arc<Self>, ProbeError> {
            let my = Arc::new(My {
                chip: MyDriver::new(p.claim_owned(0)?).map_err(ProbeError::Failed)?,
@@ -38,6 +39,9 @@ This describes the model that exists today (D1, and D2 up to the `Driver` trait,
            my.line.attach(my.clone())?;
            Ok(my)
        }
+   }
+
+   impl Driver for My {
        fn remove(&self) -> Result<(), &'static str> {
            self.line.release().map_err(|e| e.as_str())?; // first: no handler runs after this
            self.chip.stop();
@@ -51,6 +55,12 @@ This describes the model that exists today (D1, and D2 up to the `Driver` trait,
    ```
    `remove` must also withdraw the device from any list consumers find it in. Do not hold a lock
    that `handle` takes while calling `release`: it waits for the handler.
+
+   A probe that fails after `attach` must call `line.release()`: the line holds a reference, so
+   the instance and its registers would leak otherwise.
+
+   A PCI driver implements `Driver` only. Its probe is a function from `&'static PciFunction` to
+   `Arc<dyn Driver>`, listed in `DRIVERS` as `ProbeFn::InstancePci` (see `pci::probe_virtio`).
 
    `shutdown` is optional. It runs when the machine is about to power off or reset, from a thread,
    on consumers before their suppliers. Stop what the next kernel would not expect (an armed
@@ -81,6 +91,16 @@ Interrupts and teardown:
   (`power::request`).
 - Do not call a driver or drop its last reference inside `IrqCell::with`: interrupts are masked.
   Take the value out, then drop it outside.
+- `devices::unbind` waits (up to 1 s) for the last reference to the instance, because the registers
+  are given back only then. So `remove` must cut every way to a new reference. A `Weak` is not
+  enough by itself: a stale handle can upgrade it at any moment. `block.rs` empties a shared link
+  under its lock.
+- A driver probed after boot waits in a thread. Call `Waiter::arm` before starting the device, or its
+  interrupt wakes nobody and every command runs to its timeout.
+- Decide "is there a device?" and "wake me" under one lock. Checked apart, a reader can miss the
+  removal and sleep for good.
+- Attach the handler before starting the device, and drain the device once after installing the
+  driver: an edge-triggered line does not repeat an interrupt that found no driver.
 - Treat a repeated button edge as contact bounce before giving it a meaning of its own.
 
 Disks and shared resources:
@@ -104,6 +124,7 @@ Tests:
 
 ## Limits today
 
-Drivers listed as `fixed` in `DRIVERS` predate the trait: one instance (except disks) and no
-removal. There is no suspend or resume hook, and no clock, reset or regulator consumer
-API. Interrupt lines are not shared. See ../plans/driver-and-linux-parity-plan.md.
+Drivers listed as `fixed` in `DRIVERS` stay for the whole boot: the interrupt
+controller, timer, SMMU and PCI host bridge. There is no suspend or resume hook, and no clock, reset or regulator consumer
+API. Interrupt lines are not shared. See
+[the plan](../plans/driver-and-linux-parity-plan.md).

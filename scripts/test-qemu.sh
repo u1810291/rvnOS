@@ -109,6 +109,22 @@ scripts/qemu.sh --devices --disk "$OUT/disk.img" --append "selftest poweroff" --
 check "virtio legacy transport refused (3 probes failed, everything else passes)" \
   '[[ $status -eq 0 ]] && [[ $(grep -c "FAILED   virtio-mmio.*legacy transport" "$log") -eq 3 ]] && grep -q "TEST virtio-blk: SKIP" "$log" && [[ $(grep -c "^TEST .*: FAIL" "$log") -eq 1 ]] && grep -q "TEST devgraph: FAIL" "$log"'
 
+# The display's removal and rebinding tests (D2.7); reads $log.
+display_rebinding() {
+  local test
+  for test in display-rebind display-unbind-busy display-unbind-mapped display-unbind-refused display-probe-undo; do
+    grep -q "TEST $test: PASS" "$log" || return 1
+  done
+}
+
+# The same for the input devices; reads $log.
+input_rebinding() {
+  local test
+  for test in input-rebind input-unbind-reader input-reader-race input-two-readers input-unbind-refused input-probe-undo; do
+    grep -q "TEST $test: PASS" "$log" || return 1
+  done
+}
+
 # The same devices without the SMMU: on virtio-mmio slots (K7) and as PCI functions, both
 # with direct DMA (physical bus addresses). Device tests pass; the IOMMU tests skip.
 for config in "virtio-mmio --devices" "pci-direct --pci --no-iommu"; do
@@ -118,7 +134,13 @@ for config in "virtio-mmio --devices" "pci-direct --pci --no-iommu"; do
   # shellcheck disable=SC2086
   scripts/qemu.sh --smp 4 $args --disk "$OUT/disk.img" --append "selftest poweroff" --timeout 60 </dev/null >"$log" 2>&1 || status=$?
   check "devices with direct DMA ($name)" \
-    '[[ $status -eq 0 ]] && grep -q "SELFTEST: PASS" "$log" && grep -q "TEST virtio-blk-write: PASS" "$log" && grep -q "TEST virtio-gpu-frame: PASS" "$log" && grep -q "TEST iommu: SKIP (no IOMMU)" "$log" && python3 tools/check-qemu-output.py disk "$OUT/disk.img"'
+    '[[ $status -eq 0 ]] && grep -q "SELFTEST: PASS" "$log" && grep -q "TEST virtio-blk-write: PASS" "$log" && grep -q "TEST virtio-gpu-frame: PASS" "$log" && grep -q "TEST iommu: SKIP (no IOMMU)" "$log" && grep -q "TEST map-shared-conflict: PASS" "$log" && python3 tools/check-qemu-output.py disk "$OUT/disk.img"'
+  # Removing and rebinding the disk (D2.7); only PCI has a function to remove by path.
+  pci=SKIP; [[ $name == pci-* ]] && pci=PASS
+  check "disk removal and rebinding ($name)" \
+    'grep -q "TEST disk-rebind: PASS" "$log" && grep -q "TEST disk-unbind-busy: PASS" "$log" && grep -q "TEST disk-unbind-refused: PASS" "$log" && grep -q "TEST disk-probe-undo: PASS" "$log" && grep -q "TEST disk-shutdown: PASS" "$log" && grep -q "TEST pci-graph: $pci" "$log"'
+  check "display removal and rebinding ($name)" "display_rebinding"
+  check "input removal and rebinding ($name)" "input_rebinding"
 done
 
 # Two disks of different sizes (D2.3): two instances of one driver, on every transport. Each
@@ -134,6 +156,17 @@ for config in "mmio --devices" "pci-direct --pci --no-iommu" "pci-smmu --pci"; d
     '[[ $status -eq 0 ]] && grep -q "SELFTEST: PASS" "$log" && grep -q "TEST virtio-blk-multi: PASS" "$log" && python3 tools/check-qemu-output.py disk-id "$OUT/disk.img" && python3 tools/check-qemu-output.py disk-id "$OUT/disk2.img"'
 done
 
+# Two displays (D2.7): a second virtio GPU, on virtio-mmio and on PCI behind the SMMU (there
+# it takes the slot after the keyboard, whose INTx line no other driven function uses).
+for config in "mmio --devices virtio-gpu-device" "pci-smmu --pci virtio-gpu-pci,disable-legacy=on,romfile=,iommu_platform=on"; do
+  read -r name args gpu <<<"$config"
+  log="$OUT/two-displays-$name.log"; status=0
+  python3 tools/make-test-disk.py "$OUT/disk.img"
+  scripts/qemu.sh --smp 4 "$args" --disk "$OUT/disk.img" --append "selftest poweroff" --timeout 60 -- -device "$gpu" </dev/null >"$log" 2>&1 || status=$?
+  check "two displays ($name)" \
+    '[[ $status -eq 0 ]] && grep -q "SELFTEST: PASS" "$log" && grep -q "TEST virtio-gpu-multi: PASS" "$log" && display_rebinding'
+done
+
 # PCI functions are nodes of the device graph (D2.6): each claimed function has its own path
 # and is probed after its host bridge and its IOMMU.
 log="$OUT/pci-graph.log"; status=0
@@ -141,6 +174,21 @@ python3 tools/make-test-disk.py "$OUT/disk.img"
 scripts/qemu.sh --smp 4 --pci --disk "$OUT/disk.img" --append "selftest poweroff devgraph.verbose" --timeout 60 </dev/null >"$log" 2>&1 || status=$?
 check "PCI functions are in the device graph" \
   '[[ $status -eq 0 ]] && grep -q "SELFTEST: PASS" "$log" && [[ $(grep -E "DEV [0-9]+ +bound +virtio-pci +/pcie@10000000/00:0[0-9]\.0 " "$log" | grep -E "<-.* /pcie@10000000([[:space:]]|$)" | grep -Ec "<-.* /smmuv3@9050000([[:space:]]|$)") -eq 3 ]]'
+check "disk removal and rebinding (pci-smmu)" \
+  'grep -q "TEST disk-rebind: PASS" "$log" && grep -q "TEST disk-unbind-busy: PASS" "$log" && grep -q "TEST disk-unbind-refused: PASS" "$log" && grep -q "TEST disk-probe-undo: PASS" "$log" && grep -q "TEST disk-shutdown: PASS" "$log" && grep -q "TEST pci-graph: PASS" "$log"'
+check "display removal and rebinding (pci-smmu)" "display_rebinding"
+check "input removal and rebinding (pci-smmu)" "input_rebinding"
+
+# Two input devices (D2.7): a second virtio keyboard, on virtio-mmio and on PCI behind the
+# SMMU. The service stays while either is bound.
+for config in "mmio --devices virtio-keyboard-device" "pci-smmu --pci virtio-keyboard-pci,disable-legacy=on,romfile=,iommu_platform=on"; do
+  read -r name args keyboard <<<"$config"
+  log="$OUT/two-inputs-$name.log"; status=0
+  python3 tools/make-test-disk.py "$OUT/disk.img"
+  scripts/qemu.sh --smp 4 "$args" --disk "$OUT/disk.img" --append "selftest poweroff" --timeout 60 -- -device "$keyboard" </dev/null >"$log" 2>&1 || status=$?
+  check "two input devices ($name)" \
+    '[[ $status -eq 0 ]] && grep -q "SELFTEST: PASS" "$log" && grep -q "TEST virtio-input-multi: PASS" "$log" && input_rebinding'
+done
 
 # A device behind the SMMU that does not use it (no VIRTIO_F_ACCESS_PLATFORM: it would take
 # IOVAs for physical addresses) is refused, and the rest of the system is unaffected: the only
@@ -196,6 +244,64 @@ for config in "tcg-pci --pci --cpu cortex-a76 --smp 4" "hvf-pci --pci --hvf --sm
   m4=$(cut -d' ' -f3 "$OUT/metrics.$name" | tr ',' '\n' | median)
   res=PASS; [[ $ok -eq 3 ]] || { res=FAIL; fail=1; }
   echo "device session $name: $res ($ok/3; keys reached init and were drawn; median M2 ${m2} us, M3 ${m3} us, M4 ${m4} us)" | tee -a "$summary"
+done
+
+# A real key after a rebind (D2.7), with two keyboards: one is removed with the shell's
+# `unbind` and init reports a key from the other; it is bound again, the other is removed, and
+# init reports a key that only the rebound one can have delivered. QEMU 8.2.0 gives `sendkey`
+# to the keyboard whose driver became ready last and drops one that is reset to the end of its
+# list (ui/input.c qemu_input_handler_activate/_deactivate, hw/input/virtio-input-hid.c).
+log_has() { # fixed text, count: waits for that many lines of $log to have it
+  for _ in $(seq 1 150); do
+    [[ $(grep -c -- "$1" "$log" 2>/dev/null) -ge $2 ]] && return 0
+    sleep 0.1
+  done
+  return 1
+}
+rebound_keys() { # name, device option, second keyboard
+  local name=$1 devices=$2 keyboard=$3
+  log="$OUT/rebound-keys-$name.log"; status=0
+  local sock; sock="$(mktemp -u "${TMPDIR:-/tmp}/qemu-mon.XXXXXX").sock"
+  local console="$sock.in" labels paths=() label
+  mkfifo "$console"
+  exec 3<>"$console" # the shell's input, held open
+  python3 tools/make-test-disk.py "$OUT/disk.img"
+  # No --timeout: qemu.sh would run QEMU in the background, without this input.
+  scripts/qemu.sh "$devices" --smp 4 --disk "$OUT/disk.img" -- -device "$keyboard" -monitor "unix:$sock,server,nowait" <"$console" >"$log" 2>&1 &
+  local qpid=$!
+  if log_has "waiting for input" 1 && log_has "  input      : " 2; then
+    printf 'devices\r' >&3 # lists the paths of the PCI functions
+    # A virtio-mmio device is labelled with its path, a PCI function with its address.
+    labels=$(awk '$1 == "input" && $2 == ":" {print ($3 == "pci" ? $4 : $3)}' "$log")
+    for label in $labels; do
+      if [[ $label != /* ]]; then
+        log_has "/$label " 1 || true
+        label=$(grep -m1 -o "/pcie@[0-9a-f]*/$label" "$log" || true)
+      fi
+      paths+=("$label")
+    done
+    printf 'unbind %s\r' "${paths[0]}" >&3
+    log_has "^ok" 1 && echo "sendkey a" | python3 tools/qmon.py "$sock" >/dev/null 2>&1 || true
+    log_has "key 30 released" 1 || true
+    printf 'bind %s\r' "${paths[0]}" >&3
+    log_has "^ok" 2 || true
+    printf 'unbind %s\r' "${paths[1]}" >&3
+    log_has "^ok" 3 && echo "sendkey b" | python3 tools/qmon.py "$sock" >/dev/null 2>&1 || true
+    log_has "key 48 released" 1 || true
+  fi
+  echo quit | python3 tools/qmon.py "$sock" >/dev/null 2>&1 || true
+  for _ in $(seq 1 100); do kill -0 "$qpid" 2>/dev/null || break; sleep 0.1; done
+  kill -KILL "$qpid" 2>/dev/null || true
+  wait "$qpid" || status=$?
+  exec 3>&-
+  rm -f "$sock" "$console"
+}
+for config in "mmio --devices virtio-keyboard-device" "pci-smmu --pci virtio-keyboard-pci,disable-legacy=on,romfile=,iommu_platform=on"; do
+  read -r name args keyboard <<<"$config"
+  rebound_keys "$name" "$args" "$keyboard"
+  # Each key press reaches init after the expected number of accepted shell commands.
+  check "keys through a rebound input device ($name)" \
+    '[[ $status -eq 0 ]] && ! grep -q -e "KERNEL PANIC" -e "^refused:" "$log" && awk "/^ok/ {ok++} /key 30 pressed/ {a = a ok} /key 48 pressed/ {b = b ok} END {exit !(a == \"1\" && b == \"3\")}" "$log"'
 done
 
 # SPI interrupt path end to end: PL031 alarm (SPI) -> GIC distributor -> handler; the same

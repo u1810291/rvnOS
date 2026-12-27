@@ -100,9 +100,10 @@ pub enum UserMapError {
     TooLarge,
     /// Not page aligned, outside the user range, or without user attributes.
     BadRange,
-    /// No frame for a user page.
+    /// No frame for a user page, or (`map_shared`) for a page table.
     OutOfMemory,
-    /// The range collides with an existing mapping, or page-table frames ran out.
+    /// The range collides with an existing mapping, or (`map_zeroed`) page-table frames ran
+    /// out.
     Conflict,
     /// A write reached a user address that is not mapped.
     Unmapped,
@@ -113,7 +114,7 @@ impl core::fmt::Display for UserMapError {
         f.write_str(match self {
             Self::TooLarge => "mapping too large",
             Self::BadRange => "not a page-aligned user range with user attributes",
-            Self::OutOfMemory => "out of memory for user pages",
+            Self::OutOfMemory => "out of memory for user pages or page tables",
             Self::Conflict => "user mapping conflicts or out of page tables",
             Self::Unmapped => "write to an unmapped user address",
         })
@@ -833,9 +834,12 @@ impl AddressSpace {
         Ok(())
     }
 
-    /// Maps `pages` existing frames starting at physical address `pa` at `va`. The frames stay
-    /// owned by whoever allocated them and are not freed with this address space, so they
-    /// must outlive it (the display's framebuffer does). `pa` must be RAM the caller owns.
+    /// Maps `pages` existing frames starting at physical address `pa` at `va`, all or nothing:
+    /// on an error no page of the range is mapped by this call. The frames stay owned by
+    /// whoever allocated them and are not freed with this address space. Once they can be
+    /// freed, nothing may run at EL0 or access user memory in this address space (the display's
+    /// framebuffer: its owner has one thread, which never returns to EL0 after giving it up).
+    /// `pa` must be RAM the caller owns.
     pub fn map_shared(
         &self,
         va: u64,
@@ -863,11 +867,19 @@ impl AddressSpace {
                 },
                 allocated: 0,
             };
-            paging::map(&mut tables, self.root, va, pa, len, attrs)
+            paging::map_new(&mut tables, self.root, va, pa, len, attrs)
         };
         self.frames
             .with(|f| f.tables.extend_from_slice(&new_tables));
-        result.map_err(|_| UserMapError::Conflict)?;
+        if let Err(e) = result {
+            // Entries that were valid for a moment may be in a TLB: this address space can be
+            // running.
+            self.invalidate_tlb();
+            return Err(match e {
+                paging::MapError::OutOfTables => UserMapError::OutOfMemory,
+                _ => UserMapError::Conflict,
+            });
+        }
         // SAFETY: barrier only.
         unsafe { asm!("dsb ishst", options(nostack, preserves_flags)) };
         Ok(())
@@ -908,6 +920,17 @@ impl AddressSpace {
         Ok(())
     }
 
+    /// Removes every translation of this address space's ASID from every CPU's TLB, after the
+    /// table writes before it: DSB, TLBI ASIDE1IS, DSB, ISB (Arm ARM, chapter D8, "TLB
+    /// maintenance").
+    fn invalidate_tlb(&self) {
+        let operand = u64::from(self.asid) << 48;
+        // SAFETY: TLB maintenance and barriers only.
+        unsafe {
+            asm!("dsb ishst", "tlbi aside1is, {}", "dsb ish", "isb", in(reg) operand, options(nostack, preserves_flags))
+        };
+    }
+
     /// Number of level-0 entries of this address space's root that are not the user range's.
     /// Zero means the table maps nothing but user memory (in particular, nothing of the
     /// kernel, which lives in TTBR1).
@@ -932,11 +955,7 @@ impl Drop for AddressSpace {
     fn drop(&mut self) {
         // No CPU runs this address space any more (threads hold it by Arc). Remove its
         // translations from every CPU's TLB before the ASID or frames are reused.
-        let operand = u64::from(self.asid) << 48;
-        // SAFETY: TLB maintenance and barriers only.
-        unsafe {
-            asm!("dsb ishst", "tlbi aside1is, {}", "dsb ish", "isb", in(reg) operand, options(nostack, preserves_flags))
-        };
+        self.invalidate_tlb();
         let (tables, pages) = self.frames.with(|f| {
             (
                 core::mem::take(&mut f.tables),

@@ -42,7 +42,7 @@ Status key: done, in progress, planned. Each step is one branch from `main`, wit
   more than a second after the first powers off at once, so a hung driver cannot trap the
   machine and a bouncing button cannot skip the flush; `shutdown.stall`
   tests that. Fatal paths and the bench exits still power off at once (`TEST disk-shutdown`).
-- Still to do: D2.7 and D2.8 below. The GIC, timer, SMMU and PCI host bridge stay `fixed` on
+- Done: D2.7 below. Still to do: D2.8. The GIC, timer, SMMU and PCI host bridge stay `fixed` on
   purpose: everything else depends on them, and nothing needs them removed.
 
 **Status: approved on 2026-12-27, starting with D2.7.** D3 and P3 to P5 are approved as direction
@@ -50,12 +50,12 @@ only; each gets its own detailed design to approve first. Files marked (new) do 
 Steps P1 to P6 (parity) are not the finished reliability tasks F1 to F7 in
 [the reliability roadmap](reliability-and-energy-roadmap.md). Size: S = one agent task, M = two or three, L = more.
 
-## D2.7: virtio drivers can be removed and bound again (size M)
+## D2.7: virtio drivers can be removed and bound again (size M, done)
 
 Design: [`virtio-driver-rebind.md`](../design/virtio-driver-rebind.md).
 
-Why: disk, display and input leak their registers and state, so `unbind` refuses them, and only
-one display and one input device can exist.
+Why: disk, display and input leaked their registers and state, so `unbind` refused them, and only
+one display and one input device could exist.
 
 | Task | Changes | Files |
 |---|---|---|
@@ -125,7 +125,8 @@ mapping is not inherited.
 
 Order: threads in one process (today a process is one thread), futex wait and wake, pipes (they need
 P1's descriptors), then signals limited to kill, terminate, interrupt and child-exit. Detailed when
-P2 is done, because `exec` and `fork` fix the process structure it builds on.
+P2 is done, because `exec` and `fork` fix the process structure it builds on. Threads also require framebuffer ownership to end with the
+address space, not with the first thread to finish (`process::finish`).
 
 ## P4: users and permissions (size M)
 

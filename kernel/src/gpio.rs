@@ -9,7 +9,7 @@ use kcore::resources::OwnedMmio;
 use kcore::sync::IrqCell;
 use pl061::{Edge, Pl061};
 
-use crate::devices::{Driver, Probe};
+use crate::devices::{Driver, DtDriver, Probe};
 use crate::interrupts::{IrqHandler, Line};
 
 /// Linux input event code of the power key (`include/uapi/linux/input-event-codes.h`).
@@ -26,7 +26,7 @@ pub struct Gpio {
 /// The controllers in service, for consumers to find by device-tree node.
 static CONTROLLERS: IrqCell<Vec<Arc<Gpio>>> = IrqCell::new(Vec::new());
 
-impl Driver for Gpio {
+impl DtDriver for Gpio {
     fn probe(p: &Probe) -> Result<Arc<Self>, ProbeError> {
         let gpio = Arc::new(Gpio {
             node_offset: p.node.offset(),
@@ -38,7 +38,9 @@ impl Driver for Gpio {
         CONTROLLERS.with(|c| c.push(gpio.clone()));
         Ok(gpio)
     }
+}
 
+impl Driver for Gpio {
     /// Consumers are gone (the device graph removes them first), so every pin is masked.
     fn remove(&self) -> Result<(), &'static str> {
         self.line.release().map_err(|e| e.as_str())?;
@@ -76,7 +78,7 @@ pub struct GpioKeys {
     pins: Vec<(Arc<Gpio>, u8)>,
 }
 
-impl Driver for GpioKeys {
+impl DtDriver for GpioKeys {
     fn probe(p: &Probe) -> Result<Arc<Self>, ProbeError> {
         // Dropped on an error: the keys set up so far are taken off again.
         let mut keys = GpioKeys { pins: Vec::new() };
@@ -88,7 +90,9 @@ impl Driver for GpioKeys {
         }
         Ok(Arc::new(keys))
     }
+}
 
+impl Driver for GpioKeys {
     fn remove(&self) -> Result<(), &'static str> {
         self.detach();
         Ok(())

@@ -10,7 +10,7 @@ use kcore::resources::OwnedMmio;
 use kcore::sync::IrqCell;
 use pl031::{DateTime, Pl031};
 
-use crate::devices::{Driver, Probe};
+use crate::devices::{Driver, DtDriver, Probe};
 use crate::interrupts::{IrqHandler, Line};
 
 pub struct Rtc {
@@ -22,7 +22,7 @@ pub struct Rtc {
 /// The RTC that tells the system's time: the first one bound.
 static SYSTEM: IrqCell<Option<Arc<Rtc>>> = IrqCell::new(None);
 
-impl Driver for Rtc {
+impl DtDriver for Rtc {
     fn probe(p: &Probe) -> Result<Arc<Self>, ProbeError> {
         let rtc = Arc::new(Rtc {
             chip: Pl031::new(p.claim_owned(0)?).map_err(ProbeError::Failed)?,
@@ -39,7 +39,9 @@ impl Driver for Rtc {
         });
         Ok(rtc)
     }
+}
 
+impl Driver for Rtc {
     fn remove(&self) -> Result<(), &'static str> {
         self.line.release().map_err(|e| e.as_str())?;
         self.chip.clear_alarm();

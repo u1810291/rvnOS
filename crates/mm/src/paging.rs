@@ -5,6 +5,7 @@
 //! implements with physical pointers and tests implement with a map. Mapping is additive only:
 //! it fills invalid entries and accepts identical re-mappings, and reports a conflict instead of
 //! replacing a live entry (which would need break-before-make and TLB maintenance).
+//! [`map_new`] is the all-or-nothing form: on failure it takes back what it wrote.
 
 use crate::PAGE_SIZE;
 
@@ -174,6 +175,46 @@ pub fn map<M: TableMemory>(
     size: u64,
     attrs: Attributes,
 ) -> Result<usize, MapError> {
+    check_range(va, pa, size, attrs)?;
+    let mut written = 0;
+    for (v, p, level) in pieces(va, pa, size) {
+        if map_one(mem, root, v, p, level, attrs)? {
+            written += 1;
+        }
+    }
+    Ok(written)
+}
+
+/// [`map`] for a range that nothing maps yet, all or nothing. A range any leaf entry covers,
+/// even identically, is a [`MapError::Conflict`] and nothing changes. A failure part way (out
+/// of tables, or a table where a block would go) clears the leaf entries this call wrote; the
+/// tables it added stay, owned by the caller's `mem`. Those entries were valid for a moment:
+/// if a walker can use `root`, the caller must invalidate the TLB after an error.
+pub fn map_new<M: TableMemory>(
+    mem: &mut M,
+    root: u64,
+    va: u64,
+    pa: u64,
+    size: u64,
+    attrs: Attributes,
+) -> Result<usize, MapError> {
+    check_range(va, pa, size, attrs)?;
+    check_unmapped(mem, root, va, size)?;
+    let mut written = 0;
+    for (v, p, level) in pieces(va, pa, size) {
+        if let Err(e) = map_one(mem, root, v, p, level, attrs) {
+            for (done, _, level) in pieces(va, pa, size).take_while(|&(done, ..)| done < v) {
+                clear_leaf(mem, root, done, level);
+            }
+            return Err(e);
+        }
+        written += 1;
+    }
+    Ok(written)
+}
+
+/// The arguments [`map`] accepts.
+fn check_range(va: u64, pa: u64, size: u64, attrs: Attributes) -> Result<(), MapError> {
     if !(va | pa | size).is_multiple_of(PAGE_SIZE) {
         return Err(MapError::Unaligned);
     }
@@ -201,19 +242,57 @@ pub fn map<M: TableMemory>(
     if attrs.user && attrs.memory == MemoryType::Device {
         return Err(MapError::UserDevice);
     }
-    let mut written = 0;
+    Ok(())
+}
+
+/// The leaf entries that map a checked range, in address order, as `(va, pa, level)`.
+fn pieces(va: u64, pa: u64, size: u64) -> impl Iterator<Item = (u64, u64, usize)> {
     let mut offset = 0;
-    while offset < size {
-        let (v, p, left) = (va + offset, pa + offset, size - offset);
-        let level = (1..=3)
-            .find(|&l| (v | p) % entry_size(l) == 0 && left >= entry_size(l))
-            .unwrap_or(3);
-        if map_one(mem, root, v, p, level, attrs)? {
-            written += 1;
+    core::iter::from_fn(move || {
+        (offset < size).then(|| {
+            let (v, p, left) = (va + offset, pa + offset, size - offset);
+            let level = (1..=3)
+                .find(|&l| (v | p) % entry_size(l) == 0 && left >= entry_size(l))
+                .unwrap_or(3);
+            offset += entry_size(level);
+            (v, p, level)
+        })
+    })
+}
+
+/// [`MapError::Conflict`] if a leaf entry covers any part of a checked range.
+fn check_unmapped<M: TableMemory>(mem: &M, root: u64, va: u64, size: u64) -> Result<(), MapError> {
+    let mut v = va;
+    while v - va < size {
+        let (mut table, mut level) = (root, 0);
+        // Down to the entry that decides `v`: a leaf, or a hole.
+        loop {
+            let e = mem.read(table, index(v, level));
+            if e & VALID == 0 {
+                break;
+            }
+            if is_leaf(e, level) {
+                return Err(MapError::Conflict { va: v });
+            }
+            table = e & ADDR_MASK;
+            level += 1;
         }
-        offset += entry_size(level);
+        // On past everything that entry covers (the last one of the upper half wraps).
+        match (v & !(entry_size(level) - 1)).checked_add(entry_size(level)) {
+            Some(next) => v = next,
+            None => break,
+        }
     }
-    Ok(written)
+    Ok(())
+}
+
+/// Clears the leaf entry at `level` for `va`, which [`map_one`] has just written.
+fn clear_leaf<M: TableMemory>(mem: &mut M, root: u64, va: u64, level: usize) {
+    let mut table = root;
+    for l in 0..level {
+        table = mem.read(table, index(va, l)) & ADDR_MASK;
+    }
+    mem.write(table, index(va, level), 0);
 }
 
 /// Returns whether a new entry was written (false: identical mapping already present).
@@ -655,6 +734,140 @@ mod tests {
         assert_eq!(
             map(&mut m, root, 0, 0, PAGE_SIZE, Attributes::DEVICE),
             Err(MapError::OutOfTables)
+        );
+    }
+
+    /// Every leaf entry reachable from `root`, as `(table, index, descriptor)`.
+    fn leaves(m: &FakeMemory, root: u64) -> Vec<(u64, usize, u64)> {
+        fn walk(m: &FakeMemory, table: u64, level: usize, out: &mut Vec<(u64, usize, u64)>) {
+            for i in 0..ENTRIES {
+                let e = m.read(table, i);
+                if is_leaf(e, level) {
+                    out.push((table, i, e));
+                } else if e & VALID != 0 {
+                    walk(m, e & ADDR_MASK, level + 1, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(m, root, 0, &mut out);
+        out
+    }
+
+    /// 16 pages from 8 before a 2 MiB boundary, so that they need two L3 tables.
+    const NEW_VA: u64 = GIB + 2 * MIB - 8 * PAGE_SIZE;
+    const NEW_LEN: u64 = 16 * PAGE_SIZE;
+
+    #[test]
+    fn map_new_maps_what_map_maps() {
+        // Pages, a block and pages again.
+        let (va, pa, len) = (NEW_VA, 0x4000_0000 + NEW_VA, 16 * PAGE_SIZE + 2 * MIB);
+        let mut a = FakeMemory::new(16);
+        let root_a = new_root(&mut a).unwrap();
+        let mut b = FakeMemory::new(16);
+        let root_b = new_root(&mut b).unwrap();
+        let written = map(&mut a, root_a, va, pa, len, Attributes::USER_DATA);
+        assert_eq!(written, Ok(17));
+        assert_eq!(
+            map_new(&mut b, root_b, va, pa, len, Attributes::USER_DATA),
+            written
+        );
+        assert_eq!(a.tables, b.tables);
+    }
+
+    #[test]
+    fn map_new_leaves_an_occupied_range_untouched() {
+        for page in [0, 8, 15] {
+            let mut m = FakeMemory::new(16);
+            let root = new_root(&mut m).unwrap();
+            let at = NEW_VA + page * PAGE_SIZE;
+            map(
+                &mut m,
+                root,
+                at,
+                0x5000_0000,
+                PAGE_SIZE,
+                Attributes::USER_DATA,
+            )
+            .unwrap();
+            let before = m.tables.clone();
+            assert_eq!(
+                map_new(
+                    &mut m,
+                    root,
+                    NEW_VA,
+                    0x6000_0000,
+                    NEW_LEN,
+                    Attributes::USER_DATA
+                ),
+                Err(MapError::Conflict { va: at })
+            );
+            assert_eq!(m.tables, before, "page {page}");
+        }
+    }
+
+    #[test]
+    fn map_new_refuses_an_identical_mapping_and_keeps_it() {
+        let mut m = FakeMemory::new(16);
+        let root = new_root(&mut m).unwrap();
+        let attrs = Attributes::USER_DATA;
+        map(&mut m, root, NEW_VA, 0x5000_0000, PAGE_SIZE, attrs).unwrap();
+        let before = m.tables.clone();
+        assert_eq!(
+            map_new(&mut m, root, NEW_VA, 0x5000_0000, NEW_LEN, attrs),
+            Err(MapError::Conflict { va: NEW_VA })
+        );
+        assert_eq!(m.tables, before);
+    }
+
+    #[test]
+    fn map_new_takes_back_pages_before_a_block_over_an_empty_table() {
+        let mut m = FakeMemory::new(16);
+        let root = new_root(&mut m).unwrap();
+        let attrs = Attributes::USER_DATA;
+        let block = GIB + 2 * MIB;
+        map(&mut m, root, block, 0x5000_0000, PAGE_SIZE, attrs).unwrap();
+        assert_eq!(unmap_page(&mut m, root, block), Ok(0x5000_0000));
+        // Eight pages, then a block where the empty table is.
+        let va = block - 8 * PAGE_SIZE;
+        assert_eq!(
+            map_new(
+                &mut m,
+                root,
+                va,
+                0x4000_0000 + va,
+                8 * PAGE_SIZE + 2 * MIB,
+                attrs
+            ),
+            Err(MapError::Conflict { va: block })
+        );
+        assert_eq!(leaves(&m, root), []);
+    }
+
+    #[test]
+    fn map_new_takes_back_everything_at_every_failed_table_allocation() {
+        let attrs = Attributes::USER_DATA;
+        let kept = 0x20_0000_0000;
+        // The root and three tables for the page that stays; the range then needs an L2 and
+        // two L3 tables of its own.
+        for limit in 4..7 {
+            let mut m = FakeMemory::new(limit);
+            let root = new_root(&mut m).unwrap();
+            map(&mut m, root, kept, 0x5000_0000, PAGE_SIZE, attrs).unwrap();
+            let before = leaves(&m, root);
+            assert_eq!(
+                map_new(&mut m, root, NEW_VA, 0x6000_0000, NEW_LEN, attrs),
+                Err(MapError::OutOfTables),
+                "limit {limit}"
+            );
+            assert_eq!(leaves(&m, root), before, "limit {limit}");
+        }
+        let mut m = FakeMemory::new(7);
+        let root = new_root(&mut m).unwrap();
+        map(&mut m, root, kept, 0x5000_0000, PAGE_SIZE, attrs).unwrap();
+        assert_eq!(
+            map_new(&mut m, root, NEW_VA, 0x6000_0000, NEW_LEN, attrs),
+            Ok(16)
         );
     }
 }

@@ -2,6 +2,7 @@
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -9,6 +10,7 @@ use fdt::Fdt;
 use kcore::boot::BootInfo;
 use kcore::exception::{EC_DABT_CURRENT, Esr, TrapFrame};
 use kcore::resources::{ClaimError, claim_mmio};
+use kcore::sync::IrqCell;
 
 // Touched only by the boot CPU and its synchronous exceptions: plain loads and stores.
 static BRK_HITS: AtomicU32 = AtomicU32::new(0);
@@ -105,6 +107,7 @@ pub fn run(fdt: &Fdt, info: Option<&BootInfo>, slow: bool) -> bool {
     frame_test(&mut r, info);
     heap_test(&mut r);
     error_tests(&mut r);
+    map_shared_test(&mut r);
     alloc_failure_tests(&mut r);
     smp_tests(&mut r);
     sched_tests(&mut r, slow);
@@ -552,19 +555,41 @@ fn driver_lifecycle_tests(r: &mut Results) {
     );
 }
 
-/// PCI functions are devices of the graph (D2.6), found by their own path.
+/// PCI functions are devices of the graph (D2.6), found by their own path, and removable
+/// (D2.7): the disk's goes away and comes back in the same window space. Its host bridge stays.
 fn pci_graph_test(r: &mut Results) {
     use crate::devices::{self, LifecycleError};
+    use devgraph::{RebindError, RemoveError};
 
-    let Some(path) = devices::path_of("virtio-pci") else {
-        r.skip("pci-graph", "no virtio-pci device");
+    let (Some(bridge), Some(path)) = (devices::path_of("pci-host"), crate::block::path()) else {
+        r.skip("pci-graph", "no PCI host bridge or no disk");
         return;
     };
+    if !path.starts_with(&alloc::format!("{bridge}/")) {
+        r.skip("pci-graph", "the primary disk is not a PCI function");
+        return;
+    }
+    let used = crate::pci::window_used();
     let removed = devices::unbind(&path);
+    let again = devices::unbind(&path);
+    let bound = devices::bind(&path);
+    let twice = devices::bind(&path);
+    let mut sector = [0u8; crate::block::SECTOR_SIZE];
+    let read = crate::block::read(0, &mut sector);
+    let host = devices::unbind(&bridge);
+    let used_after = crate::pci::window_used();
     r.check(
         "pci-graph",
-        removed == Err(LifecycleError::Fixed),
-        format_args!("{path}: unbind {removed:?}"),
+        removed.is_ok()
+            && again == Err(LifecycleError::Remove(RemoveError::NotBound))
+            && bound.is_ok()
+            && twice == Err(LifecycleError::Rebind(RebindError::AlreadyBound))
+            && read.is_ok()
+            && host == Err(LifecycleError::Fixed)
+            && used_after == used,
+        format_args!(
+            "{path}: unbind {removed:?}, again {again:?}; bind {bound:?}, again {twice:?}; read {read:?}; {bridge} unbind {host:?}; window bytes used {used} -> {used_after}"
+        ),
     );
 }
 
@@ -746,6 +771,55 @@ fn error_tests(r: &mut Results) {
         ok,
         format_args!(
             "spawn(garbage) = {not_elf:?}; user mapping errors {mapped:?}; free frames {frames_before} -> {frames_after}"
+        ),
+    );
+}
+
+/// A shared mapping is all or nothing: one that runs into a mapped page leaves no part of
+/// itself behind.
+fn map_shared_test(r: &mut Results) {
+    use kcore::mm::{AddressSpace, USER_BASE, UserMapError};
+    use mm::PAGE_SIZE;
+    use mm::paging::Attributes;
+    use mmio::dma::DmaAllocator;
+    const PAGES: usize = 16;
+    const MIDDLE: u64 = USER_BASE + 8 * PAGE_SIZE;
+    const ELSEWHERE: u64 = USER_BASE + 0x100_0000;
+    const MARK: u8 = 0xa7;
+    let (frames_before, _) = kcore::mm::frame_stats();
+    let attrs = Attributes::USER_DATA;
+    // Frames the kernel owns, to share. Declared first: freed after the address space.
+    let shared = crate::dma::Allocator::Direct.alloc(PAGES * PAGE_SIZE as usize);
+    let seen = AddressSpace::new().zip(shared.as_ref()).map(|(a, shared)| {
+        let phys = shared.phys();
+        let mapped = a.map_zeroed(MIDDLE, 1, attrs);
+        let written = a.write(MIDDLE, &[MARK]);
+        let page = a.translate(MIDDLE);
+        let refused = a.map_shared(USER_BASE, phys, PAGES, attrs);
+        let others = (0..PAGES as u64)
+            .map(|i| USER_BASE + i * PAGE_SIZE)
+            .filter(|&va| va != MIDDLE && a.translate(va).is_some())
+            .count();
+        let intact = a.translate(MIDDLE) == page && a.mapped_pages() == 1;
+        let elsewhere = a.map_shared(ELSEWHERE, phys, PAGES, attrs);
+        let there = a.translate(ELSEWHERE) == Some((phys, attrs));
+        (mapped, written, refused, others, intact, elsewhere, there)
+    });
+    drop(shared);
+    let (frames_after, _) = kcore::mm::frame_stats();
+    r.check(
+        "map-shared-conflict",
+        seen == Some((
+            Ok(()),
+            Ok(()),
+            Err(UserMapError::Conflict),
+            0,
+            true,
+            Ok(()),
+            true,
+        )) && frames_after == frames_before,
+        format_args!(
+            "(page mapped, written, shared over it, other pages translated, page intact, shared elsewhere, translated) {seen:?}; free frames {frames_before} -> {frames_after}"
         ),
     );
 }
@@ -1612,7 +1686,15 @@ fn device_tests(r: &mut Results) {
         None => r.skip("virtio-blk", "no virtio disk"),
     }
     match crate::display::size() {
-        Some((w, h)) => display_test(r, w, h),
+        Some((w, h)) => {
+            display_test(r, w, h);
+            multi_display_test(r);
+            display_rebind_test(r);
+            display_unbind_busy_test(r);
+            display_unbind_mapped_test(r);
+            display_unbind_refused_test(r);
+            display_probe_undo_test(r);
+        }
         None => r.skip("virtio-gpu", "no virtio GPU"),
     }
     match crate::input::stats() {
@@ -1623,9 +1705,416 @@ fn device_tests(r: &mut Results) {
         ),
         None => r.skip("virtio-input", "no virtio input device"),
     }
+    if crate::input::is_present() {
+        if sched::is_running() {
+            input_rebind_test(r);
+            input_unbind_reader_test(r);
+            input_reader_race_test(r);
+            input_two_readers_test(r);
+            multi_input_test(r);
+            input_unbind_refused_test(r);
+            input_probe_undo_test(r);
+        } else {
+            r.skip("input-rebind", "scheduler not running");
+        }
+    }
     iommu_tests(r);
     irq_context_test(r);
     irq_release_test(r);
+}
+
+/// Empties the input queue.
+fn drain_input() {
+    let mut events = Vec::new();
+    while crate::input::queued() > 0 && crate::input::read(&mut events, 32).is_ok() {
+        events.clear();
+    }
+}
+
+/// Whether there is an input device and a queued event is read back.
+fn input_reads() -> bool {
+    drain_input();
+    crate::input::test_enqueue(1);
+    crate::input::is_present() && read_input_once() == 1
+}
+
+/// A read that has not returned.
+const READ_PENDING: usize = usize::MAX;
+const READ_NO_DEVICE: usize = usize::MAX - 1;
+const READ_NO_MEMORY: usize = usize::MAX - 2;
+/// What the readers' reads returned: an event count or one of the above.
+static READS: [AtomicUsize; 2] = [const { AtomicUsize::new(READ_PENDING) }; 2];
+
+/// One [`crate::input::read`], as a value of [`READS`].
+fn read_input_once() -> usize {
+    use crate::input::ReadError;
+    let mut events = Vec::new();
+    match crate::input::read(&mut events, 8) {
+        Ok(n) => n,
+        Err(ReadError::NoDevice) => READ_NO_DEVICE,
+        Err(ReadError::NoMemory) => READ_NO_MEMORY,
+    }
+}
+
+fn input_reader(slot: usize) {
+    READS[slot].store(read_input_once(), Ordering::Release);
+}
+
+/// A thread on another CPU that reads once and reports in `READS[slot]`.
+fn spawn_reader(slot: usize) -> Option<sched::Tid> {
+    READS[slot].store(READ_PENDING, Ordering::Release);
+    spawn_elsewhere(slot, "input-reader", input_reader, slot)
+}
+
+/// Whether reader `tid` really sleeps in its read: registered, blocked and not returned.
+fn reader_asleep(tid: Option<sched::Tid>) -> bool {
+    wait_until(2000, || {
+        tid.is_some_and(|tid| {
+            crate::input::waiting_reader() == Some(tid)
+                && sched::thread(tid).is_some_and(|t| t.state == ::sched::State::Blocked)
+        })
+    })
+}
+
+/// What reader `slot` got, waiting a bounded time for it.
+fn read_returned(slot: usize) -> Option<usize> {
+    wait_until(1000, || READS[slot].load(Ordering::Acquire) != READ_PENDING)
+        .then(|| READS[slot].load(Ordering::Acquire))
+}
+
+/// Ends readers that are still there, waking one that would sleep for good.
+fn end_readers(tids: &[Option<sched::Tid>]) -> bool {
+    let tids: Vec<_> = tids.iter().flatten().copied().collect();
+    let ended = wait_until(200, || gone(&tids)) || {
+        for &tid in &tids {
+            sched::unpark(tid);
+        }
+        wait_until(2000, || gone(&tids))
+    };
+    ended && stacks_released()
+}
+
+/// Removing an input device's driver gives back everything it took (D2.7), and the event queue
+/// is not allocated again.
+fn input_rebind_test(r: &mut Results) {
+    let devices = crate::input::paths().len();
+    let posted = crate::input::stats().map(|s| s.0);
+    drain_input();
+    // Events left queued across the bindings, which must not grow the queue.
+    crate::input::test_enqueue(4);
+    let capacity = crate::input::queue_capacity();
+    let queued = crate::input::queued();
+    let RebindCycles {
+        result,
+        good,
+        heap_lost,
+        frames_lost,
+        tables_grown,
+        window: (window, window_after),
+    } = rebind_cycles(crate::input::paths, || {
+        crate::input::is_present()
+            && crate::input::paths().len() == devices
+            && crate::input::stats().map(|s| s.0) == posted
+    });
+    let capacity_after = crate::input::queue_capacity();
+    let kept = crate::input::queued() == queued;
+    let reads = input_reads();
+    drain_input();
+    r.check(
+        "input-rebind",
+        result.is_ok()
+            && good == REBIND_CYCLES
+            && heap_lost == 0
+            && frames_lost == tables_grown
+            && window_after == window
+            && capacity_after == capacity
+            && kept
+            && reads,
+        format_args!(
+            "{REBIND_CYCLES} unbind/bind cycles {result:?}, {good} with {devices} devices and {posted:?} buffers posted; heap lost {heap_lost} bytes, frames lost {frames_lost}, page-table frames added {tables_grown}; PCI window bytes {window} -> {window_after}; queue capacity {capacity} -> {capacity_after}, {queued} events kept {kept}; then a read works {reads}"
+        ),
+    );
+}
+
+/// The reader asleep when the last input device goes is woken and told so; what was queued is
+/// delivered first; a bound device is read again.
+fn input_unbind_reader_test(r: &mut Results) {
+    let paths = crate::input::paths();
+    drain_input();
+    let reader = spawn_reader(0);
+    let slept = reader_asleep(reader);
+    let unbound = unbind_all(&paths);
+    let woken = read_returned(0);
+    let mut ended = end_readers(&[reader]);
+
+    let late = spawn_reader(1);
+    let at_once = read_returned(1);
+    let check = crate::input::read(&mut Vec::new(), 0);
+    ended &= end_readers(&[late]);
+
+    let bound = bind_all(&paths);
+    crate::input::test_enqueue(3);
+    let unbound_queued = unbind_all(&paths);
+    // Returns at once: three events are queued.
+    let queued = read_input_once();
+    let drained = spawn_reader(1);
+    let then = read_returned(1);
+    ended &= end_readers(&[drained]);
+
+    let rebound = bind_all(&paths);
+    crate::input::test_enqueue(2);
+    let again = read_input_once();
+    r.check(
+        "input-unbind-reader",
+        slept
+            && unbound.is_ok()
+            && woken == Some(READ_NO_DEVICE)
+            && at_once == Some(READ_NO_DEVICE)
+            && check == Err(crate::input::ReadError::NoDevice)
+            && bound.is_ok()
+            && unbound_queued.is_ok()
+            && queued == 3
+            && then == Some(READ_NO_DEVICE)
+            && rebound.is_ok()
+            && again == 2
+            && ended,
+        format_args!(
+            "reader asleep {slept}; unbind all {unbound:?}: woken with {woken:x?}; unbound read {at_once:x?}, presence {check:?}; 3 events queued then unbound {unbound_queued:?}: read {queued}, then {then:x?}; bound {rebound:?}, read {again}; readers ended {ended} ({READ_NO_DEVICE:x} = no device)"
+        ),
+    );
+}
+
+const RACE_ROUNDS: usize = 256;
+static RACE_GO: AtomicBool = AtomicBool::new(false);
+static RACE_READY: AtomicBool = AtomicBool::new(false);
+/// Counter ticks the racing reader waits after [`RACE_GO`].
+static RACE_DELAY: AtomicU64 = AtomicU64::new(0);
+/// Whether the racing reader saw a device just before its read.
+static RACE_SAW_DEVICE: AtomicBool = AtomicBool::new(false);
+
+fn racing_reader(slot: usize) {
+    RACE_READY.store(true, Ordering::Release);
+    while !RACE_GO.load(Ordering::Acquire) {
+        core::hint::spin_loop();
+    }
+    let until = kcore::timer::counter() + RACE_DELAY.load(Ordering::Relaxed);
+    while kcore::timer::counter() < until {
+        core::hint::spin_loop();
+    }
+    RACE_SAW_DEVICE.store(crate::input::is_present(), Ordering::Relaxed);
+    let got = loop {
+        // Nothing (a stale wake-up): read again.
+        match read_input_once() {
+            0 => {}
+            got => break got,
+        }
+    };
+    READS[slot].store(got, Ordering::Release);
+}
+
+/// A reader entering `read` while the last input device is removed gets told that it is gone,
+/// whichever comes first. Its delay follows the moment the device goes: later after a read that
+/// still saw the device, earlier after one that did not.
+fn input_reader_race_test(r: &mut Results) {
+    let paths = crate::input::paths();
+    let Some((last, others)) = paths.split_last() else {
+        return;
+    };
+    drain_input();
+    let prepared = unbind_all(others);
+    let start = kcore::timer::counter();
+    let mut result = crate::devices::unbind(last);
+    // Longer than it takes the device to go.
+    let span = (kcore::timer::counter() - start).max(64);
+    result = result.and_then(|()| crate::devices::bind(last));
+    let mut delay = span / 2;
+    let mut step = span / 4;
+    let mut random = 0x2545_f491_4f6c_dd1du64;
+    let (mut rounds, mut saw, mut returned, mut hung) = (0, 0, 0, 0);
+    let mut ended = true;
+    while rounds < RACE_ROUNDS && result.is_ok() && hung == 0 {
+        random ^= random << 13;
+        random ^= random >> 7;
+        random ^= random << 17;
+        RACE_GO.store(false, Ordering::Release);
+        RACE_READY.store(false, Ordering::Release);
+        RACE_DELAY.store((delay + random % 64).saturating_sub(32), Ordering::Relaxed);
+        READS[0].store(READ_PENDING, Ordering::Release);
+        let reader = spawn_elsewhere(0, "input-racer", racing_reader, 0);
+        if !wait_until(1000, || RACE_READY.load(Ordering::Acquire)) {
+            ended = false;
+            break;
+        }
+        RACE_GO.store(true, Ordering::Release);
+        result = crate::devices::unbind(last);
+        match read_returned(0) {
+            Some(READ_NO_DEVICE) => returned += 1,
+            Some(_) => {}
+            None => hung += 1,
+        }
+        ended &= end_readers(&[reader]);
+        if RACE_SAW_DEVICE.load(Ordering::Relaxed) {
+            saw += 1;
+            delay += step;
+        } else {
+            delay = delay.saturating_sub(step);
+        }
+        // Never too small to follow a removal time that moves.
+        step = (step * 3 / 4).max(span / 128).max(8);
+        result = result.and_then(|()| crate::devices::bind(last));
+        rounds += 1;
+    }
+    let restored = bind_all(others);
+    r.check(
+        "input-reader-race",
+        prepared.is_ok()
+            && result.is_ok()
+            && restored.is_ok()
+            && rounds == RACE_ROUNDS
+            && returned == RACE_ROUNDS
+            && saw > 0
+            && saw < RACE_ROUNDS
+            && ended,
+        format_args!(
+            "{rounds} of {RACE_ROUNDS} removals of the last device under a reader {result:?}: {returned} reads returned no device, {hung} hung; {saw} readers came before the device went, {} after; readers ended {ended}",
+            rounds - saw
+        ),
+    );
+}
+
+/// There is one reader slot: a second reader takes it and the first one returns, instead of
+/// sleeping for good.
+fn input_two_readers_test(r: &mut Results) {
+    let paths = crate::input::paths();
+    drain_input();
+    let first = spawn_reader(0);
+    let first_slept = reader_asleep(first);
+    let second = spawn_reader(1);
+    let displaced = read_returned(0);
+    let second_slept = reader_asleep(second);
+    let unbound = unbind_all(&paths);
+    let woken = read_returned(1);
+    let ended = end_readers(&[first, second]);
+    let bound = bind_all(&paths);
+    r.check(
+        "input-two-readers",
+        first_slept
+            && displaced == Some(0)
+            && second_slept
+            && unbound.is_ok()
+            && woken == Some(READ_NO_DEVICE)
+            && bound.is_ok()
+            && ended,
+        format_args!(
+            "first reader asleep {first_slept}; with a second, the first returned {displaced:x?} and the second sleeps {second_slept}; unbind {unbound:?}: the second got {woken:x?}; bind {bound:?}; readers ended {ended}"
+        ),
+    );
+}
+
+/// Two input devices are one service: it stays while either is bound.
+fn multi_input_test(r: &mut Results) {
+    let paths = crate::input::paths();
+    let [first, second] = paths.as_slice() else {
+        r.skip("virtio-input-multi", "not two input devices");
+        return;
+    };
+    let posted = crate::input::stats().map(|s| s.0);
+    drain_input();
+    let reader = spawn_reader(0);
+    let slept = reader_asleep(reader);
+    // Whether the reader slept on through a removal.
+    let undisturbed = || {
+        sched::sleep_ms(20);
+        READS[0].load(Ordering::Acquire) == READ_PENDING && reader_asleep(reader)
+    };
+    let one = crate::devices::unbind(first);
+    let left = crate::input::paths();
+    let present = crate::input::is_present();
+    let kept = undisturbed();
+    let swapped = crate::devices::bind(first).and_then(|()| crate::devices::unbind(second));
+    let kept_again = undisturbed();
+    let both = crate::devices::unbind(first);
+    let woken = read_returned(0);
+    let ended = end_readers(&[reader]);
+    let bound = bind_all(&paths);
+    let after = crate::input::stats().map(|s| s.0);
+    r.check(
+        "virtio-input-multi",
+        slept
+            && one.is_ok()
+            && left == core::slice::from_ref(second)
+            && present
+            && kept
+            && swapped.is_ok()
+            && kept_again
+            && both.is_ok()
+            && woken == Some(READ_NO_DEVICE)
+            && bound.is_ok()
+            && after == posted
+            && crate::input::paths() == paths
+            && ended,
+        format_args!(
+            "{first} and {second}, {posted:?} buffers; unbind the first {one:?}: present {present}, reader asleep {kept}; bind it, unbind the second {swapped:?}: asleep {kept_again}; unbind both {both:?}: reader got {woken:x?}; bind {bound:?}, {after:?} buffers"
+        ),
+    );
+}
+
+/// A removal that cannot release the interrupt line is refused and leaves the device working.
+fn input_unbind_refused_test(r: &mut Results) {
+    let paths = crate::input::paths();
+    let (Some(path), Some(parts)) = (paths.first(), crate::input::first_parts()) else {
+        r.check(
+            "input-unbind-refused",
+            false,
+            format_args!("no input device"),
+        );
+        return;
+    };
+    let RefusedRemoval {
+        ok,
+        released,
+        refused,
+        listed,
+        attached,
+        worked,
+        cycle,
+        after,
+    } = refused_removal(parts, path, || crate::input::paths() == paths, input_reads);
+    r.check(
+        "input-unbind-refused",
+        ok,
+        format_args!(
+            "line released {released:?}; unbind {refused:?}; still listed {listed}; reattached {attached:?}, reads {worked}; then unbind/bind {cycle:?}, reads {after}"
+        ),
+    );
+}
+
+/// [`failed_probes`] on an input device.
+fn input_probe_undo_test(r: &mut Results) {
+    let paths = crate::input::paths();
+    let (Some(path), Some(parts)) = (paths.first(), crate::input::first_parts()) else {
+        r.check("input-probe-undo", false, format_args!("no input device"));
+        return;
+    };
+    let FailedProbes {
+        ok,
+        line: (busy, bound, reads),
+        stream,
+        heap_lost,
+        window: (window, window_after),
+    } = failed_probes(
+        parts,
+        || crate::devices::unbind(path),
+        || crate::devices::bind(path),
+        || crate::input::paths().len() == paths.len() && input_reads(),
+    );
+    r.check(
+        "input-probe-undo",
+        ok && heap_lost == 0 && window_after == window,
+        format_args!(
+            "line taken: bind {busy:?}, then {bound:?}, reads {reads}; stream taken (bind, bind after, reads): {stream:?}; heap lost {heap_lost} bytes; PCI window bytes {window} -> {window_after}"
+        ),
+    );
 }
 
 /// One handler instance: its own counter and its own tag, so two instances of the same type
@@ -1906,6 +2395,10 @@ fn block_tests(r: &mut Results, capacity: u64) {
     );
     block_class_test(r, capacity);
     multi_disk_test(r);
+    disk_rebind_test(r, capacity);
+    disk_unbind_busy_test(r, capacity);
+    disk_unbind_refused_test(r, capacity);
+    disk_probe_undo_test(r, capacity);
     disk_shutdown_test(r, capacity);
 }
 
@@ -1938,6 +2431,8 @@ fn disk_shutdown_test(r: &mut Results, capacity: u64) {
     let stale = disk.write(sector, &data);
     let listed = crate::disks::get(id).is_some();
     let again = disk.shutdown();
+    // Still bound in the device graph, with its driver gone: removing it must work.
+    let unbound = crate::block::unbind();
     let rebound = crate::block::rebind();
     let mut back = [0u8; SECTOR_SIZE];
     let reread = crate::block::read(sector, &mut back);
@@ -1948,12 +2443,330 @@ fn disk_shutdown_test(r: &mut Results, capacity: u64) {
             && stale == Err(Error::NotBound)
             && !listed
             && again == Err(Error::NotBound)
+            && unbound.is_ok()
             && rebound.is_ok()
             && reread.is_ok()
             && back == data,
         format_args!(
-            "sector {sector}: write {written:?}, shutdown {down:?}, write after {stale:?}, still listed {listed}, second shutdown {again:?}; rebind {rebound:?}, read back {reread:?}, equal {}",
+            "sector {sector}: write {written:?}, shutdown {down:?}, write after {stale:?}, still listed {listed}, second shutdown {again:?}; unbind {unbound:?}, rebind {rebound:?}, read back {reread:?}, equal {}",
             back == data
+        ),
+    );
+}
+
+/// Removing the disk's driver gives back everything it took (D2.7): after many cycles the
+/// heap, the frames and the PCI window are as after the first, and an old handle is dead.
+fn disk_rebind_test(r: &mut Results, capacity: u64) {
+    use crate::block::SECTOR_SIZE;
+    const CYCLES: usize = 4;
+
+    let Some((_, old)) = crate::block::primary_handle() else {
+        r.check(
+            "disk-rebind",
+            false,
+            format_args!("the primary disk is not in the registry"),
+        );
+        return;
+    };
+    let at = 5.min(capacity - 1);
+    let disks = crate::disks::count();
+    let window = crate::pci::window_used();
+    let mut result = Ok(());
+    let mut reads = 0;
+    let mut heap = [0; CYCLES];
+    let mut frames = [0; CYCLES];
+    let mut tables = [0; CYCLES];
+    for ((free, free_frames), used_tables) in heap.iter_mut().zip(&mut frames).zip(&mut tables) {
+        result = result.and_then(|()| crate::block::unbind());
+        result = result.and_then(|()| crate::block::rebind());
+        reads += usize::from(pattern_reads(at));
+        *free = kcore::mm::heap_stats().0;
+        *free_frames = kcore::mm::frame_stats().0;
+        *used_tables = crate::iommu::stats().map_or(0, |s| s.tables);
+    }
+    let stale = old.read(at, &mut [0u8; SECTOR_SIZE]);
+    let stale_capacity = old.capacity();
+    let heap_lost = heap[0] as i64 - heap[CYCLES - 1] as i64;
+    let frames_lost = frames[0] as i64 - frames[CYCLES - 1] as i64;
+    // Behind an IOMMU the fresh IOVAs may split the page tables differently (iommu-rebind);
+    // without one there are none.
+    let tables_grown = tables[CYCLES - 1] as i64 - tables[0] as i64;
+    let window_after = crate::pci::window_used();
+    r.check(
+        "disk-rebind",
+        result.is_ok()
+            && reads == CYCLES
+            && stale == Err(blockdev::Error::NotBound)
+            && stale_capacity == 0
+            && heap_lost == 0
+            && frames_lost == tables_grown
+            && window_after == window
+            && crate::disks::count() == disks,
+        format_args!(
+            "{CYCLES} unbind/bind cycles {result:?}, {reads} reads correct; old handle {stale:?}, capacity {stale_capacity}; heap lost {heap_lost} bytes, frames lost {frames_lost}, page-table frames added {tables_grown}; PCI window bytes {window} -> {window_after}; {} of {disks} disks",
+            crate::disks::count()
+        ),
+    );
+}
+
+/// Whether the primary disk reads `sector` with the test image's contents.
+fn pattern_reads(sector: u64) -> bool {
+    let mut data = [0u8; crate::block::SECTOR_SIZE];
+    crate::block::read(sector, &mut data).is_ok()
+        && data
+            .iter()
+            .enumerate()
+            .all(|(j, &b)| b == disk_pattern(sector, j))
+}
+
+static BUSY_STOP: AtomicBool = AtomicBool::new(false);
+static BUSY_SECTOR: AtomicU64 = AtomicU64::new(0);
+static BUSY_GOOD: AtomicUsize = AtomicUsize::new(0);
+static BUSY_NOT_BOUND: AtomicUsize = AtomicUsize::new(0);
+static BUSY_BAD: AtomicUsize = AtomicUsize::new(0);
+/// A handle from before the first removal.
+static BUSY_OLD: IrqCell<Option<Arc<dyn blockdev::BlockDevice>>> = IrqCell::new(None);
+
+/// Reads the sector through `read` and counts what came of it: the right data, `NotBound`, or
+/// anything else.
+fn busy_read(read: impl FnOnce(u64, &mut [u8]) -> Result<(), blockdev::Error>) {
+    let sector = BUSY_SECTOR.load(Ordering::Relaxed);
+    let mut data = [0u8; blockdev::SECTOR_SIZE];
+    let count = match read(sector, &mut data) {
+        Ok(())
+            if data
+                .iter()
+                .enumerate()
+                .all(|(j, &b)| b == disk_pattern(sector, j)) =>
+        {
+            &BUSY_GOOD
+        }
+        Err(blockdev::Error::NotBound) => &BUSY_NOT_BOUND,
+        _ => &BUSY_BAD,
+    };
+    count.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Reads until told to stop, through every way there is to the disk.
+fn busy_reader(_: usize) {
+    let old = BUSY_OLD.with(|d| d.clone());
+    while !BUSY_STOP.load(Ordering::Acquire) {
+        if let Some((_, disk)) = crate::block::primary_handle() {
+            busy_read(|at, data| disk.read(at, data));
+        }
+        if let Some(old) = &old {
+            busy_read(|at, data| old.read(at, data));
+        }
+        busy_read(|at, data| crate::block::read(at, data).map_err(Into::into));
+        sched::yield_now();
+    }
+}
+
+/// Spawns `f(arg)` on the `i`th of the other CPUs, counting round them; on this one if it is
+/// alone.
+fn spawn_elsewhere(i: usize, name: &'static str, f: fn(usize), arg: usize) -> Option<sched::Tid> {
+    let me = kcore::cpu::id();
+    let others: Vec<usize> = (0..kcore::smp::MAX_CPUS)
+        .filter(|&c| c != me && kcore::smp::is_online(c))
+        .collect();
+    let cpu = others.get(i % others.len().max(1)).copied().unwrap_or(me);
+    sched::spawn(cpu, PRIO_NORMAL, name, f, arg)
+}
+
+/// Starts `count` threads running `f`, spread over the other CPUs.
+fn on_other_cpus(count: usize, name: &'static str, f: fn(usize)) -> Vec<usize> {
+    (0..count)
+        .filter_map(|i| spawn_elsewhere(i, name, f, 0))
+        .collect()
+}
+
+/// The disk is removed and bound again while other CPUs read it (D2.7): no removal or binding
+/// fails, and every read gives the right data or says the disk is gone.
+fn disk_unbind_busy_test(r: &mut Results, capacity: u64) {
+    const CYCLES: usize = 32;
+    const READERS: usize = 3;
+
+    let Some((_, old)) = crate::block::primary_handle() else {
+        r.check(
+            "disk-unbind-busy",
+            false,
+            format_args!("the primary disk is not in the registry"),
+        );
+        return;
+    };
+    BUSY_OLD.with(|d| *d = Some(old));
+    BUSY_SECTOR.store(5.min(capacity - 1), Ordering::Relaxed);
+    BUSY_STOP.store(false, Ordering::Release);
+    let readers = on_other_cpus(READERS, "disk-busy", busy_reader);
+    let reading = wait_until(3000, || BUSY_GOOD.load(Ordering::Relaxed) >= READERS);
+    let before = BUSY_GOOD.load(Ordering::Relaxed);
+    let mut result = Ok(());
+    let mut cycles = 0;
+    while cycles < CYCLES && result.is_ok() {
+        result = crate::block::unbind().and_then(|()| crate::block::rebind());
+        cycles += usize::from(result.is_ok());
+    }
+    let good = BUSY_GOOD.load(Ordering::Relaxed) - before;
+    BUSY_STOP.store(true, Ordering::Release);
+    // Their stacks too: later tests count frames.
+    let joined = wait_until(10_000, || gone(&readers)) && stacks_released();
+    let old = BUSY_OLD.with(|d| d.take());
+    drop(old);
+    if crate::block::capacity().is_none() {
+        let _ = crate::block::rebind(); // for the tests after this one
+    }
+    let not_bound = BUSY_NOT_BOUND.load(Ordering::Relaxed);
+    let bad = BUSY_BAD.load(Ordering::Relaxed);
+    r.check(
+        "disk-unbind-busy",
+        readers.len() == READERS
+            && reading
+            && joined
+            && result.is_ok()
+            && good > 0
+            && not_bound > 0
+            && bad == 0,
+        format_args!(
+            "{cycles} of {CYCLES} unbind/bind cycles {result:?} under {} readers; reads during them: {good} correct; {not_bound} not bound, {bad} wrong; readers joined {joined}",
+            readers.len()
+        ),
+    );
+}
+
+/// A removal that cannot release the interrupt line is refused and leaves the disk working.
+fn disk_unbind_refused_test(r: &mut Results, capacity: u64) {
+    use crate::devices::LifecycleError;
+    let at = 5.min(capacity - 1);
+    let disks = crate::disks::count();
+    let Some(crate::virtio::Parts { line, handler, .. }) = crate::block::primary_parts() else {
+        r.check("disk-unbind-refused", false, format_args!("no disk"));
+        return;
+    };
+    // With the line released already, the disk's own release fails.
+    let released = line.release();
+    let refused = crate::block::unbind();
+    let listed = crate::block::primary_handle().is_some() && crate::disks::count() == disks;
+    let driver = crate::block::capacity();
+    let attached = line.attach(handler);
+    let read = pattern_reads(at);
+    let cycle = crate::block::unbind().and_then(|()| crate::block::rebind());
+    let after = pattern_reads(at);
+    r.check(
+        "disk-unbind-refused",
+        released.is_ok()
+            && refused == Err(LifecycleError::Refused("no handler on this interrupt line"))
+            && listed
+            && driver == Some(capacity)
+            && attached.is_ok()
+            && read
+            && cycle.is_ok()
+            && after,
+        format_args!(
+            "line released {released:?}; unbind {refused:?}; still listed {listed}, driver installed {}; reattached {attached:?}, read correct {read}; then unbind/bind {cycle:?}, read correct {after}",
+            driver.is_some()
+        ),
+    );
+}
+
+struct IdleIrq;
+
+impl crate::interrupts::IrqHandler for IdleIrq {
+    fn handle(&self) {}
+}
+
+type Lifecycle = Result<(), crate::devices::LifecycleError>;
+
+/// What [`failed_probes`] saw.
+struct FailedProbes {
+    ok: bool,
+    /// The bind with the line taken, the bind once it is free, and whether the device worked.
+    line: (Lifecycle, Lifecycle, bool),
+    /// The same with the stream taken (behind an IOMMU).
+    stream: Option<(Lifecycle, Lifecycle, bool)>,
+    heap_lost: i64,
+    window: (u64, u64),
+}
+
+/// Makes a probe of the device of `parts` fail before and after its handler is installed, and
+/// binds it again each time.
+fn failed_probes(
+    parts: crate::virtio::Parts,
+    unbind: impl Fn() -> Lifecycle,
+    bind: impl Fn() -> Lifecycle,
+    works: impl Fn() -> bool,
+) -> FailedProbes {
+    use crate::devices::LifecycleError;
+    use devgraph::ProbeError;
+    let failed = |why| Err(LifecycleError::Probe(ProbeError::Failed(why)));
+    let crate::virtio::Parts {
+        line,
+        handler,
+        iommu,
+    } = parts;
+    drop(handler);
+    let heap = kcore::mm::heap_stats().0;
+    let window = crate::pci::window_used();
+
+    // Its line taken by another handler: fails before the driver starts.
+    let unbound = unbind();
+    let occupied = line.attach(Arc::new(IdleIrq));
+    let busy = bind();
+    let freed = line.release();
+    let bound = bind();
+    let worked = works();
+    let mut ok = unbound.is_ok()
+        && occupied.is_ok()
+        && busy == failed("interrupt line already in use (sharing not supported)")
+        && freed.is_ok()
+        && bound.is_ok()
+        && worked;
+
+    // Its stream taken: starting fails with the handler installed and the registers claimed.
+    let stream = iommu.map(|(phandle, sid)| {
+        let unbound = unbind();
+        let domain = crate::iommu::attach(phandle, sid, "probe-undo test".into());
+        let refused = bind();
+        let detached = domain.map(crate::iommu::detach);
+        let bound = bind();
+        let worked = works();
+        ok &= unbound.is_ok()
+            && detached == Ok(Ok(()))
+            && refused == failed("stream already attached")
+            && bound.is_ok()
+            && worked;
+        (refused, bound, worked)
+    });
+
+    FailedProbes {
+        ok,
+        line: (busy, bound, worked),
+        stream,
+        heap_lost: heap as i64 - kcore::mm::heap_stats().0 as i64,
+        window: (window, crate::pci::window_used()),
+    }
+}
+
+/// A probe that fails gives back what it had taken: binding works once the cause is gone.
+fn disk_probe_undo_test(r: &mut Results, capacity: u64) {
+    let at = 5.min(capacity - 1);
+    let Some(parts) = crate::block::primary_parts() else {
+        r.check("disk-probe-undo", false, format_args!("no disk"));
+        return;
+    };
+    let FailedProbes {
+        ok,
+        line: (busy, bound, read),
+        stream,
+        heap_lost,
+        window: (window, window_after),
+    } = failed_probes(parts, crate::block::unbind, crate::block::rebind, || {
+        pattern_reads(at)
+    });
+    r.check(
+        "disk-probe-undo",
+        ok && heap_lost == 0 && window_after == window,
+        format_args!(
+            "line taken: bind {busy:?}, then {bound:?}, read correct {read}; stream taken (bind, bind after, read): {stream:?}; heap lost {heap_lost} bytes; PCI window bytes {window} -> {window_after}"
         ),
     );
 }
@@ -2080,6 +2893,8 @@ fn block_class_test(r: &mut Results, capacity: u64) {
     let beyond = disk.read(capacity, &mut sector);
     let partial = disk.read(0, &mut sector[..100]);
 
+    // Read now: after the unbind this handle belongs to a removed disk.
+    let size = disk.capacity();
     let unbound = crate::block::unbind();
     let after_unbind = crate::disks::count();
     let gone = crate::disks::get(id).is_none();
@@ -2098,7 +2913,7 @@ fn block_class_test(r: &mut Results, capacity: u64) {
         listed >= 1
             && read.is_ok()
             && pattern
-            && disk.capacity() == capacity
+            && size == capacity
             && beyond == Err(Error::OutOfRange)
             && partial == Err(Error::NotWholeSectors)
             && unbound.is_ok()
@@ -2128,6 +2943,335 @@ fn display_test(r: &mut Results, w: u32, h: u32) {
         first_frame > 0 && filled.is_ok() && pixel == Some(PROBE),
         format_args!(
             "{w}x{h}, first frame at {first_frame} us; 8x8 fill+flush {filled:?} in {us} us, pixel {pixel:x?}"
+        ),
+    );
+}
+
+/// Whether the active display takes a fill and reads it back.
+fn draws() -> bool {
+    const PROBE: u32 = 0x0065_4321;
+    let Some((_, h)) = crate::display::size() else {
+        return false;
+    };
+    let rect = crate::display::Rect::new(0, h - 8, 8, 8);
+    crate::display::fill(rect, PROBE).is_ok() && crate::display::pixel(7, h - 1) == Some(PROBE)
+}
+
+/// [`crate::devices::unbind`] of every one of `paths`.
+fn unbind_all(paths: &[alloc::string::String]) -> Lifecycle {
+    paths.iter().try_for_each(|p| crate::devices::unbind(p))
+}
+
+/// [`crate::devices::bind`] of every one of `paths`, in order.
+fn bind_all(paths: &[alloc::string::String]) -> Lifecycle {
+    paths.iter().try_for_each(|p| crate::devices::bind(p))
+}
+
+/// Two GPUs are two displays: removing the active one leaves the other active, and binding it
+/// again adds it at the end.
+fn multi_display_test(r: &mut Results) {
+    let paths = crate::display::paths();
+    let [first, second] = paths.as_slice() else {
+        r.skip("virtio-gpu-multi", "not two displays");
+        return;
+    };
+    let unbound = crate::devices::unbind(first);
+    let left = crate::display::paths();
+    let survivor_draws = draws();
+    let rebound = crate::devices::bind(first);
+    let after = crate::display::paths();
+    let still_draws = draws();
+    r.check(
+        "virtio-gpu-multi",
+        unbound.is_ok()
+            && left == core::slice::from_ref(second)
+            && survivor_draws
+            && rebound.is_ok()
+            && after == [second.clone(), first.clone()]
+            && still_draws,
+        format_args!(
+            "{first} and {second}; unbind the first {unbound:?}: active {left:?}, draws {survivor_draws}; bind {rebound:?}: {after:?}, draws {still_draws}"
+        ),
+    );
+}
+
+/// What [`rebind_cycles`] saw.
+struct RebindCycles {
+    result: Lifecycle,
+    /// Cycles after which the device worked.
+    good: usize,
+    heap_lost: i64,
+    frames_lost: i64,
+    tables_grown: i64,
+    window: (u64, u64),
+}
+
+const REBIND_CYCLES: usize = 4;
+
+/// Removes and binds again the first of `paths()`, [`REBIND_CYCLES`] times, and compares what
+/// is free after the last cycle with what was after the first.
+fn rebind_cycles(
+    paths: fn() -> Vec<alloc::string::String>,
+    works: impl Fn() -> bool,
+) -> RebindCycles {
+    let window = crate::pci::window_used();
+    let mut result = Ok(());
+    let mut good = 0;
+    let mut heap = [0; REBIND_CYCLES];
+    let mut frames = [0; REBIND_CYCLES];
+    let mut tables = [0; REBIND_CYCLES];
+    for ((free, free_frames), used_tables) in heap.iter_mut().zip(&mut frames).zip(&mut tables) {
+        if let Some(path) = paths().first() {
+            result = result.and_then(|()| crate::devices::unbind(path));
+            result = result.and_then(|()| crate::devices::bind(path));
+        }
+        good += usize::from(works());
+        *free = kcore::mm::heap_stats().0;
+        *free_frames = kcore::mm::frame_stats().0;
+        *used_tables = crate::iommu::stats().map_or(0, |s| s.tables);
+    }
+    const LAST: usize = REBIND_CYCLES - 1;
+    RebindCycles {
+        result,
+        good,
+        heap_lost: heap[0] as i64 - heap[LAST] as i64,
+        frames_lost: frames[0] as i64 - frames[LAST] as i64,
+        tables_grown: tables[LAST] as i64 - tables[0] as i64,
+        window: (window, crate::pci::window_used()),
+    }
+}
+
+/// Removing a display's driver gives back everything it took (D2.7).
+fn display_rebind_test(r: &mut Results) {
+    let displays = crate::display::count();
+    let RebindCycles {
+        result,
+        good: drawn,
+        heap_lost,
+        frames_lost,
+        tables_grown,
+        window: (window, window_after),
+    } = rebind_cycles(crate::display::paths, draws);
+    r.check(
+        "display-rebind",
+        result.is_ok()
+            && drawn == REBIND_CYCLES
+            && heap_lost == 0
+            && frames_lost == tables_grown
+            && window_after == window
+            && crate::display::count() == displays,
+        format_args!(
+            "{REBIND_CYCLES} unbind/bind cycles {result:?}, {drawn} fills read back; heap lost {heap_lost} bytes, frames lost {frames_lost}, page-table frames added {tables_grown}; PCI window bytes {window} -> {window_after}; {} of {displays} displays",
+            crate::display::count()
+        ),
+    );
+}
+
+static FILL_GOOD: AtomicUsize = AtomicUsize::new(0);
+static FILL_NO_DISPLAY: AtomicUsize = AtomicUsize::new(0);
+static FILL_BAD: AtomicUsize = AtomicUsize::new(0);
+
+/// Fills until told to stop.
+fn busy_filler(_: usize) {
+    while !BUSY_STOP.load(Ordering::Acquire) {
+        let rect = crate::display::Rect::new(0, 0, 8, 8);
+        let count = match crate::display::fill(rect, 0x0012_3456) {
+            Ok(()) => &FILL_GOOD,
+            Err(crate::display::DisplayError::NoDisplay) => &FILL_NO_DISPLAY,
+            Err(_) => &FILL_BAD,
+        };
+        count.fetch_add(1, Ordering::Relaxed);
+        sched::yield_now();
+    }
+}
+
+/// Every display is removed and bound again while other CPUs draw (D2.7): no removal or
+/// binding fails, and every fill succeeds or says there is no display.
+fn display_unbind_busy_test(r: &mut Results) {
+    const CYCLES: usize = 16;
+    const FILLERS: usize = 3;
+
+    let paths = crate::display::paths();
+    BUSY_STOP.store(false, Ordering::Release);
+    let fillers = on_other_cpus(FILLERS, "display-busy", busy_filler);
+    let filling = wait_until(3000, || FILL_GOOD.load(Ordering::Relaxed) >= FILLERS);
+    let good = FILL_GOOD.load(Ordering::Relaxed);
+    let none = FILL_NO_DISPLAY.load(Ordering::Relaxed);
+    let mut result = Ok(());
+    let mut cycles = 0;
+    while cycles < CYCLES && result.is_ok() {
+        result = unbind_all(&paths).and_then(|()| bind_all(&paths));
+        cycles += usize::from(result.is_ok());
+    }
+    let good = FILL_GOOD.load(Ordering::Relaxed) - good;
+    let none = FILL_NO_DISPLAY.load(Ordering::Relaxed) - none;
+    BUSY_STOP.store(true, Ordering::Release);
+    let joined = wait_until(10_000, || gone(&fillers)) && stacks_released();
+    let bad = FILL_BAD.load(Ordering::Relaxed);
+    r.check(
+        "display-unbind-busy",
+        fillers.len() == FILLERS
+            && filling
+            && joined
+            && result.is_ok()
+            && good > 0
+            && none > 0
+            && bad == 0,
+        format_args!(
+            "{cycles} of {CYCLES} unbind/bind cycles {result:?} under {} fillers; fills during them: {good} ok; {none} no display, {bad} failed; fillers joined {joined}",
+            fillers.len()
+        ),
+    );
+}
+
+/// A display whose framebuffer a process has mapped cannot be removed; once the process has
+/// ended it can, and nothing can be claimed until it is bound again.
+fn display_unbind_mapped_test(r: &mut Results) {
+    use crate::devices::LifecycleError;
+    use crate::display::DisplayError;
+    /// A process id no process has.
+    const NOBODY: u64 = u64::MAX - 1;
+    if !sched::is_running() {
+        r.skip("display-unbind-mapped", "scheduler not running");
+        return;
+    }
+    let cpu = usize::from(crate::smp::cpus().len() > 1);
+    let paths = crate::display::paths();
+    let Some(path) = paths.first() else {
+        r.check("display-unbind-mapped", false, format_args!("no display"));
+        return;
+    };
+    let owner = process::spawn("compositor", process::INIT_ELF, cpu, FB_HOLD, 0).ok();
+    let owned = owner.is_some()
+        && wait_until(2000, || process::framebuffer_owner().is_some())
+        && process::framebuffer_owner() == owner;
+    let refused = crate::devices::unbind(path);
+    let hold = owner.and_then(|p| process::wait(p, 5000));
+    let marker = crate::display::pixel(3, 2);
+    let unbound = unbind_all(&crate::display::paths());
+    let size = crate::display::size();
+    let claimed = crate::display::claim(NOBODY).map(|_| ());
+    crate::display::release(NOBODY);
+    let bound = bind_all(&paths);
+    let again = run_user("compositor2", cpu, FB_HOLD, 0);
+    r.check(
+        "display-unbind-mapped",
+        owned
+            && refused
+                == Err(LifecycleError::Refused(
+                    "its framebuffer is mapped by a process",
+                ))
+            && hold == Some(Status::Exited(0))
+            && marker == Some(FB_MARKER)
+            && unbound.is_ok()
+            && size.is_none()
+            && claimed == Err(DisplayError::NoDisplay)
+            && bound.is_ok()
+            && again == Some(Status::Exited(0)),
+        format_args!(
+            "owner holds the framebuffer {owned}; unbind {refused:?}; owner {hold:?}, its pixel {marker:x?}; then unbind {unbound:?}, size {size:?}, claim {claimed:?}; bind {bound:?}, next owner {again:?}"
+        ),
+    );
+}
+
+/// What [`refused_removal`] saw.
+struct RefusedRemoval {
+    ok: bool,
+    released: Result<(), crate::interrupts::IrqError>,
+    refused: Lifecycle,
+    listed: bool,
+    attached: Result<(), devgraph::ProbeError>,
+    worked: bool,
+    cycle: Lifecycle,
+    after: bool,
+}
+
+/// Unbinds `path`, the device of `parts`, when its line cannot be released, then puts the
+/// handler back and removes and binds it for real.
+fn refused_removal(
+    parts: crate::virtio::Parts,
+    path: &str,
+    listed: impl Fn() -> bool,
+    works: impl Fn() -> bool,
+) -> RefusedRemoval {
+    use crate::devices::LifecycleError;
+    let crate::virtio::Parts { line, handler, .. } = parts;
+    // With the line released already, the device's own release fails.
+    let released = line.release();
+    let refused = crate::devices::unbind(path);
+    let listed = listed();
+    let attached = line.attach(handler);
+    let worked = works();
+    let cycle = crate::devices::unbind(path).and_then(|()| crate::devices::bind(path));
+    let after = works();
+    RefusedRemoval {
+        ok: released.is_ok()
+            && refused == Err(LifecycleError::Refused("no handler on this interrupt line"))
+            && listed
+            && attached.is_ok()
+            && worked
+            && cycle.is_ok()
+            && after,
+        released,
+        refused,
+        listed,
+        attached,
+        worked,
+        cycle,
+        after,
+    }
+}
+
+/// A removal that cannot release the interrupt line is refused and leaves the display working.
+fn display_unbind_refused_test(r: &mut Results) {
+    let paths = crate::display::paths();
+    let (Some(path), Some(parts)) = (paths.first(), crate::display::active_parts()) else {
+        r.check("display-unbind-refused", false, format_args!("no display"));
+        return;
+    };
+    let RefusedRemoval {
+        ok,
+        released,
+        refused,
+        listed,
+        attached,
+        worked: drawn,
+        cycle,
+        after,
+    } = refused_removal(parts, path, || crate::display::paths() == paths, draws);
+    r.check(
+        "display-unbind-refused",
+        ok,
+        format_args!(
+            "line released {released:?}; unbind {refused:?}; still listed {listed}; reattached {attached:?}, draws {drawn}; then unbind/bind {cycle:?}, draws {after}"
+        ),
+    );
+}
+
+/// [`failed_probes`] on a display.
+fn display_probe_undo_test(r: &mut Results) {
+    let paths = crate::display::paths();
+    let (Some(path), Some(parts)) = (paths.first(), crate::display::active_parts()) else {
+        r.check("display-probe-undo", false, format_args!("no display"));
+        return;
+    };
+    let FailedProbes {
+        ok,
+        line: (busy, bound, drawn),
+        stream,
+        heap_lost,
+        window: (window, window_after),
+    } = failed_probes(
+        parts,
+        || crate::devices::unbind(path),
+        || crate::devices::bind(path),
+        || crate::display::count() == paths.len() && draws(),
+    );
+    r.check(
+        "display-probe-undo",
+        ok && heap_lost == 0 && window_after == window,
+        format_args!(
+            "line taken: bind {busy:?}, then {bound:?}, draws {drawn}; stream taken (bind, bind after, draws): {stream:?}; heap lost {heap_lost} bytes; PCI window bytes {window} -> {window_after}"
         ),
     );
 }
