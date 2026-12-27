@@ -1456,7 +1456,10 @@ fn iommu_tests(r: &mut Results) {
     // A buffer mapped in the disk's own domain: the device reads into it directly.
     let own = crate::block::allocator().alloc(SECTOR_SIZE);
     let (result, back) = match own {
-        Some(buf) => crate::block::read_into(3, buf),
+        Some(buf) => {
+            let (result, back) = crate::block::read_into(3, buf);
+            (result.map_err(|e| e.as_str()), back)
+        }
         None => (Err("out of memory"), None),
     };
     let mut data = [0u8; SECTOR_SIZE];

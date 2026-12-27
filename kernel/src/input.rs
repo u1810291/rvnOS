@@ -52,16 +52,50 @@ static QUEUE: IrqCell<Queue> = IrqCell::new(Queue {
 /// frame (0 = none).
 static PENDING_PRESS: AtomicU64 = AtomicU64::new(0);
 
-pub fn bind(dev: &'static Device) -> Result<(), &'static str> {
+/// Why the input service could not bind its device. Contained: the device stays unbound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindError {
+    AlreadyBound,
+    /// No memory for the event queue.
+    NoMemory,
+    Device(crate::virtio::DeviceError),
+    Driver(virtio_input::Error),
+}
+
+impl BindError {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::AlreadyBound => "only one input device is supported",
+            Self::NoMemory => "no memory for the input event queue",
+            Self::Device(e) => e.as_str(),
+            Self::Driver(e) => e.as_str(),
+        }
+    }
+}
+
+impl core::fmt::Display for BindError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl From<crate::virtio::DeviceError> for BindError {
+    fn from(e: crate::virtio::DeviceError) -> Self {
+        Self::Device(e)
+    }
+}
+
+pub fn bind(dev: &'static Device) -> Result<(), BindError> {
     if DEV.get().is_some() {
-        return Err("only one input device is supported");
+        return Err(BindError::AlreadyBound);
     }
     DEV.set(dev);
     let dma = dev.dma()?;
     dev.set_bus_master(true);
     let input = dev
         .transport()
-        .and_then(|t| Input::new(t, &dma).map_err(|e| e.as_str()));
+        .map_err(BindError::from)
+        .and_then(|t| Input::new(t, &dma).map_err(BindError::Driver));
     let input = match input {
         Ok(input) => input,
         Err(e) => {
@@ -87,7 +121,7 @@ pub fn bind(dev: &'static Device) -> Result<(), &'static str> {
         .is_err()
     {
         dev.set_bus_master(false);
-        return Err("no memory for the input event queue");
+        return Err(BindError::NoMemory);
     }
     DEVICE.with(|d| *d = Some(input));
     dev.register_irq(on_irq)?;
