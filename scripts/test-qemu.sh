@@ -321,8 +321,9 @@ else
     scripts/qemu.sh --smp 2 --append "crashtest=allocfail allocfail=$n poweroff" --timeout 30 </dev/null >"$log" 2>&1 || status=$?
     if [[ $status -eq 0 ]] && [[ $(grep -c "KERNEL PANIC" "$log") -eq 1 ]] && grep -q "memory allocation of [0-9]* bytes failed" "$log" && grep -q "end of panic report" "$log"; then
       :
-    elif [[ $n -ge $count && $status -eq 0 ]] && ! grep -q "KERNEL PANIC" "$log" && grep -q "failure injected false, workload ok true" "$log"; then
-      :  # the workload made fewer allocations this time (the count varies by one): nothing to fail
+    elif [[ $status -eq 0 ]] && ! grep -q "KERNEL PANIC" "$log" && grep -q "failure injected false, workload ok true" "$log" \
+         && [[ $(grep -o "nth=$n: [0-9]* allocations" "$log" | grep -o "[0-9]* allocations" | grep -o "[0-9]*" | tail -1) -lt $n ]]; then
+      :  # this run made fewer than n allocations (the count varies from boot to boot): nothing to fail
     else
       bad="$bad $n"
     fi
