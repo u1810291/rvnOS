@@ -93,7 +93,7 @@ pub fn bind(dev: &'static Device) -> Result<(), BlockError> {
         return Err(BlockError::AlreadyBound);
     }
     DEV.set(dev);
-    dev.register_irq(on_irq)?;
+    dev.register_irq(move || on_irq(dev))?;
     attach(dev)
 }
 
@@ -136,10 +136,9 @@ fn attach(dev: &'static Device) -> Result<(), BlockError> {
     Ok(())
 }
 
-fn on_irq() {
-    if let Some(dev) = DEV.get() {
-        dev.ack_interrupt();
-    }
+/// The handler owns its device (D2.2), so it needs no lookup of which disk interrupted.
+fn on_irq(dev: &Device) {
+    dev.ack_interrupt();
     WAITER.wake();
 }
 

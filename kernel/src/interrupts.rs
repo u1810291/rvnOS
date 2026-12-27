@@ -15,6 +15,9 @@ use kcore::smp::MAX_CPUS;
 use kcore::sync::{BootCell, IrqCell, SpinLock};
 use mmio::{MmioRegion, MmioView};
 
+use alloc::boxed::Box;
+use irqtable::IrqHandler;
+
 use crate::devices::Probe;
 
 /// Adapter from the driver's trait to kcore's system-register accessors.
@@ -59,8 +62,8 @@ static FRAMES: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(usize::MAX) }
 static LOCAL: IrqCell<[Option<Trigger>; 32]> = IrqCell::new([None; 32]);
 
 const MAX_INTID: usize = gic_v3::FIRST_SPECIAL_INTID as usize;
-type HandlerTable = [Option<fn()>; MAX_INTID];
-static HANDLERS: IrqCell<HandlerTable> = IrqCell::new([None; MAX_INTID]);
+/// Handlers carry their own device instance (a `fn()` or a closure), see `irqtable`.
+static HANDLERS: IrqCell<irqtable::Table<MAX_INTID>> = IrqCell::new(irqtable::Table::new());
 static UNHANDLED: IrqCell<u64> = IrqCell::new(0);
 
 fn gic_error(e: gic_v3::Error) -> ProbeError {
@@ -194,7 +197,11 @@ pub fn init_secondary() -> Result<(), IrqError> {
 }
 
 /// Decodes interrupt `index` of `node` and installs `handler` for it. Returns the INTID.
-pub fn register_irq(node: Node<'static>, index: usize, handler: fn()) -> Result<u32, ProbeError> {
+pub fn register_irq(
+    node: Node<'static>,
+    index: usize,
+    handler: impl IrqHandler + 'static,
+) -> Result<u32, ProbeError> {
     let gic = GIC
         .get()
         .ok_or(ProbeError::Failed("interrupt controller not ready"))?;
@@ -217,14 +224,14 @@ pub fn register_irq(node: Node<'static>, index: usize, handler: fn()) -> Result<
 pub fn register_exclusive(
     parent: Node<'static>,
     spec: &[u32],
-    handler: fn(),
+    handler: impl IrqHandler + 'static,
 ) -> Result<u32, IrqError> {
     let gic = GIC.get().ok_or(IrqError::NotReady)?;
     if parent.prop_u32("phandle") != Some(gic.phandle) || spec.len() != gic.cells {
         return Err(IrqError::WrongParent);
     }
     let (intid, trigger) = gic_v3::decode_specifier(spec).ok_or(IrqError::BadSpecifier)?;
-    if HANDLERS.with(|h| h.get(intid as usize).is_some_and(|h| h.is_some())) {
+    if HANDLERS.with(|h| h.is_set(intid as usize)) {
         return Err(IrqError::InUse);
     }
     register(intid, trigger, handler)?;
@@ -233,13 +240,19 @@ pub fn register_exclusive(
 
 /// Installs `handler` for `intid` and enables it: SGIs/PPIs on this CPU (and, through
 /// `LOCAL`, on every secondary started later), SPIs routed to this CPU.
-pub fn register(intid: u32, trigger: Trigger, handler: fn()) -> Result<(), IrqError> {
+pub fn register(
+    intid: u32,
+    trigger: Trigger,
+    handler: impl IrqHandler + 'static,
+) -> Result<(), IrqError> {
     let gic = GIC.get().ok_or(IrqError::NotInitialised)?;
     let slot = intid as usize;
     if slot >= MAX_INTID {
         return Err(IrqError::OutOfRange);
     }
-    HANDLERS.with(|h| h[slot] = Some(handler));
+    // A registered handler lives as long as its line can fire; there is no unregister yet.
+    let handler: irqtable::Handler = Box::leak(Box::new(handler));
+    HANDLERS.with(|h| h.install(slot, handler).map_err(|_| IrqError::OutOfRange))?;
     let result = if intid < 32 {
         let redist = local_frame(gic).ok_or(IrqError::NoRedistributorForCpu)?;
         LOCAL.with(|l| l[slot] = Some(trigger));
@@ -275,8 +288,8 @@ fn dispatch(_frame: &mut TrapFrame) {
         }
         crate::trace::event(crate::trace::Event::Irq, u64::from(intid), 0);
         // Copy the handler out so it may itself use HANDLERS (e.g. register another IRQ).
-        match HANDLERS.with(|h| h[intid as usize]) {
-            Some(handler) => handler(),
+        match HANDLERS.with(|h| h.get(intid as usize)) {
+            Some(handler) => handler.handle(),
             None => UNHANDLED.with(|n| *n += 1),
         }
         cpu.end_of_interrupt(intid);

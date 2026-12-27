@@ -15,10 +15,13 @@ Status key: done, in progress, planned. Each step is one branch from `main`, wit
   by removing `forbid(unsafe_code)` from `pl031` and seeing the test fail).
 - Does not change kernel behaviour, so no QEMU change is expected.
 
-## D2: kernel-side driver API (planned)
+## D2: kernel-side driver API (in progress)
 
-- A `Driver` trait with per-instance state, `probe`, `remove`/`shutdown`, and an interrupt
-  handler that receives its instance (replaces `fn()` plus statics).
+- Done: D2.1 block class and registry (`crates/blockdev`); D2.2 interrupt handlers that carry
+  their device instance (`crates/irqtable`; the disk driver uses it).
+- Still to do: a `Driver` trait with per-instance state, `probe`, `remove`/`shutdown`
+  (D2.2 covers the interrupt handler only; `unregister` of a handler is not built, so handlers
+  are leaked for the life of the boot).
 - Device classes behind traits: block, character, network, input, display. Existing virtio
   drivers move onto them.
 - Consumer APIs a Pixel driver needs: clock, reset, power domain, regulator, GPIO, pinctrl.

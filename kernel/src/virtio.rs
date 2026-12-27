@@ -228,7 +228,10 @@ impl Device {
     }
 
     /// Installs the interrupt handler.
-    pub fn register_irq(&self, handler: fn()) -> Result<(), DeviceError> {
+    pub fn register_irq(
+        &self,
+        handler: impl irqtable::IrqHandler + 'static,
+    ) -> Result<(), DeviceError> {
         match &self.irq {
             Irq::Node(node) => crate::interrupts::register_irq(*node, 0, handler)
                 .map(|_| ())

@@ -1,7 +1,7 @@
 # Writing a driver
 
-This describes the model that exists today (D1). D2 will replace statics with per-instance
-state; the recipe below will change then.
+This describes the model that exists today (D1, plus D2.1 and D2.2). The rest of D2 (a `Driver`
+trait with `probe`/`remove`) will change the recipe below.
 
 ## Rules
 
@@ -49,5 +49,6 @@ state; the recipe below will change then.
 
 ## Limits today
 
-One instance per driver (state is a static); interrupt handlers are plain functions; no
+One instance per driver (state is a static); interrupt handlers may carry their device
+(`irqtable::IrqHandler`, D2.2) but are never unregistered; no
 remove, suspend or resume; no clock, reset or regulator consumer API. See INVESTIGATION.md.

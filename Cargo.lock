@@ -51,6 +51,10 @@ name = "hal"
 version = "0.1.0"
 
 [[package]]
+name = "irqtable"
+version = "0.1.0"
+
+[[package]]
 name = "kcore"
 version = "0.1.0"
 dependencies = [
@@ -69,6 +73,7 @@ dependencies = [
  "fdt",
  "gic-v3",
  "hal",
+ "irqtable",
  "kcore",
  "mm",
  "mmio",

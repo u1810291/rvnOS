@@ -11,6 +11,7 @@ members = [
     "crates/mm",
     "crates/devgraph",
     "crates/blockdev",
+    "crates/irqtable",
     "crates/sched",
     "crates/elf",
     "crates/benchcore",
@@ -67,6 +68,7 @@ hal = { path = "crates/hal" }
 mm = { path = "crates/mm" }
 devgraph = { path = "crates/devgraph" }
 blockdev = { path = "crates/blockdev" }
+irqtable = { path = "crates/irqtable" }
 sched = { path = "crates/sched" }
 elf = { path = "crates/elf" }
 kcore = { path = "crates/kcore" }
