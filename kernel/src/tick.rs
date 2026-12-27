@@ -83,6 +83,7 @@ fn on_tick() {
     let period = period();
     let cpu = kcore::cpu::id();
     let now = kcore::timer::counter();
+    crate::watchdog::on_tick(cpu, now);
     let tick_due = STATE[cpu].with(|s| {
         if now < s.deadline {
             return false; // woken early for a sleeper

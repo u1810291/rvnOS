@@ -106,6 +106,7 @@ pub fn run(fdt: &Fdt, info: Option<&BootInfo>, slow: bool) -> bool {
     heap_test(&mut r);
     smp_tests(&mut r);
     sched_tests(&mut r, slow);
+    watchdog_tests(&mut r);
     user_tests(&mut r);
     device_tests(&mut r);
 
@@ -442,6 +443,34 @@ fn on_all_cpus(f: fn() -> u64, timeout_ms: u64) -> Option<u64> {
         total += crate::smp::wait(cpu, ticket, timeout_ms)?;
     }
     Some(total)
+}
+
+/// The soft watchdog (F4): armed, and every online CPU's heartbeat advances. Prints what the run
+/// measured, which is what the limit is chosen from (docs/kernel/WATCHDOG.md).
+fn watchdog_tests(r: &mut Results) {
+    let n = crate::smp::cpus().len().clamp(1, kcore::smp::MAX_CPUS);
+    if crate::watchdog::is_armed() {
+        let before: Vec<u64> = (0..n).map(crate::watchdog::last_beat).collect();
+        sched::sleep_ms(50); // five ticks
+        let stuck: Vec<usize> = (0..n)
+            .filter(|&c| kcore::smp::is_online(c) && crate::watchdog::last_beat(c) <= before[c])
+            .collect();
+        r.check(
+            "watchdog-heartbeat",
+            stuck.is_empty(),
+            format_args!(
+                "limit {} ms, {n} CPUs, CPUs whose heartbeat did not advance: {stuck:?}",
+                crate::watchdog::limit_ms()
+            ),
+        );
+    } else {
+        r.skip("watchdog", "off");
+    }
+    let (gaps, wait) = crate::watchdog::measured();
+    kprintln!(
+        "watchdog: longest gap between timer interrupts so far, per CPU (us): {:?}; longest lock wait {wait} us",
+        &gaps[..n]
+    );
 }
 
 fn smp_tests(r: &mut Results) {
