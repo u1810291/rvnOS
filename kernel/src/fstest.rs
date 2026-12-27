@@ -3,6 +3,8 @@
 //! Apart from the self-test, which writes to every disk, these need an ext2 disk and write
 //! nothing. Output lines `TEST <name>: PASS|FAIL`.
 
+mod exec;
+
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -65,6 +67,7 @@ pub fn run() -> bool {
     wait_rows(&mut r, other);
     tpidr(&mut r, other);
     icache(&mut r, other);
+    exec::rows(&mut r, other, third);
     unbind(&mut r, other); // last: the mount is dead afterwards
     kprintln!("fstest: {}/{} passed", r.passed, r.total);
     r.passed == r.total

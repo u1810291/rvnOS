@@ -91,10 +91,12 @@ scheduler lock held; the cost grows with the thread count).
 
 Boot argument `fstest` with `root=0` on a copy of an image made by `scripts/make-root-image.sh`
 (the files of the ext2 test images, the user programs and some that must be refused)
-(`kernel/src/fstest.rs`); it ends with `FSTEST: PASS` or `FAIL`. Rows: `fs-read`, `fs-errors`,
+(`kernel/src/fstest.rs`, `kernel/src/fstest/exec.rs`); it ends with `FSTEST: PASS` or `FAIL`. Rows: `fs-read`, `fs-errors`,
 `fs-concurrent`, `fs-close-on-exit`, `spawn-path`, `spawn-errors`, `spawn-from-user`,
 `spawn-leak`, `wait-status`, `wait-sleep`, `wait-errors`, `wait-kill`, `orphans`, `spawn-storm`,
-`wait-race`, `tpidr`, `icache` (cannot fail under TCG), `fs-unbind`. The rules of the process
+`wait-race`, `tpidr`, `icache` (cannot fail under TCG), `exec-basic`, `exec-state`, `exec-files`,
+`exec-errors`, `exec-chain`, `exec-kill`, `exec-threads-of-others`, `exec-framebuffer` (`SKIP`
+without a display), `fs-unbind`. The rules of the process
 table are host tests in `crates/proctable`, with a fixed-seed model test. `scripts/test-qemu.sh` adds
 `files and programs from disk` on three transports and, on Apple Silicon, under HVF; `init` from
 `/sbin/init`; the embedded `init` on a disk without it; a `root=` disk that is not ext2; and

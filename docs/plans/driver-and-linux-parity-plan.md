@@ -116,7 +116,7 @@ path returns an errno; unbinding a mounted disk gives I/O errors, not a crash.
 | P2.1 | `spawn(path, args)` loads an ELF through the VFS; arguments on the user stack; process names are stored inline (`proc::Name`). Done. |
 | P2.2 | `wait` and exit status for a parent, and removal of finished processes from the table. Done. |
 | P2.3 | `init` starts from `/sbin/init`; the embedded copy stays as the fallback. Done. |
-| P2.4 | `exec`: replaces the address space of the caller. A failure leaves the caller running. |
+| P2.4 | `exec`: replaces the address space of the caller. A failure leaves the caller running. Done. |
 | P2.5 | `fork`: copies the address space on write. Needs reference-counted user frames and a write-fault path in `kcore::mm`. Open files are shared with the child. |
 
 Acceptance: `init` from disk starts a second program and gets its exit status; 1000 rounds of fork,

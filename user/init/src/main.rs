@@ -567,7 +567,7 @@ fn sys_sweep(pid: u64) -> i64 {
     // argument set, the special numbers (powers of two and their predecessors, the probe
     // number that must stay refused, the top of the range) with all of them.
     let small = [0, 1, u64::MAX, dots];
-    for nr in 19..=255u64 {
+    for nr in 20..=255u64 {
         for &a0 in &small {
             for &a1 in &small {
                 for &a2 in &small {
@@ -620,8 +620,8 @@ fn sys_sweep(pid: u64) -> i64 {
         }
     }
 
-    // spawn: no argument here is an absolute path, so nothing starts. The call's fourth
-    // argument is one of raw_call's patterns, a length far too large, so also try real ones.
+    // spawn and exec: no argument here is an absolute path, so nothing starts or replaces this
+    // program. Their fourth is one of raw_call's patterns, a length far too large, so also try real ones.
     for &a0 in &args {
         for &a1 in &args {
             for &a2 in &args {
@@ -631,15 +631,17 @@ fn sys_sweep(pid: u64) -> i64 {
                         sys::ENOENT | sys::ENAMETOOLONG | EFAULT | EINVAL | sys::E2BIG
                     )
                 };
-                s.call(sys::SPAWN, [a0, a1, a2], ok);
-                for a3 in [0, 1, dots, u64::MAX] {
-                    s.calls += 1;
-                    let r = sys::spawn_raw(a0, a1, a2, a3);
-                    if !ok(r) {
-                        s.failures += 1;
-                        println!(
-                            "[pid {pid}] sys-sweep FAIL: spawn({a0:#x}, {a1:#x}, {a2:#x}, {a3:#x}) -> {r}"
-                        );
+                for nr in [sys::SPAWN, sys::EXEC] {
+                    s.call(nr, [a0, a1, a2], ok);
+                    for a3 in [0, 1, dots, u64::MAX] {
+                        s.calls += 1;
+                        let r = sys::syscall4(nr, a0, a1, a2, a3);
+                        if !ok(r) {
+                            s.failures += 1;
+                            println!(
+                                "[pid {pid}] sys-sweep FAIL: nr {nr} ({a0:#x}, {a1:#x}, {a2:#x}, {a3:#x}) -> {r}"
+                            );
+                        }
                     }
                 }
             }

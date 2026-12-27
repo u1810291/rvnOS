@@ -9,6 +9,9 @@
 //! other register zero. It comes from bytes the kernel holds ([`spawn`]) or from a file
 //! ([`spawn_path`], the `spawn` call).
 //!
+//! `exec` replaces the program of a running process: the new address space is built completely
+//! first, so a failure leaves the caller as it was.
+//!
 //! A process is a child of the process that spawned it, or of the kernel. A parent takes its
 //! child's status with `wait`; the kernel's own callers with [`reap`] (`crates/proctable`).
 //!
@@ -99,6 +102,10 @@ pub mod sys {
     /// killed process. `flags` 0 sleeps until a child finishes; [`WNOHANG`] returns 0 instead.
     pub const WAIT: u64 = 18;
     pub const WNOHANG: u64 = 1;
+    /// exec(path, len, args, args_len): replaces the caller's program with the one at `path`,
+    /// arguments and errnos as for [`SPAWN`]. Returns only on failure. Open files, the pid,
+    /// the parent and the children stay.
+    pub const EXEC: u64 = 19;
     /// pan_probe(addr): self-test only (refused unless the self-test enabled it). Makes the
     /// kernel read `addr` with an ordinary load; returns 1 if that faulted (PAN working), 0
     /// if it succeeded.
@@ -334,6 +341,11 @@ fn admit() -> Result<(), SpawnError> {
     if PROCS.with(|p| p.is_full()) {
         return Err(SpawnError::TooManyProcesses);
     }
+    heap_reserve()
+}
+
+/// The heap a new address space and thread take without a way to be refused is still there.
+fn heap_reserve() -> Result<(), SpawnError> {
     let (free, total) = kcore::mm::heap_stats();
     if free < total / HEAP_RESERVE_FRACTION {
         return Err(SpawnError::NoMemory);
@@ -596,6 +608,11 @@ fn syscall(frame: &mut TrapFrame) {
         sys::FSTAT => crate::files::fstat(a0, a1),
         sys::GETDENTS => crate::files::getdents(a0, a1, a2),
         sys::SPAWN => sys_spawn(a0, a1, a2, a3).unwrap_or_else(|errno| errno),
+        // On success the frame already holds the new program's registers: no result goes in it.
+        sys::EXEC => match sys_exec(frame) {
+            Ok(()) => return,
+            Err(errno) => errno,
+        },
         sys::WAIT => sys_wait(a0, a1, a2).unwrap_or_else(|errno| errno),
         sys::PAN_PROBE if PAN_PROBE_ENABLED.load(Ordering::Relaxed) => {
             i64::from(kcore::user::privileged_read_faults(a0))
@@ -605,9 +622,9 @@ fn syscall(frame: &mut TrapFrame) {
     frame.x[0] = result as u64;
 }
 
-/// The `spawn` call. The path's rules and errnos are those of `open`; the lengths are checked
-/// before either pointer is looked at.
-fn sys_spawn(path: u64, len: u64, args: u64, args_len: u64) -> Result<i64, i64> {
+/// The path and argument block of `spawn` and `exec`, copied in. The path's rules and errnos are
+/// those of `open`; the lengths are checked before either pointer is looked at.
+fn program_args(path: u64, len: u64, args: u64, args_len: u64) -> Result<(Vec<u8>, ArgBlock), i64> {
     if len == 0 {
         return Err(sys::ENOENT);
     }
@@ -624,14 +641,62 @@ fn sys_spawn(path: u64, len: u64, args: u64, args_len: u64) -> Result<i64, i64> 
         kcore::user::copy_from_user(&mut block, args).map_err(|_| sys::EFAULT)?;
     }
     let args = ArgBlock::parse(block).map_err(|e| SpawnError::from(e).errno())?;
-    let parent = current_pid().ok_or(sys::EINVAL)?;
-    // A system call runs with IRQs masked, and loading a large program takes long: the timer and
-    // the devices of this CPU are served meanwhile, as when a kernel thread loads one. No lock
-    // is held here. Masked again before the way back to EL0, which needs it.
+    Ok((name, args))
+}
+
+/// Runs `f`, which reads the disk and loads a program, with IRQs enabled: a system call runs with
+/// them masked, and loading a large program takes long, so the timer and the devices of this CPU
+/// are served meanwhile, as when a kernel thread loads one. No lock may be held. Masked again
+/// before the way back to EL0, which needs it.
+fn with_irqs<R>(f: impl FnOnce() -> R) -> R {
     kcore::irq::enable();
-    let result = spawn_child(Some(parent), &name, &args, next_cpu());
+    let result = f();
     kcore::irq::disable();
-    result.map(|pid| pid as i64).map_err(SpawnError::errno)
+    result
+}
+
+/// The `spawn` call.
+fn sys_spawn(path: u64, len: u64, args: u64, args_len: u64) -> Result<i64, i64> {
+    let (name, args) = program_args(path, len, args, args_len)?;
+    let parent = current_pid().ok_or(sys::EINVAL)?;
+    with_irqs(|| spawn_child(Some(parent), &name, &args, next_cpu()))
+        .map(|pid| pid as i64)
+        .map_err(SpawnError::errno)
+}
+
+/// The `exec` call. Everything that can fail happens first, with the caller's program untouched;
+/// then the process moves to the new one. No new process entry is made, so a full table does
+/// not matter; the old and the new address space both exist for a moment.
+fn sys_exec(frame: &mut TrapFrame) -> Result<(), i64> {
+    let (path, args) = program_args(frame.x[0], frame.x[1], frame.x[2], frame.x[3])?;
+    let pid = current_pid().ok_or(sys::EINVAL)?;
+    let (aspace, start) = with_irqs(|| {
+        heap_reserve()?;
+        // The file's buffer is freed at the end of this statement.
+        let loaded = load(&read_program(&path)?, &args)?;
+        Ok(loaded)
+    })
+    .map_err(SpawnError::errno)?;
+    if PROCS.with(|p| p.killed(pid)) {
+        return Err(sys::EINTR); // it ends on the way back to EL0
+    }
+    let old = kcore::thread::replace_address_space(aspace).map_err(|_| sys::EINVAL)?;
+    // Nothing below can fail. The old tables are out of use on this CPU; dropping them removes
+    // their translations and frees their frames.
+    drop(old);
+    // Only now is the old mapping of a framebuffer gone, so the display may be removed.
+    release_framebuffer(pid);
+    let name = Name::of_path(&path);
+    PROCS.with(|p| {
+        if let Some(proc_) = p.get_mut(pid) {
+            proc_.name = name;
+            proc_.start = start;
+        }
+    });
+    sched::set_current_name(name);
+    kcore::thread::reset_user_registers();
+    frame.start_user(start.entry, start.sp, start.argc, start.argv);
+    Ok(())
 }
 
 /// The `wait` call. It sleeps until a child it may take has finished or it is killed.
@@ -776,7 +841,7 @@ fn fb_map(va: u64) -> i64 {
     };
     let pages = fb.bytes.div_ceil(mm::PAGE_SIZE as usize);
     let mapped = kcore::thread::current()
-        .and_then(|t| t.address_space().cloned())
+        .and_then(|t| t.address_space())
         .is_some_and(|a| {
             a.map_shared(va, fb.phys, pages, Attributes::USER_DATA)
                 .is_ok()

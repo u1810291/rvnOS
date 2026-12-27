@@ -159,6 +159,17 @@ pub fn current() -> Option<Tid> {
     SCHED.with(|s| s.as_ref().and_then(|s| s.current(cpu)))
 }
 
+/// Renames the calling thread (`exec`: a thread is called after its program).
+pub fn set_current_name(name: Name) {
+    let Some(tid) = current() else { return };
+    // The entry exists: nothing is allocated.
+    NAMES.with(|n| {
+        if let Some(old) = n.get_mut(&tid) {
+            *old = name;
+        }
+    });
+}
+
 /// After making a thread runnable on this CPU from thread context: switch now if it should
 /// run before the caller (from IRQ context the switch happens at the end of dispatch).
 fn preempt_now_if_needed(cpu: usize) {

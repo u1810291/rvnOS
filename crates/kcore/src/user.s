@@ -2,14 +2,14 @@
 
 .section .text, "ax"
 
-// kcore_enter_user(entry, user_sp, arg0, arg1): never returns. Clears every general register
-// so no kernel value reaches EL0. SPSR 0 = EL0t, AArch64, interrupts unmasked.
+// kcore_enter_user(entry, user_sp, arg0, arg1, spsr): never returns. Clears every general
+// register so no kernel value reaches EL0. spsr is exception.rs SPSR_EL0T.
 .global kcore_enter_user
 kcore_enter_user:
     msr     daifset, #0xf
     msr     elr_el1, x0
     msr     sp_el0, x1
-    msr     spsr_el1, xzr
+    msr     spsr_el1, x4
     mov     x0, x2
     mov     x1, x3
     mov     x2, xzr

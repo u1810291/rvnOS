@@ -29,6 +29,7 @@ pub mod sys {
     pub const GETDENTS: u64 = 16;
     pub const SPAWN: u64 = 17;
     pub const WAIT: u64 = 18;
+    pub const EXEC: u64 = 19;
     pub const PAN_PROBE: u64 = 0x100;
 
     pub const ENOENT: i64 = -2;
@@ -242,6 +243,22 @@ pub mod sys {
     /// `spawn` with arbitrary addresses and lengths.
     pub fn spawn_raw(path: u64, len: u64, args: u64, args_len: u64) -> i64 {
         syscall4(SPAWN, path, len, args, args_len)
+    }
+
+    /// Replaces this program with the one at `path`; `args` as for [`spawn`]. Returns only on
+    /// failure, with the negative error.
+    pub fn exec(path: &str, args: &[u8]) -> i64 {
+        exec_raw(
+            path.as_ptr() as u64,
+            path.len() as u64,
+            args.as_ptr() as u64,
+            args.len() as u64,
+        )
+    }
+
+    /// `exec` with arbitrary addresses and lengths.
+    pub fn exec_raw(path: u64, len: u64, args: u64, args_len: u64) -> i64 {
+        syscall4(EXEC, path, len, args, args_len)
     }
 
     /// `wait`: any child.

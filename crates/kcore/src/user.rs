@@ -5,11 +5,11 @@
 //! unmapped one takes a translation fault; either way the exception handler resumes at the
 //! copy's fix-up and the caller gets an error instead of a kernel panic.
 
-use crate::exception::{EC_DABT_CURRENT, Esr, TrapFrame};
+use crate::exception::{EC_DABT_CURRENT, Esr, SPSR_EL0T, TrapFrame};
 use crate::mm::{USER_BASE, USER_TOP};
 
 unsafe extern "C" {
-    fn kcore_enter_user(entry: u64, sp: u64, arg0: u64, arg1: u64) -> !;
+    fn kcore_enter_user(entry: u64, sp: u64, arg0: u64, arg1: u64, spsr: u64) -> !;
     fn kcore_copy_from_user(dst: *mut u8, src: u64, len: usize) -> usize;
     fn kcore_copy_to_user(dst: u64, src: *const u8, len: usize) -> usize;
     fn kcore_probe_read(addr: u64) -> u64;
@@ -21,7 +21,7 @@ unsafe extern "C" {
 /// Safe: EL0 code can reach only what the current address space maps for EL0.
 pub fn enter_user(entry: u64, sp: u64, arg0: u64, arg1: u64) -> ! {
     // SAFETY: drops privilege; nothing of the kernel's state is exposed (registers cleared).
-    unsafe { kcore_enter_user(entry, sp, arg0, arg1) }
+    unsafe { kcore_enter_user(entry, sp, arg0, arg1, SPSR_EL0T) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,8 +1,8 @@
 # Programs from disk: spawn, wait, exec, fork (P2)
 
 Status: design for plan step P2 in
-[`driver-and-linux-parity-plan.md`](../plans/driver-and-linux-parity-plan.md). P2.1, P2.2 and P2.3
-implemented; `exec` and `fork` are not. Files are read through the layer of
+[`driver-and-linux-parity-plan.md`](../plans/driver-and-linux-parity-plan.md). P2.1 to P2.4
+implemented; `fork` is not. Files are read through the layer of
 [`filesystem.md`](filesystem.md).
 
 ## What was wrong before (fixed)
@@ -80,10 +80,25 @@ Any failure up to there leaves the caller running unchanged. Then, with nothing 
 1. The thread switches to the new address space (TTBR0, under masked interrupts).
 2. The old one is dropped: its TLB entries go before its frames and ASID are reused.
 3. A framebuffer the process owned is released. Only now, as the old mapping must be gone.
-4. The trap frame is replaced: entry, stack, argc, argv, all other registers zero; FP registers and
-   `TPIDR_EL0` zero.
+4. The process and thread take the new program's name; FP/SIMD registers, FPSR, FPCR and
+   `TPIDR_EL0` are zeroed.
+5. The trap frame is replaced: entry, stack, argc, argv, all other registers zero.
 
-Open files stay open, the pid and parent stay the same.
+Open files stay open with their offsets; the pid, parent and children stay the same.
+
+As implemented (`kernel/src/process.rs`, `crates/kcore/src/thread.rs`):
+
+- A thread's address space is behind a lock. Only the thread itself replaces it
+  (`replace_address_space`: reference and TTBR0_EL1, root and ASID in one write, then ISB, with
+  IRQs masked). Nothing on the CPU uses the old tables after that, and no other CPU runs them, as
+  a process has one thread; dropping them invalidates the old ASID on all CPUs before reuse.
+- The file is read and loaded with IRQs enabled. The caller keeps its old address space
+  meanwhile, so one more ASID and its frames are needed (`EAGAIN`, `ENOMEM`). No process entry is
+  made: a full table does not matter. The kernel heap reserve of `spawn` applies.
+- A process killed during the load does not switch: it ends on the way back to EL0.
+- Arguments and errnos are those of `spawn`.
+
+Difference from the design above: none in behaviour.
 
 ## fork
 
@@ -117,7 +132,7 @@ that name a CPU keep doing so. Threads stay pinned to their CPU.
 | 19 | `exec(path, len, args, args_len)` | does not return on success |
 | 20 | `fork()` | pid in the parent, 0 in the child |
 
-17 and 18 exist so far. The path of `spawn` follows `open`'s rules and errnos (the path need not end in a
+17 to 19 exist so far. The path of `spawn` follows `open`'s rules and errnos (the path need not end in a
 NUL; `args` is not looked at when `args_len` is 0). Its own errnos: `ENOEXEC` (not a loadable
 program, a bad segment, or a file over 4 MiB), `E2BIG` (arguments), `EAGAIN` (no ASID or no
 thread), `ENOMEM`. The shell's `run PATH [ARGS...]` does the same as the call.
@@ -141,6 +156,10 @@ says why first. The `boot: started init ...` line says which one runs.
   `spawn-leak`, `wait-status`, `wait-sleep`, `wait-errors`, `wait-kill`, `orphans`, `spawn-storm`,
   `wait-race`, `tpidr`, `icache`, and boots with and without `/sbin/init`). `icache` cannot fail
   under TCG, which models no instruction cache.
+- QEMU, implemented for `exec` (`kernel/src/fstest/exec.rs`): `exec-basic`, `exec-state`,
+  `exec-files`, `exec-errors`, `exec-chain`, `exec-kill`, `exec-threads-of-others` (stale TLB
+  entries can only show with real TLBs, under HVF) and `exec-framebuffer` (skipped without a
+  display).
 - QEMU (`fstest` with a disk holding freshly built programs, made by `scripts/make-root-image.sh`): `init` from disk;
   spawn and wait with exit status; every error of each call; exec failure leaves the caller running;
   1000 rounds of fork, exec and wait lose no frames, heap or ASIDs; parent and child do not see each
@@ -151,5 +170,5 @@ says why first. The `boot: started init ...` line says which one runs.
 
 1. `kcore`: instruction-cache maintenance, `TPIDR_EL0`. Names, arguments, `spawn` from a path, `/sbin/init` (P2.1, P2.3). Done.
 2. Parents, `wait`, removal (P2.2). Done.
-3. `exec` (P2.4).
+3. `exec` (P2.4). Done.
 4. `fork` (P2.5).

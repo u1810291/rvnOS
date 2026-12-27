@@ -46,7 +46,7 @@ pub(crate) struct Results {
 }
 
 impl Results {
-    fn skip(&self, name: &str, why: &str) {
+    pub(crate) fn skip(&self, name: &str, why: &str) {
         kprintln!("TEST {name}: SKIP ({why})");
     }
 

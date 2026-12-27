@@ -856,7 +856,8 @@ impl AddressSpace {
     /// on an error no page of the range is mapped by this call. The frames stay owned by
     /// whoever allocated them and are not freed with this address space. Once they can be
     /// freed, nothing may run at EL0 or access user memory in this address space (the display's
-    /// framebuffer: its owner has one thread, which never returns to EL0 after giving it up).
+    /// framebuffer: its owner has one thread, which gives it up only when it ends or after `exec`
+    /// has moved it off this address space).
     /// `pa` must be RAM the caller owns.
     pub fn map_shared(
         &self,

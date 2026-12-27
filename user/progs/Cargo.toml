@@ -29,5 +29,35 @@ path = "src/bin/waiter.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "chain"
+path = "src/bin/chain.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "dirty"
+path = "src/bin/dirty.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "execer"
+path = "src/bin/execer.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "fresh"
+path = "src/bin/fresh.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "touch"
+path = "src/bin/touch.rs"
+test = false
+bench = false
+
 [dependencies]
 ulib = { path = "../ulib" }

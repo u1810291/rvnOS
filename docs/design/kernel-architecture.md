@@ -185,6 +185,8 @@ routines use `LDTR`/`STTR`, which PAN does not affect.
     ASID) when it differs; the kernel's TTBR1 entries are global, so no flush is needed.
   - FP/SIMD state (q0-q31, FPSR, FPCR) and `TPIDR_EL0` are per user thread and swapped in
     `switch_to`; the kernel is soft-float and uses none of them. `TPIDRRO_EL0` is zero.
+  - `exec` gives a running thread another address space: reference and TTBR0 change together
+    with IRQs masked, then the old one is dropped.
   - Teardown broadcasts `TLBI ASIDE1IS` before anything is reused.
 - **Loader and process start** ([`processes-from-disk.md`](processes-from-disk.md)).
   - A program is an ELF held by the kernel (the embedded `init`) or a file read whole from the
@@ -215,7 +217,7 @@ routines use `LDTR`/`STTR`, which PAN does not affect.
     `kernel/build.rs`.
 - **Planned:**
   - multiple threads per process;
-  - a file system and `exec` instead of embedded programs.
+  - `fork`.
 
 ## 3d. Devices and DMA (K7, implemented)
 
@@ -266,12 +268,15 @@ routines use `LDTR`/`STTR`, which PAN does not affect.
   - files (read-only, [`filesystem.md`](filesystem.md)): `open`, `read`, `close`, `lseek`,
     `fstat`, `getdents`, with a descriptor table per process;
   - `spawn(path, len, args, args_len)`: starts a program from disk and returns its pid;
+  - `exec(path, len, args, args_len)`: replaces the caller's program; open files and the pid
+    stay, and it returns only on failure;
   - `wait(pid, status, flags)`: takes the status of a finished child and removes it
     ([`processes-from-disk.md`](processes-from-disk.md); the table is `crates/proctable`);
   - `read_input`: blocking, evdev-style events stamped in µs since kernel entry;
   - `display_info`;
   - `fb_map(va)`: maps the framebuffer read-write into the caller, which becomes the
-    compositor (exclusive: `EBUSY` for anyone else; released when the process ends);
+    compositor (exclusive: `EBUSY` for anyone else; released when the process ends or calls
+    `exec`);
   - `fb_flush(rect)`: shows a rectangle the compositor has drawn;
   - `fill_rect`: kernel-side fill and flush, kept for processes that are not the compositor
     and refused with `EBUSY` while one exists.

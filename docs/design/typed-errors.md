@@ -25,7 +25,8 @@ causes apart without matching text.
 | `MappedError` | same | `probe_unmapped` | the address is mapped |
 | `UserMapError` | same | `AddressSpace::{map_zeroed, map_shared, write}` | too large, bad range, out of memory, conflict, unmapped |
 | `MemoryError` | `kernel/src/memory.rs` | `memory::{plan, init}` | bad image or DTB range, range capacity, no usable RAM, wraps `MmuError` |
-| `SpawnError` | `kernel/src/process.rs` | `process::{spawn, spawn_path}` | not an ELF, no address space, bad segment, segment outside user space, wraps `UserMapError`, no thread, wraps `vfs::Error` (file), file too large, bad arguments, no memory, too many processes (P2) |
+| `SpawnError` | `kernel/src/process.rs` | `process::{spawn, spawn_path}`, the `exec` call | not an ELF, no address space, bad segment, segment outside user space, wraps `UserMapError`, no thread, wraps `vfs::Error` (file), file too large, bad arguments, no memory, too many processes (P2) |
+| `thread::ReplaceError` | `crates/kcore/src/thread.rs` | `replace_address_space` | no current thread, kernel thread; `exec` maps it to `EINVAL` (P2.4) |
 | `proctable::InsertError` | `crates/proctable` | `Table::insert` | full, no memory; `process.rs` maps it to `SpawnError` |
 | `elf::Error` | `crates/elf` | `elf::parse`, `Image::check_range` | why a file is not loaded; the loader maps it to `SpawnError` |
 | `proc::ArgError` | `crates/proc` | `ArgBlock`, `stack_image` | too many, too long, unterminated, NUL inside, no memory, does not fit |
@@ -44,7 +45,7 @@ Conversions are explicit `From` impls (`MapError` into `MmuError`, `ZoneError` i
 `MmuError` into `MemoryError`, `UserMapError` into `SpawnError`). The display driver turns its own errors into
 `displaydev::Error::Device` with their text. No blanket error trait is used: boot, interrupt and syscall contexts differ.
 
-The `spawn` system call turns a `SpawnError` into an errno (`SpawnError::errno`, exhaustive):
+The `spawn` and `exec` system calls turn a `SpawnError` into an errno (`SpawnError::errno`, exhaustive):
 not an ELF, bad segment, outside user space, file too large and mapping errors other than memory
 are `ENOEXEC`; no address space, no thread or a full process table is `EAGAIN`; no memory is `ENOMEM`; bad arguments are
 `E2BIG`; a file error has the errno `open` would give.

@@ -19,6 +19,23 @@ pub struct TrapFrame {
 
 const _: () = assert!(core::mem::size_of::<TrapFrame>() == 288);
 
+/// SPSR_EL1 for entering a program: EL0t, AArch64, no interrupt masked, flags clear (Arm ARM,
+/// SPSR_EL1).
+pub const SPSR_EL0T: u64 = 0;
+
+impl TrapFrame {
+    /// Makes the return from this frame start a program: at `entry` with stack `sp`, `arg0` and
+    /// `arg1` in x0 and x1, every other general register zero, at EL0.
+    pub fn start_user(&mut self, entry: u64, sp: u64, arg0: u64, arg1: u64) {
+        self.x = [0; 31];
+        self.x[0] = arg0;
+        self.x[1] = arg1;
+        self.elr = entry;
+        self.sp_el0 = sp;
+        self.spsr = SPSR_EL0T;
+    }
+}
+
 /// Exception Syndrome Register value (Arm ARM D23.2.41, ESR_EL1).
 #[derive(Debug, Clone, Copy)]
 pub struct Esr(pub u64);
