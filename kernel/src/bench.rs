@@ -177,7 +177,8 @@ fn rebind_scenario() -> bool {
 /// Filling a rectangle and showing it: 8x8 pixels (the cost of a flush) and the whole screen
 /// (mostly pixels). Skipped, with a line saying so, when the machine has no display.
 fn display_scenarios() -> bool {
-    use crate::display::{Rect, fill, pixel, size};
+    use crate::displays::{fill, pixel, size};
+    use displaydev::Rect;
     let Some((w, h)) = size() else {
         kprintln!("bench: no display, display scenarios skipped");
         return true;

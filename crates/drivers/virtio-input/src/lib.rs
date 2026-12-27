@@ -24,21 +24,11 @@ use virtio::{Buffer, Transport, Virtqueue};
 
 pub const DEVICE_ID: u32 = 18;
 
-pub const EV_SYN: u16 = 0;
-pub const EV_KEY: u16 = 1;
-pub const EV_REL: u16 = 2;
-pub const EV_ABS: u16 = 3;
+pub use inputdev::{EV_ABS, EV_KEY, EV_REL, EV_SYN, Event};
 
 const EVENTQ: u16 = 0;
 const QUEUE_SIZE: u16 = 64;
 const EVENT_SIZE: usize = 8;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Event {
-    pub kind: u16,
-    pub code: u16,
-    pub value: u32,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {

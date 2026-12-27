@@ -30,6 +30,8 @@ smmu-v3.workspace = true
 virtio.workspace = true
 virtio-blk.workspace = true
 blockdev.workspace = true
+displaydev.workspace = true
+inputdev.workspace = true
 virtio-gpu.workspace = true
 virtio-input.workspace = true
 benchcore = { path = "../crates/benchcore" }

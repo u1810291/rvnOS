@@ -1,7 +1,7 @@
 # Writing a driver
 
 This describes the model that exists today (D1, and D2 up to the
-removable virtio drivers, D2.7).
+device classes, D2.8).
 
 ## Rules
 
@@ -66,6 +66,18 @@ removable virtio drivers, D2.7).
    on consumers before their suppliers. Stop what the next kernel would not expect (an armed
    alarm, DMA) and return in bounded time. The instance stays bound and `remove` is not called.
    Disks are not drivers' business here: the block class's `BlockDevice::shutdown` flushes them.
+   A disk, display or input driver joins its class, so consumers reach it only through the
+   class's trait. Its probe registers after the device has started and keeps the `Id`; `remove`
+   unregisters.
+   - Disk: implement `blockdev::BlockDevice` and register with `kernel/src/disks.rs` (model:
+     `block.rs`).
+   - Display: implement `displaydev::DisplayDevice` and register with `kernel/src/displays.rs`
+     (model: `display.rs`). `remove` calls `begin_remove` first, which fails while a process owns
+     the framebuffer, and `cancel_remove` if a later step refuses.
+   - Input: implement `inputdev::InputDevice` and register with `kernel/src/inputs.rs` (model:
+     `input.rs`). Call `inputs::reserve` before the handler can push, then `inputs::push` for
+     each event and `inputs::wake_reader` afterwards.
+
 5. Add one line to `DRIVERS` in `kernel/src/devices.rs`:
    `driver::<crate::my_device::My>("my-device", &["vendor,my-device"])`.
 6. Run `cargo test`, `cargo kclippy`, `scripts/test-qemu.sh`.

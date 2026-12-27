@@ -6,6 +6,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+displaydev.workspace = true
 mmio.workspace = true
 virtio.workspace = true
 

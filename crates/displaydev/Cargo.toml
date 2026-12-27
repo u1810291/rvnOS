@@ -1,0 +1,9 @@
+[package]
+name = "displaydev"
+description = "Display device class: the trait a display driver implements and the registry of displays with their framebuffer owners"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

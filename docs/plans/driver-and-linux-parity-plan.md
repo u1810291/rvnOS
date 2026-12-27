@@ -15,7 +15,7 @@ Status key: done, in progress, planned. Each step is one branch from `main`, wit
   by removing `forbid(unsafe_code)` from `pl031` and seeing the test fail).
 - Does not change kernel behaviour, so no QEMU change is expected.
 
-## D2: kernel-side driver API (in progress)
+## D2: kernel-side driver API (done)
 
 - Done: D2.1 block class and registry (`crates/blockdev`); D2.2 interrupt handlers that carry
   their device instance (`interrupts::IrqHandler`, `register_handler`, `release`; `TEST irq-context`); D2.3 one `Disk` instance per virtio block
@@ -42,7 +42,7 @@ Status key: done, in progress, planned. Each step is one branch from `main`, wit
   more than a second after the first powers off at once, so a hung driver cannot trap the
   machine and a bouncing button cannot skip the flush; `shutdown.stall`
   tests that. Fatal paths and the bench exits still power off at once (`TEST disk-shutdown`).
-- Done: D2.7 below. Still to do: D2.8. The GIC, timer, SMMU and PCI host bridge stay `fixed` on
+- Done: D2.7 and D2.8 below. The GIC, timer, SMMU and PCI host bridge stay `fixed` on
   purpose: everything else depends on them, and nothing needs them removed.
 
 **Status: approved on 2026-12-27, starting with D2.7.** D3 and P3 to P5 are approved as direction
@@ -74,7 +74,7 @@ Acceptance: `unbind`/`bind` works for disk, display and input on virtio-mmio, PC
 the SMMU; four cycles lose no heap, frames or window space; two displays and two input devices
 bind; unbinding a mapped display is refused; the whole QEMU suite passes.
 
-## D2.8: device classes for the rest (size S)
+## D2.8: device classes for the rest (size S, done)
 
 Display and input get a trait and a registry, as disks have (`crates/blockdev`), so a second
 kind of display (the Pixel's) needs no change in `process.rs`. The network class waits for P5 and
