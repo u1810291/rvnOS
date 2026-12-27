@@ -3,9 +3,11 @@
 # runner say nothing about the Pixel: the suite is a pass/fail gate here.
 name: QEMU acceptance
 
+# Runs on pull requests and by hand, not on pushes to main: the pull request already ran this
+# suite on the same code, and a run is about 5 minutes of the account's monthly Actions minutes.
+# The cost is that the merge commit itself is not run; start it by hand (workflow_dispatch) when
+# that matters.
 on:
-  push:
-    branches: [main]
   pull_request:
   workflow_dispatch:
     inputs:
