@@ -173,9 +173,9 @@ impl Device {
     pub fn dma(&self) -> Result<dma::Allocator, &'static str> {
         match self.iommu {
             None => Ok(dma::Allocator::Direct),
-            Some((phandle, sid)) => {
-                crate::iommu::attach(phandle, sid, self.label).map(dma::Allocator::Mapped)
-            }
+            Some((phandle, sid)) => crate::iommu::attach(phandle, sid, self.label)
+                .map(dma::Allocator::Mapped)
+                .map_err(|e| e.as_str()),
         }
     }
 

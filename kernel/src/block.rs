@@ -91,7 +91,7 @@ pub fn unbind() -> Result<(), &'static str> {
     drop(blk); // transport first: the device is reset before its buffers are freed
     dev.set_bus_master(false);
     match DOMAIN.with(|d| d.take()) {
-        Some(domain) => crate::iommu::detach(domain),
+        Some(domain) => crate::iommu::detach(domain).map_err(|e| e.as_str()),
         None => Ok(()),
     }
 }

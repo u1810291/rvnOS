@@ -146,22 +146,58 @@ pub fn note_stream(sid: u32) {
     });
 }
 
+/// Why a domain could not be attached or detached. Contained: the device stays unbound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IommuError {
+    /// The device's IOMMU has no driver bound.
+    NotBound,
+    /// No IOMMU state at all.
+    NoIommu,
+    StreamAttached,
+    OutOfAsids,
+    NoFreeStream,
+    /// The domain is not (or no longer) attached.
+    NotAttached,
+    /// The SMMU driver refused.
+    Smmu(smmu_v3::Error),
+}
+
+impl IommuError {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NotBound => "the device's IOMMU is not bound",
+            Self::NoIommu => "no IOMMU",
+            Self::StreamAttached => "stream already attached",
+            Self::OutOfAsids => "out of ASIDs",
+            Self::NoFreeStream => "no free stream",
+            Self::NotAttached => "domain not attached",
+            Self::Smmu(e) => e.as_str(),
+        }
+    }
+}
+
+impl core::fmt::Display for IommuError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Gives stream `sid` (of the IOMMU `phandle`) an empty domain. `label` names the device in
 /// fault reports.
-pub fn attach(phandle: u32, sid: u32, label: &'static str) -> Result<Domain, &'static str> {
+pub fn attach(phandle: u32, sid: u32, label: &'static str) -> Result<Domain, IommuError> {
     if !is_bound(phandle) {
-        return Err("the device's IOMMU is not bound");
+        return Err(IommuError::NotBound);
     }
     STATE.with(|s| {
-        let st = s.as_mut().ok_or("no IOMMU")?;
+        let st = s.as_mut().ok_or(IommuError::NoIommu)?;
         if st.contexts.contains_key(&sid) {
-            return Err("stream already attached");
+            return Err(IommuError::StreamAttached);
         }
         let asid = match st.free_asids.pop() {
             Some(a) => a,
             None => {
                 let a = st.next_asid;
-                st.next_asid = a.checked_add(1).ok_or("out of ASIDs")?;
+                st.next_asid = a.checked_add(1).ok_or(IommuError::OutOfAsids)?;
                 a
             }
         };
@@ -169,7 +205,7 @@ pub fn attach(phandle: u32, sid: u32, label: &'static str) -> Result<Domain, &'s
             Ok(ctx) => ctx,
             Err(e) => {
                 st.free_asids.push(asid);
-                return Err(e.as_str());
+                return Err(IommuError::Smmu(e));
             }
         };
         st.generation += 1;
@@ -188,26 +224,26 @@ pub fn attach(phandle: u32, sid: u32, label: &'static str) -> Result<Domain, &'s
 
 /// A domain on a stream no device uses, for tests: memory mapped there is reachable by no
 /// device at all.
-pub fn attach_scratch() -> Result<Domain, &'static str> {
+pub fn attach_scratch() -> Result<Domain, IommuError> {
     let (phandle, sid) = STATE.with(|s| {
-        let st = s.as_ref().ok_or("no IOMMU")?;
+        let st = s.as_ref().ok_or(IommuError::NoIommu)?;
         let sid = (0..st.smmu.streams())
             .rev()
             .find(|sid| !st.present.contains(sid) && !st.contexts.contains_key(sid))
-            .ok_or("no free stream")?;
-        Ok::<_, &'static str>((*PHANDLE.get().ok_or("no IOMMU")?, sid))
+            .ok_or(IommuError::NoFreeStream)?;
+        Ok::<_, IommuError>((*PHANDLE.get().ok_or(IommuError::NoIommu)?, sid))
     })?;
     attach(phandle, sid, "scratch (no device)")
 }
 
 /// Points the domain's stream back at abort and drops its context. Buffers still mapped in
 /// it become unreachable by the device; their frames are freed when they are dropped.
-pub fn detach(domain: Domain) -> Result<(), &'static str> {
+pub fn detach(domain: Domain) -> Result<(), IommuError> {
     STATE.with(|s| {
-        let st = s.as_mut().ok_or("no IOMMU")?;
+        let st = s.as_mut().ok_or(IommuError::NoIommu)?;
         match st.contexts.get(&domain.sid) {
             Some(a) if a.generation == domain.generation => {}
-            _ => return Err("domain not attached"),
+            _ => return Err(IommuError::NotAttached),
         }
         let attached = st.contexts.remove(&domain.sid).expect("checked above");
         let asid = attached.ctx.asid();
@@ -219,7 +255,7 @@ pub fn detach(domain: Domain) -> Result<(), &'static str> {
             Err((e, ctx)) => {
                 st.leaked_pages += ctx.table().mapped_pages();
                 st.leaked.push(ctx);
-                Err(e.as_str())
+                Err(IommuError::Smmu(e))
             }
         }
     })
