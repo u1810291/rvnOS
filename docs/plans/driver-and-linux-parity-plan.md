@@ -52,7 +52,7 @@ Steps P1 to P6 (parity) are not the finished reliability tasks F1 to F7 in
 
 ## D2.7: virtio drivers can be removed and bound again (size M)
 
-Design: [`virtio-driver-rebind.md`](../design/virtio-driver-rebind.md).
+Design: [`virtio-driver-rebind.md`](../design/virtio-driver-rebind.md). Task A is done; B is next.
 
 Why: disk, display and input leak their registers and state, so `unbind` refuses them, and only
 one display and one input device can exist.

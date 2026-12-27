@@ -13,7 +13,7 @@ One folder per kind of document. If two folders seem to fit, use the question in
 ## design
 
 - [`kernel-architecture.md`](design/kernel-architecture.md): the whole kernel. Start here.
-- [`virtio-driver-rebind.md`](design/virtio-driver-rebind.md): removing and rebinding virtio drivers (step D2.7; not implemented yet)
+- [`virtio-driver-rebind.md`](design/virtio-driver-rebind.md): removing and rebinding virtio drivers (step D2.7; disk done, display and input next)
 - [`fatal-faults.md`](design/fatal-faults.md): fatal-fault policy, report and event ring (F1)
 - [`tickless-idle.md`](design/tickless-idle.md): no scheduling tick on an idle CPU (F2)
 - [`kernel-stack-guards.md`](design/kernel-stack-guards.md): guard pages under kernel stacks (F3)

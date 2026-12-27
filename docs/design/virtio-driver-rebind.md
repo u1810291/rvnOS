@@ -1,10 +1,11 @@
 # Removing and rebinding virtio drivers (D2.7)
 
-Status (2026-12-27): **approved design, not implemented.** Step D2.7 of
+Status (2026-12-27): **task A (framework and disk) implemented; display (B) and input (C) not yet.**
+Step D2.7 of
 [`driver-and-linux-parity-plan.md`](../plans/driver-and-linux-parity-plan.md).
 
-Today the virtio disk, display and input drivers leak their registers and state, so `unbind`
-refuses them. This design gives each device one owned instance that can be stopped and dropped.
+Before this step the virtio disk, display and input drivers leaked their registers and state, so `unbind`
+refused them. This design gives each device one owned instance that can be stopped and dropped.
 
 ## Driver trait
 
@@ -29,13 +30,15 @@ refuses them. This design gives each device one owned instance that can be stopp
 ## Disk (task A)
 
 `Disk` owns its `Device`; the virtio driver field is declared before it, so it is dropped first.
-The registry handle holds a `Weak<Disk>`: an old handle gets `NotBound` and does not keep the disk
-alive. The primary disk is remembered by path for the whole boot, so it is primary again after a
+The registry handle and the primary-disk record share one link, a cell holding a `Weak<Disk>`. It
+is upgraded under the cell's lock and emptied on removal, so an old handle gets `NotBound` and no new
+reference can appear. `devices::unbind` then waits up to 1 s for calls already inside the disk, so the
+registers are free when it returns; without that wait an immediate rebind was refused. The primary disk is remembered by path for the whole boot, so it is primary again after a
 rebind.
 
 Remove order:
 
-1. unregister from the block class
+1. empty the link and unregister from the block class
 2. take the driver out, which waits for the request in progress (it may already be gone after shutdown)
 3. release the interrupt; **if that fails, put the driver back, register again and return the error**
 4. drop the driver, which resets the device
@@ -64,10 +67,14 @@ Until tasks B and C are done, display and input use a leaked instance that refus
 
 | Test | Checks |
 |---|---|
-| `disk-rebind` (new) | four unbind/bind cycles lose no heap, frames or PCI window space |
-| `virtio-blk-multi`, block class | an old handle gets `NotBound` after unbind |
+| `disk-rebind` (new) | four unbind/bind cycles lose no heap, frames or PCI window space; an old handle gets `NotBound` |
+| `disk-unbind-busy` (new) | 32 cycles while three threads read: every read is right or `NotBound` |
+| `disk-unbind-refused` (new) | the interrupt cannot be released: the disk stays in service |
+| `disk-probe-undo` (new) | a probe that fails, before and after the handler is installed, gives everything back |
 | `disk-shutdown` | unbind and bind work after shutdown |
 | PCI graph | a real unbind/bind of a PCI function |
-| Display, input (new) | two of each bind; unbinding a mapped display is refused; a sleeping reader wakes |
+| Display, input (tasks B and C) | two of each bind; unbinding a mapped display is refused; a sleeping reader wakes |
 
-All run on virtio-mmio, PCI, and PCI behind the SMMU.
+All run on virtio-mmio, PCI, and PCI behind the SMMU (the PCI graph test on PCI only).
+
+Not tested: the 1 s deadline in `unbind`, a failed domain detach, and a shutdown racing an unbind.

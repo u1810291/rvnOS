@@ -6,16 +6,19 @@
 //! and asks for a flush. The `fill_rect` system call remains for processes that are not the
 //! compositor, and is refused while one owns the framebuffer.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use alloc::boxed::Box;
+use alloc::sync::Arc;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use kcore::sync::BootCell;
 use virtio_gpu::VirtioGpu;
 
 pub use virtio_gpu::Rect;
 
 use mmio::dma::DmaMemory;
 
+use crate::devices::Driver;
 use crate::dma::Buffer;
+use crate::interrupts::IrqHandler;
 use crate::virtio::{Device, Transport};
 use crate::wait::{SleepLock, Waiter, deadline_ms};
 
@@ -27,7 +30,8 @@ const TIMEOUT_MS: u64 = 500;
 pub const SPLASH_BACKGROUND: u32 = 0x0010_1828;
 pub const SPLASH_BAR: u32 = 0x00f0_a030;
 
-static DEV: BootCell<&'static Device> = BootCell::new();
+/// Set by the first GPU offered, whether or not it starts.
+static BOUND: AtomicBool = AtomicBool::new(false);
 static GPU: SleepLock<Gpu> = SleepLock::new();
 static WAITER: Waiter = Waiter::new();
 /// `width << 32 | height`; 0 = no display.
@@ -88,12 +92,32 @@ impl From<crate::virtio::DeviceError> for BindError {
     }
 }
 
-pub fn bind(dev: &'static Device) -> Result<(), BindError> {
-    if DEV.get().is_some() {
+/// The GPU as the device graph sees it. Its state is still in statics, so it cannot be removed
+/// and its device is leaked.
+struct Instance {
+    dev: &'static Device,
+}
+
+impl Driver for Instance {
+    fn remove(&self) -> Result<(), &'static str> {
+        Err("the display driver cannot be removed yet")
+    }
+}
+
+impl IrqHandler for Instance {
+    fn handle(&self) {
+        self.dev.ack_interrupt();
+        WAITER.wake();
+    }
+}
+
+pub fn bind(dev: Device) -> Result<Arc<dyn Driver>, BindError> {
+    let dev: &'static Device = Box::leak(Box::new(dev));
+    if BOUND.swap(true, Ordering::Relaxed) {
         return Err(BindError::AlreadyBound);
     }
-    DEV.set(dev);
-    dev.register_irq(on_irq)?;
+    let instance = Arc::new(Instance { dev });
+    dev.attach(instance.clone())?;
     let dma = dev.dma()?;
     dev.set_bus_master(true);
     let deadline = deadline_ms(TIMEOUT_MS);
@@ -131,14 +155,7 @@ pub fn bind(dev: &'static Device) -> Result<(), BindError> {
     );
     SIZE.store(u64::from(w) << 32 | u64::from(h), Ordering::Relaxed);
     GPU.install(gpu);
-    Ok(())
-}
-
-fn on_irq() {
-    if let Some(dev) = DEV.get() {
-        dev.ack_interrupt();
-    }
-    WAITER.wake();
+    Ok(instance)
 }
 
 /// `(width, height)`, or `None` without a display.

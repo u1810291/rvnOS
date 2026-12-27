@@ -10,19 +10,21 @@
 //! Interrupts are INTx (level, through the GIC); MSI needs an ITS driver.
 
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use devgraph::ProbeError;
 use fdt::Node;
-use kcore::resources::claim_mmio;
+use kcore::resources::{claim_mmio, claim_owned};
 use kcore::sync::IrqCell;
 use mmio::{MmioRegion, MmioView};
 use pci::dt::HostBridge;
 use pci::{Address, BUS_CONFIG_SIZE, FUNCTION_CONFIG_SIZE, Function, Window};
 use virtio::pci::Layout;
 
-use crate::devices::{DRIVERS, Probe};
-use crate::virtio::{Binding, Device, Irq};
+use crate::devices::{DRIVERS, Driver, Probe};
+use crate::interrupts::IrqError;
+use crate::virtio::{Binding, Device, Regs};
 
 /// One host bridge, kept for the whole boot.
 struct Bridge {
@@ -33,6 +35,12 @@ struct Bridge {
     window: IrqCell<Window>,
 }
 
+/// Every bridge probed.
+static BRIDGES: IrqCell<Vec<&'static Bridge>> = IrqCell::new(Vec::new());
+
+/// Where a function's BARs were put: CPU address and size, by BAR index.
+type Placement = [Option<(u64, u64)>; 6];
+
 /// A function found on a root bus.
 pub struct PciFunction {
     bridge: &'static Bridge,
@@ -40,6 +48,42 @@ pub struct PciFunction {
     vendor: u16,
     device: u16,
     class: u32,
+    /// Set by the first probe and reused by later ones, so that binding again takes no new
+    /// window space and writes no BAR.
+    placement: IrqCell<Option<Placement>>,
+}
+
+/// The function's path in the device graph.
+impl core::fmt::Display for PciFunction {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}/{}", self.bridge_node().path(), self.addr)
+    }
+}
+
+/// A function's registers while one driver owns them. Dropping it turns off memory decoding
+/// and bus mastering; the BARs are still claimed then, so no newer owner can exist yet.
+pub struct PciHw {
+    function: &'static PciFunction,
+    pub layout: Layout,
+    /// Mapped BARs by index.
+    pub bars: [Option<Regs>; 6],
+}
+
+impl PciHw {
+    pub fn set_bus_master(&self, on: bool) {
+        self.function.config().enable(true, on);
+    }
+}
+
+impl Drop for PciHw {
+    fn drop(&mut self) {
+        self.function.config().enable(false, false);
+    }
+}
+
+/// Bytes of the bridges' memory windows handed out to BARs.
+pub fn window_used() -> u64 {
+    BRIDGES.with(|b| b.iter().map(|b| b.window.with(|w| w.used())).sum())
 }
 
 impl PciFunction {
@@ -91,6 +135,8 @@ pub enum PciError {
     NoInterruptRoute,
     IommuNotBound,
     UnexpectedHeader,
+    /// Its routed interrupt specifier was not accepted.
+    Irq(IrqError),
     /// The driver service's own bind failed.
     Driver(crate::virtio::BindError),
 }
@@ -106,6 +152,7 @@ impl PciError {
             Self::NoInterruptRoute => "no interrupt-map entry for its INTx pin",
             Self::IommuNotBound => "its IOMMU is not bound",
             Self::UnexpectedHeader => "unexpected header type",
+            Self::Irq(e) => e.as_str(),
             Self::Driver(e) => e.as_str(),
         }
     }
@@ -146,6 +193,7 @@ pub fn probe(p: &Probe) -> Result<(), ProbeError> {
         ecam,
         window: IrqCell::new(window),
     }));
+    BRIDGES.with(|b| b.push(bridge));
     let mut found = Vec::with_capacity(addrs.len());
     for addr in addrs {
         // Every function's stream has a device behind it, whether or not a driver claims it.
@@ -160,6 +208,7 @@ pub fn probe(p: &Probe) -> Result<(), ProbeError> {
             vendor: func.vendor_id(),
             device: func.device_id(),
             class: func.class(),
+            placement: IrqCell::new(None),
         }));
         let what = match crate::devices::pci_driver(function) {
             Some(driver) => DRIVERS[driver].name,
@@ -188,25 +237,19 @@ pub fn is_virtio(function: &PciFunction) -> bool {
 }
 
 /// Binds the driver of a virtio function ([`is_virtio`]).
-pub fn probe_virtio(function: &'static PciFunction) -> Result<(), ProbeError> {
+pub fn probe_virtio(function: &'static PciFunction) -> Result<Arc<dyn Driver>, ProbeError> {
     bind_virtio(function).map_err(|e| ProbeError::Failed(e.as_str()))
 }
 
-/// Assigns the BARs a virtio function's structures live in, routes its interrupt, and binds
-/// it.
-fn bind_virtio(function: &'static PciFunction) -> Result<(), PciError> {
+/// Puts the BARs that hold virtio structures into the bridge's memory window, the first time.
+/// Nothing owns the function before that, so its registers can be written; later calls only
+/// return the addresses.
+fn place(function: &'static PciFunction, layout: &Layout) -> Result<Placement, PciError> {
+    if let Some(placement) = function.placement.with(|p| *p) {
+        return Ok(placement);
+    }
     let bridge = function.bridge;
-    let (hb, addr) = (&bridge.hb, function.addr);
     let func = function.config();
-    // The match succeeded on this ID, so it cannot fail here.
-    let device_id = virtio::pci::device_id(&func).map_err(PciError::Layout)?;
-    if func.header_type() != pci::HEADER_TYPE_NORMAL {
-        return Err(PciError::UnexpectedHeader);
-    }
-    if hb.node.property("dma-coherent").is_none() {
-        return Err(PciError::NotCoherent);
-    }
-    let layout = Layout::read(&func).map_err(PciError::Layout)?;
     let used = |bar: u8| {
         [
             Some(layout.common),
@@ -219,7 +262,10 @@ fn bind_virtio(function: &'static PciFunction) -> Result<(), PciError> {
         .any(|r| r.bar == bar)
     };
     func.enable(false, false);
-    let mut bars: [Option<&'static MmioRegion>; 6] = [None; 6];
+    // A copy of the window: nothing is used up unless every BAR fits.
+    let mut window = bridge.window.with(|w| *w);
+    let mut program = [None; 6];
+    let mut placement: Placement = [None; 6];
     for bar in func.size_bars().into_iter().flatten() {
         if !used(bar.index) {
             continue;
@@ -227,13 +273,38 @@ fn bind_virtio(function: &'static PciFunction) -> Result<(), PciError> {
         if bar.kind == pci::BarKind::Io {
             return Err(PciError::IoBar);
         }
-        let (pci_addr, cpu_addr) = bridge
-            .window
-            .with(|w| w.alloc(bar.size))
-            .ok_or(PciError::WindowFull)?;
+        let (pci_addr, cpu_addr) = window.alloc(bar.size).ok_or(PciError::WindowFull)?;
+        program[usize::from(bar.index)] = Some((bar, pci_addr));
+        placement[usize::from(bar.index)] = Some((cpu_addr, bar.size));
+    }
+    bridge.window.with(|w| *w = window);
+    for (bar, pci_addr) in program.into_iter().flatten() {
         func.set_bar(&bar, pci_addr);
-        let region = claim_mmio(cpu_addr, bar.size).map_err(|_| PciError::BarClaimRefused)?;
-        bars[usize::from(bar.index)] = Some(Box::leak(Box::new(region)));
+    }
+    function.placement.with(|p| *p = Some(placement));
+    Ok(placement)
+}
+
+/// Claims the BARs a virtio function's structures live in, routes its interrupt, and binds
+/// it.
+fn bind_virtio(function: &'static PciFunction) -> Result<Arc<dyn Driver>, PciError> {
+    let (hb, addr) = (&function.bridge.hb, function.addr);
+    let func = function.config();
+    // The match succeeded on this ID, so it cannot fail here.
+    let device_id = virtio::pci::device_id(&func).map_err(PciError::Layout)?;
+    if func.header_type() != pci::HEADER_TYPE_NORMAL {
+        return Err(PciError::UnexpectedHeader);
+    }
+    if hb.node.property("dma-coherent").is_none() {
+        return Err(PciError::NotCoherent);
+    }
+    let layout = Layout::read(&func).map_err(PciError::Layout)?;
+    let mut bars: [Option<Regs>; 6] = [const { None }; 6];
+    for (slot, placed) in bars.iter_mut().zip(place(function, &layout)?) {
+        if let Some((base, size)) = placed {
+            let region = claim_owned(base, size).map_err(|_| PciError::BarClaimRefused)?;
+            *slot = Some(Regs::whole(region));
+        }
     }
     let pin = func.interrupt_pin();
     let (parent, spec) = hb.intx(addr, pin).ok_or(PciError::NoInterruptRoute)?;
@@ -241,16 +312,22 @@ fn bind_virtio(function: &'static PciFunction) -> Result<(), PciError> {
     if iommu.is_some_and(|(phandle, _)| !crate::iommu::is_bound(phandle)) {
         return Err(PciError::IommuNotBound);
     }
+    let line = crate::interrupts::resolve_spec(parent, spec.cells()).map_err(PciError::Irq)?;
+    // Every BAR is claimed: the function is this driver's alone.
+    let hw = PciHw {
+        function,
+        layout,
+        bars,
+    };
     // Memory decoding for the BARs; bus mastering (DMA) only while a driver is bound.
     func.enable(true, false);
     let dev = Device {
-        label: crate::virtio::label(alloc::format!("pci {addr}")),
+        label: alloc::format!("pci {addr}").into(),
+        path: alloc::format!("{function}"),
         device_id,
-        binding: Binding::Pci { func, layout, bars },
-        irq: Irq::Routed { parent, spec },
+        binding: Binding::Pci(Box::new(hw)),
+        line,
         iommu,
     };
-    crate::virtio::bind(dev)
-        .map(|_| ())
-        .map_err(PciError::Driver)
+    crate::virtio::bind(dev).map_err(PciError::Driver)
 }

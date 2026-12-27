@@ -2,6 +2,7 @@
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -9,6 +10,7 @@ use fdt::Fdt;
 use kcore::boot::BootInfo;
 use kcore::exception::{EC_DABT_CURRENT, Esr, TrapFrame};
 use kcore::resources::{ClaimError, claim_mmio};
+use kcore::sync::IrqCell;
 
 // Touched only by the boot CPU and its synchronous exceptions: plain loads and stores.
 static BRK_HITS: AtomicU32 = AtomicU32::new(0);
@@ -552,19 +554,41 @@ fn driver_lifecycle_tests(r: &mut Results) {
     );
 }
 
-/// PCI functions are devices of the graph (D2.6), found by their own path.
+/// PCI functions are devices of the graph (D2.6), found by their own path, and removable
+/// (D2.7): the disk's goes away and comes back in the same window space. Its host bridge stays.
 fn pci_graph_test(r: &mut Results) {
     use crate::devices::{self, LifecycleError};
+    use devgraph::{RebindError, RemoveError};
 
-    let Some(path) = devices::path_of("virtio-pci") else {
-        r.skip("pci-graph", "no virtio-pci device");
+    let (Some(bridge), Some(path)) = (devices::path_of("pci-host"), crate::block::path()) else {
+        r.skip("pci-graph", "no PCI host bridge or no disk");
         return;
     };
+    if !path.starts_with(&alloc::format!("{bridge}/")) {
+        r.skip("pci-graph", "the primary disk is not a PCI function");
+        return;
+    }
+    let used = crate::pci::window_used();
     let removed = devices::unbind(&path);
+    let again = devices::unbind(&path);
+    let bound = devices::bind(&path);
+    let twice = devices::bind(&path);
+    let mut sector = [0u8; crate::block::SECTOR_SIZE];
+    let read = crate::block::read(0, &mut sector);
+    let host = devices::unbind(&bridge);
+    let used_after = crate::pci::window_used();
     r.check(
         "pci-graph",
-        removed == Err(LifecycleError::Fixed),
-        format_args!("{path}: unbind {removed:?}"),
+        removed.is_ok()
+            && again == Err(LifecycleError::Remove(RemoveError::NotBound))
+            && bound.is_ok()
+            && twice == Err(LifecycleError::Rebind(RebindError::AlreadyBound))
+            && read.is_ok()
+            && host == Err(LifecycleError::Fixed)
+            && used_after == used,
+        format_args!(
+            "{path}: unbind {removed:?}, again {again:?}; bind {bound:?}, again {twice:?}; read {read:?}; {bridge} unbind {host:?}; window bytes used {used} -> {used_after}"
+        ),
     );
 }
 
@@ -1906,6 +1930,10 @@ fn block_tests(r: &mut Results, capacity: u64) {
     );
     block_class_test(r, capacity);
     multi_disk_test(r);
+    disk_rebind_test(r, capacity);
+    disk_unbind_busy_test(r, capacity);
+    disk_unbind_refused_test(r, capacity);
+    disk_probe_undo_test(r, capacity);
     disk_shutdown_test(r, capacity);
 }
 
@@ -1938,6 +1966,8 @@ fn disk_shutdown_test(r: &mut Results, capacity: u64) {
     let stale = disk.write(sector, &data);
     let listed = crate::disks::get(id).is_some();
     let again = disk.shutdown();
+    // Still bound in the device graph, with its driver gone: removing it must work.
+    let unbound = crate::block::unbind();
     let rebound = crate::block::rebind();
     let mut back = [0u8; SECTOR_SIZE];
     let reread = crate::block::read(sector, &mut back);
@@ -1948,12 +1978,284 @@ fn disk_shutdown_test(r: &mut Results, capacity: u64) {
             && stale == Err(Error::NotBound)
             && !listed
             && again == Err(Error::NotBound)
+            && unbound.is_ok()
             && rebound.is_ok()
             && reread.is_ok()
             && back == data,
         format_args!(
-            "sector {sector}: write {written:?}, shutdown {down:?}, write after {stale:?}, still listed {listed}, second shutdown {again:?}; rebind {rebound:?}, read back {reread:?}, equal {}",
+            "sector {sector}: write {written:?}, shutdown {down:?}, write after {stale:?}, still listed {listed}, second shutdown {again:?}; unbind {unbound:?}, rebind {rebound:?}, read back {reread:?}, equal {}",
             back == data
+        ),
+    );
+}
+
+/// Removing the disk's driver gives back everything it took (D2.7): after many cycles the
+/// heap, the frames and the PCI window are as after the first, and an old handle is dead.
+fn disk_rebind_test(r: &mut Results, capacity: u64) {
+    use crate::block::SECTOR_SIZE;
+    const CYCLES: usize = 4;
+
+    let Some((_, old)) = crate::block::primary_handle() else {
+        r.check(
+            "disk-rebind",
+            false,
+            format_args!("the primary disk is not in the registry"),
+        );
+        return;
+    };
+    let at = 5.min(capacity - 1);
+    let disks = crate::disks::count();
+    let window = crate::pci::window_used();
+    let mut result = Ok(());
+    let mut reads = 0;
+    let mut heap = [0; CYCLES];
+    let mut frames = [0; CYCLES];
+    let mut tables = [0; CYCLES];
+    for ((free, free_frames), used_tables) in heap.iter_mut().zip(&mut frames).zip(&mut tables) {
+        result = result.and_then(|()| crate::block::unbind());
+        result = result.and_then(|()| crate::block::rebind());
+        reads += usize::from(pattern_reads(at));
+        *free = kcore::mm::heap_stats().0;
+        *free_frames = kcore::mm::frame_stats().0;
+        *used_tables = crate::iommu::stats().map_or(0, |s| s.tables);
+    }
+    let stale = old.read(at, &mut [0u8; SECTOR_SIZE]);
+    let stale_capacity = old.capacity();
+    let heap_lost = heap[0] as i64 - heap[CYCLES - 1] as i64;
+    let frames_lost = frames[0] as i64 - frames[CYCLES - 1] as i64;
+    // Behind an IOMMU the fresh IOVAs may split the page tables differently (iommu-rebind);
+    // without one there are none.
+    let tables_grown = tables[CYCLES - 1] as i64 - tables[0] as i64;
+    let window_after = crate::pci::window_used();
+    r.check(
+        "disk-rebind",
+        result.is_ok()
+            && reads == CYCLES
+            && stale == Err(blockdev::Error::NotBound)
+            && stale_capacity == 0
+            && heap_lost == 0
+            && frames_lost == tables_grown
+            && window_after == window
+            && crate::disks::count() == disks,
+        format_args!(
+            "{CYCLES} unbind/bind cycles {result:?}, {reads} reads correct; old handle {stale:?}, capacity {stale_capacity}; heap lost {heap_lost} bytes, frames lost {frames_lost}, page-table frames added {tables_grown}; PCI window bytes {window} -> {window_after}; {} of {disks} disks",
+            crate::disks::count()
+        ),
+    );
+}
+
+/// Whether the primary disk reads `sector` with the test image's contents.
+fn pattern_reads(sector: u64) -> bool {
+    let mut data = [0u8; crate::block::SECTOR_SIZE];
+    crate::block::read(sector, &mut data).is_ok()
+        && data
+            .iter()
+            .enumerate()
+            .all(|(j, &b)| b == disk_pattern(sector, j))
+}
+
+static BUSY_STOP: AtomicBool = AtomicBool::new(false);
+static BUSY_SECTOR: AtomicU64 = AtomicU64::new(0);
+static BUSY_GOOD: AtomicUsize = AtomicUsize::new(0);
+static BUSY_NOT_BOUND: AtomicUsize = AtomicUsize::new(0);
+static BUSY_BAD: AtomicUsize = AtomicUsize::new(0);
+/// A handle from before the first removal.
+static BUSY_OLD: IrqCell<Option<Arc<dyn blockdev::BlockDevice>>> = IrqCell::new(None);
+
+/// Reads the sector through `read` and counts what came of it: the right data, `NotBound`, or
+/// anything else.
+fn busy_read(read: impl FnOnce(u64, &mut [u8]) -> Result<(), blockdev::Error>) {
+    let sector = BUSY_SECTOR.load(Ordering::Relaxed);
+    let mut data = [0u8; blockdev::SECTOR_SIZE];
+    let count = match read(sector, &mut data) {
+        Ok(())
+            if data
+                .iter()
+                .enumerate()
+                .all(|(j, &b)| b == disk_pattern(sector, j)) =>
+        {
+            &BUSY_GOOD
+        }
+        Err(blockdev::Error::NotBound) => &BUSY_NOT_BOUND,
+        _ => &BUSY_BAD,
+    };
+    count.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Reads until told to stop, through every way there is to the disk.
+fn busy_reader(_: usize) {
+    let old = BUSY_OLD.with(|d| d.clone());
+    while !BUSY_STOP.load(Ordering::Acquire) {
+        if let Some((_, disk)) = crate::block::primary_handle() {
+            busy_read(|at, data| disk.read(at, data));
+        }
+        if let Some(old) = &old {
+            busy_read(|at, data| old.read(at, data));
+        }
+        busy_read(|at, data| crate::block::read(at, data).map_err(Into::into));
+        sched::yield_now();
+    }
+}
+
+/// The disk is removed and bound again while other CPUs read it (D2.7): no removal or binding
+/// fails, and every read gives the right data or says the disk is gone.
+fn disk_unbind_busy_test(r: &mut Results, capacity: u64) {
+    const CYCLES: usize = 32;
+    const READERS: usize = 3;
+
+    let Some((_, old)) = crate::block::primary_handle() else {
+        r.check(
+            "disk-unbind-busy",
+            false,
+            format_args!("the primary disk is not in the registry"),
+        );
+        return;
+    };
+    BUSY_OLD.with(|d| *d = Some(old));
+    BUSY_SECTOR.store(5.min(capacity - 1), Ordering::Relaxed);
+    BUSY_STOP.store(false, Ordering::Release);
+    let me = kcore::cpu::id();
+    let others: Vec<usize> = (0..kcore::smp::MAX_CPUS)
+        .filter(|&c| c != me && kcore::smp::is_online(c))
+        .collect();
+    let readers: Vec<_> = (0..READERS)
+        .filter_map(|i| {
+            let cpu = others.get(i % others.len().max(1)).copied().unwrap_or(me);
+            sched::spawn(cpu, PRIO_NORMAL, "disk-busy", busy_reader, 0)
+        })
+        .collect();
+    let reading = wait_until(3000, || BUSY_GOOD.load(Ordering::Relaxed) >= READERS);
+    let before = BUSY_GOOD.load(Ordering::Relaxed);
+    let mut result = Ok(());
+    let mut cycles = 0;
+    while cycles < CYCLES && result.is_ok() {
+        result = crate::block::unbind().and_then(|()| crate::block::rebind());
+        cycles += usize::from(result.is_ok());
+    }
+    let good = BUSY_GOOD.load(Ordering::Relaxed) - before;
+    BUSY_STOP.store(true, Ordering::Release);
+    // Their stacks too: later tests count frames.
+    let joined = wait_until(10_000, || gone(&readers)) && stacks_released();
+    let old = BUSY_OLD.with(|d| d.take());
+    drop(old);
+    if crate::block::capacity().is_none() {
+        let _ = crate::block::rebind(); // for the tests after this one
+    }
+    let not_bound = BUSY_NOT_BOUND.load(Ordering::Relaxed);
+    let bad = BUSY_BAD.load(Ordering::Relaxed);
+    r.check(
+        "disk-unbind-busy",
+        readers.len() == READERS
+            && reading
+            && joined
+            && result.is_ok()
+            && good > 0
+            && not_bound > 0
+            && bad == 0,
+        format_args!(
+            "{cycles} of {CYCLES} unbind/bind cycles {result:?} under {} readers; reads during them: {good} correct; {not_bound} not bound, {bad} wrong; readers joined {joined}",
+            readers.len()
+        ),
+    );
+}
+
+/// A removal that cannot release the interrupt line is refused and leaves the disk working.
+fn disk_unbind_refused_test(r: &mut Results, capacity: u64) {
+    use crate::devices::LifecycleError;
+    let at = 5.min(capacity - 1);
+    let disks = crate::disks::count();
+    let Some(crate::block::Parts { line, handler, .. }) = crate::block::primary_parts() else {
+        r.check("disk-unbind-refused", false, format_args!("no disk"));
+        return;
+    };
+    // With the line released already, the disk's own release fails.
+    let released = line.release();
+    let refused = crate::block::unbind();
+    let listed = crate::block::primary_handle().is_some() && crate::disks::count() == disks;
+    let driver = crate::block::capacity();
+    let attached = line.attach(handler);
+    let read = pattern_reads(at);
+    let cycle = crate::block::unbind().and_then(|()| crate::block::rebind());
+    let after = pattern_reads(at);
+    r.check(
+        "disk-unbind-refused",
+        released.is_ok()
+            && refused == Err(LifecycleError::Refused("no handler on this interrupt line"))
+            && listed
+            && driver == Some(capacity)
+            && attached.is_ok()
+            && read
+            && cycle.is_ok()
+            && after,
+        format_args!(
+            "line released {released:?}; unbind {refused:?}; still listed {listed}, driver installed {}; reattached {attached:?}, read correct {read}; then unbind/bind {cycle:?}, read correct {after}",
+            driver.is_some()
+        ),
+    );
+}
+
+struct IdleIrq;
+
+impl crate::interrupts::IrqHandler for IdleIrq {
+    fn handle(&self) {}
+}
+
+/// A probe that fails gives back what it had taken: binding works once the cause is gone.
+fn disk_probe_undo_test(r: &mut Results, capacity: u64) {
+    use crate::devices::LifecycleError;
+    use devgraph::ProbeError;
+    let failed = |why| Err(LifecycleError::Probe(ProbeError::Failed(why)));
+    let at = 5.min(capacity - 1);
+    let Some(crate::block::Parts {
+        line,
+        handler,
+        iommu,
+    }) = crate::block::primary_parts()
+    else {
+        r.check("disk-probe-undo", false, format_args!("no disk"));
+        return;
+    };
+    drop(handler);
+    let heap = kcore::mm::heap_stats().0;
+    let window = crate::pci::window_used();
+
+    // Its line taken by another handler: fails before the driver starts.
+    let unbound = crate::block::unbind();
+    let occupied = line.attach(Arc::new(IdleIrq));
+    let busy = crate::block::rebind();
+    let freed = line.release();
+    let bound = crate::block::rebind();
+    let read = pattern_reads(at);
+    let mut ok = unbound.is_ok()
+        && occupied.is_ok()
+        && busy == failed("interrupt line already in use (sharing not supported)")
+        && freed.is_ok()
+        && bound.is_ok()
+        && read;
+
+    // Its stream taken: starting fails with the handler installed and the registers claimed.
+    let stream = iommu.map(|(phandle, sid)| {
+        let unbound = crate::block::unbind();
+        let domain = crate::iommu::attach(phandle, sid, "probe-undo test".into());
+        let refused = crate::block::rebind();
+        let detached = domain.map(crate::iommu::detach);
+        let bound = crate::block::rebind();
+        let read = pattern_reads(at);
+        ok &= unbound.is_ok()
+            && detached == Ok(Ok(()))
+            && refused == failed("stream already attached")
+            && bound.is_ok()
+            && read;
+        (refused, bound, read)
+    });
+
+    let heap_lost = heap as i64 - kcore::mm::heap_stats().0 as i64;
+    let window_after = crate::pci::window_used();
+    r.check(
+        "disk-probe-undo",
+        ok && heap_lost == 0 && window_after == window,
+        format_args!(
+            "line taken: bind {busy:?}, then {bound:?}, read correct {read}; stream taken (bind, bind after, read): {stream:?}; heap lost {heap_lost} bytes; PCI window bytes {window} -> {window_after}"
         ),
     );
 }
@@ -2080,6 +2382,8 @@ fn block_class_test(r: &mut Results, capacity: u64) {
     let beyond = disk.read(capacity, &mut sector);
     let partial = disk.read(0, &mut sector[..100]);
 
+    // Read now: after the unbind this handle belongs to a removed disk.
+    let size = disk.capacity();
     let unbound = crate::block::unbind();
     let after_unbind = crate::disks::count();
     let gone = crate::disks::get(id).is_none();
@@ -2098,7 +2402,7 @@ fn block_class_test(r: &mut Results, capacity: u64) {
         listed >= 1
             && read.is_ok()
             && pattern
-            && disk.capacity() == capacity
+            && size == capacity
             && beyond == Err(Error::OutOfRange)
             && partial == Err(Error::NotWholeSectors)
             && unbound.is_ok()

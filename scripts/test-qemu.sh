@@ -119,6 +119,10 @@ for config in "virtio-mmio --devices" "pci-direct --pci --no-iommu"; do
   scripts/qemu.sh --smp 4 $args --disk "$OUT/disk.img" --append "selftest poweroff" --timeout 60 </dev/null >"$log" 2>&1 || status=$?
   check "devices with direct DMA ($name)" \
     '[[ $status -eq 0 ]] && grep -q "SELFTEST: PASS" "$log" && grep -q "TEST virtio-blk-write: PASS" "$log" && grep -q "TEST virtio-gpu-frame: PASS" "$log" && grep -q "TEST iommu: SKIP (no IOMMU)" "$log" && python3 tools/check-qemu-output.py disk "$OUT/disk.img"'
+  # Removing and rebinding the disk (D2.7); only PCI has a function to remove by path.
+  pci=SKIP; [[ $name == pci-* ]] && pci=PASS
+  check "disk removal and rebinding ($name)" \
+    'grep -q "TEST disk-rebind: PASS" "$log" && grep -q "TEST disk-unbind-busy: PASS" "$log" && grep -q "TEST disk-unbind-refused: PASS" "$log" && grep -q "TEST disk-probe-undo: PASS" "$log" && grep -q "TEST disk-shutdown: PASS" "$log" && grep -q "TEST pci-graph: $pci" "$log"'
 done
 
 # Two disks of different sizes (D2.3): two instances of one driver, on every transport. Each
@@ -141,6 +145,8 @@ python3 tools/make-test-disk.py "$OUT/disk.img"
 scripts/qemu.sh --smp 4 --pci --disk "$OUT/disk.img" --append "selftest poweroff devgraph.verbose" --timeout 60 </dev/null >"$log" 2>&1 || status=$?
 check "PCI functions are in the device graph" \
   '[[ $status -eq 0 ]] && grep -q "SELFTEST: PASS" "$log" && [[ $(grep -E "DEV [0-9]+ +bound +virtio-pci +/pcie@10000000/00:0[0-9]\.0 " "$log" | grep -E "<-.* /pcie@10000000([[:space:]]|$)" | grep -Ec "<-.* /smmuv3@9050000([[:space:]]|$)") -eq 3 ]]'
+check "disk removal and rebinding (pci-smmu)" \
+  'grep -q "TEST disk-rebind: PASS" "$log" && grep -q "TEST disk-unbind-busy: PASS" "$log" && grep -q "TEST disk-unbind-refused: PASS" "$log" && grep -q "TEST disk-probe-undo: PASS" "$log" && grep -q "TEST disk-shutdown: PASS" "$log" && grep -q "TEST pci-graph: PASS" "$log"'
 
 # A device behind the SMMU that does not use it (no VIRTIO_F_ACCESS_PLATFORM: it would take
 # IOVAs for physical addresses) is refused, and the rest of the system is unaffected: the only

@@ -9,14 +9,18 @@
 //! space, its interrupt time is kept until the next frame user space flushes, and the
 //! difference is printed as `METRIC M4`. On the Pixel the same path starts at a touch-down.
 
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use kcore::sync::{BootCell, IrqCell};
+use kcore::sync::IrqCell;
 use virtio_input::{EV_KEY, Event, VirtioInput};
 
+use crate::devices::Driver;
 use crate::dma::Buffer;
+use crate::interrupts::IrqHandler;
 use crate::sched::{self, Tid};
 use crate::virtio::{Device, Transport};
 
@@ -40,7 +44,8 @@ struct Queue {
     dropped: u64,
 }
 
-static DEV: BootCell<&'static Device> = BootCell::new();
+/// Set by the first input device offered, whether or not it starts.
+static BOUND: AtomicBool = AtomicBool::new(false);
 static DEVICE: IrqCell<Option<Input>> = IrqCell::new(None);
 static QUEUE: IrqCell<Queue> = IrqCell::new(Queue {
     events: VecDeque::new(),
@@ -85,11 +90,30 @@ impl From<crate::virtio::DeviceError> for BindError {
     }
 }
 
-pub fn bind(dev: &'static Device) -> Result<(), BindError> {
-    if DEV.get().is_some() {
+/// The input device as the device graph sees it. Its state is still in statics, so it cannot
+/// be removed and its device is leaked.
+struct Instance {
+    dev: &'static Device,
+}
+
+impl Driver for Instance {
+    fn remove(&self) -> Result<(), &'static str> {
+        Err("the input driver cannot be removed yet")
+    }
+}
+
+impl IrqHandler for Instance {
+    fn handle(&self) {
+        self.dev.ack_interrupt();
+        drain();
+    }
+}
+
+pub fn bind(dev: Device) -> Result<Arc<dyn Driver>, BindError> {
+    let dev: &'static Device = Box::leak(Box::new(dev));
+    if BOUND.swap(true, Ordering::Relaxed) {
         return Err(BindError::AlreadyBound);
     }
-    DEV.set(dev);
     let dma = dev.dma()?;
     dev.set_bus_master(true);
     let input = dev
@@ -124,14 +148,13 @@ pub fn bind(dev: &'static Device) -> Result<(), BindError> {
         return Err(BindError::NoMemory);
     }
     DEVICE.with(|d| *d = Some(input));
-    dev.register_irq(on_irq)?;
-    Ok(())
+    let instance = Arc::new(Instance { dev });
+    dev.attach(instance.clone())?;
+    Ok(instance)
 }
 
-fn on_irq() {
-    if let Some(dev) = DEV.get() {
-        dev.ack_interrupt();
-    }
+/// Moves the device's events into the queue and wakes the reader. Interrupt context.
+fn drain() {
     let now = kcore::timer::counter();
     let mut drained = 0;
     DEVICE.with(|d| {
