@@ -2,6 +2,10 @@
 //! docs/kernel/FATAL-FAULTS.md). Each kind ends in the fatal-fault path and, with `poweroff`
 //! on the command line, in a power-off the test harness can read. Never part of normal use.
 
+use core::sync::atomic::{AtomicU32, Ordering};
+
+use kcore::sync::SpinLock;
+
 use crate::sched;
 
 /// Raises the fault named by `kind` (`None` or `brk`: an unhandled breakpoint). Never returns.
@@ -44,6 +48,30 @@ pub fn run(kind: Option<&str>) -> ! {
             }
             panic!("crashtest: panic while cpu1 hangs holding the console lock");
         }
+        // Another CPU loops with interrupts masked: only the heartbeat can notice (watchdog).
+        Some("hang-masked") => {
+            if crate::smp::call_async(1, hang_masked).is_none() {
+                panic!("crashtest=hang-masked needs a second CPU (use -smp 2 or more)");
+            }
+            kprintln!(
+                "crashtest: cpu1 now loops with interrupts masked; the watchdog must stop us"
+            );
+            loop {
+                kcore::cpu::wait_for_interrupt();
+            }
+        }
+        // Two CPUs take two locks in opposite orders: both stop ticking, so only the bounded
+        // lock wait can notice (watchdog).
+        Some("hang-deadlock") => {
+            if crate::smp::call_async(1, deadlock_a_then_b).is_none() {
+                panic!("crashtest=hang-deadlock needs a second CPU (use -smp 2 or more)");
+            }
+            kprintln!(
+                "crashtest: cpu0 and cpu1 now deadlock on two locks; the watchdog must stop us"
+            );
+            deadlock_b_then_a();
+            unreachable!("a deadlock cannot return")
+        }
         Some(other) => panic!("crashtest: unknown kind \"{other}\""),
     }
     // The faulting instruction was not fatal (it must always be): make that visible.
@@ -52,4 +80,37 @@ pub fn run(kind: Option<&str>) -> ! {
 
 fn peer_hang() -> u64 {
     crate::console::crashtest_hold_forever()
+}
+
+fn hang_masked() -> u64 {
+    kcore::irq::without_interrupts(|| -> u64 {
+        loop {
+            core::hint::spin_loop();
+        }
+    })
+}
+
+static LOCK_A: SpinLock = SpinLock::new();
+static LOCK_B: SpinLock = SpinLock::new();
+/// CPUs that hold their first lock.
+static HOLDING: AtomicU32 = AtomicU32::new(0);
+
+/// Takes `first`, waits until the other CPU holds its first lock too, then takes `second`.
+fn take_both(first: &SpinLock, second: &SpinLock) {
+    first.with(|| {
+        HOLDING.fetch_add(1, Ordering::AcqRel);
+        while HOLDING.load(Ordering::Acquire) < 2 {
+            core::hint::spin_loop();
+        }
+        second.with(|| ());
+    });
+}
+
+fn deadlock_a_then_b() -> u64 {
+    take_both(&LOCK_A, &LOCK_B);
+    0
+}
+
+fn deadlock_b_then_a() {
+    take_both(&LOCK_B, &LOCK_A);
 }
