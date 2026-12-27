@@ -26,6 +26,17 @@ impl RamDisk {
         }
     }
 
+    /// A disk holding `data`, padded with zeros to whole sectors.
+    pub fn from_bytes(mut data: Vec<u8>) -> Self {
+        data.resize(data.len().next_multiple_of(SECTOR_SIZE), 0);
+        Self {
+            data: Mutex::new(data),
+            read_only: false,
+            flushes: Mutex::new(0),
+            down: AtomicBool::new(false),
+        }
+    }
+
     /// Sector `s` byte `j` holds `(s * 7 + j) as u8`: the same pattern the QEMU test disk uses
     /// (tools/make-test-disk.py), so a test can tell sectors apart.
     pub fn with_pattern(sectors: u64) -> Self {

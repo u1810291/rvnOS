@@ -1,0 +1,16 @@
+[package]
+name = "ext2"
+description = "Read-only ext2 filesystem over the block device class"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+blockdev.workspace = true
+vfs.workspace = true
+
+[dev-dependencies]
+blockdev = { workspace = true, features = ["mock"] }
+
+[lints]
+workspace = true

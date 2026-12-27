@@ -40,6 +40,14 @@ name = "elf"
 version = "0.1.0"
 
 [[package]]
+name = "ext2"
+version = "0.1.0"
+dependencies = [
+ "blockdev",
+ "vfs",
+]
+
+[[package]]
 name = "fdt"
 version = "0.1.0"
 
@@ -156,6 +164,10 @@ version = "0.1.0"
 dependencies = [
  "mmio",
 ]
+
+[[package]]
+name = "vfs"
+version = "0.1.0"
 
 [[package]]
 name = "virtio"
