@@ -127,6 +127,8 @@ mapping is not inherited.
 
 ## P3: threads, futexes, pipes, signals (size L)
 
+Design, approved on 2026-12-27: [`threads-pipes-signals.md`](../design/threads-pipes-signals.md).
+
 Order: threads in one process (today a process is one thread), futex wait and wake, pipes (they need
 P1's descriptors), then signals limited to kill, terminate, interrupt and child-exit. Detailed when
 P2 is done, because `exec` and `fork` fix the process structure it builds on. Threads also require framebuffer ownership to end with the
