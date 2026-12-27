@@ -6,7 +6,7 @@
 //! offset on every access, so the same region works with the early tables and with the real ones. Claims made before `mm::enable` are mapped as
 //! Device memory when the tables are built; later claims are mapped here, on demand.
 
-use mmio::MmioRegion;
+use mmio::{Io, MmioRegion};
 
 use crate::sync::IrqCell;
 
@@ -98,22 +98,89 @@ pub fn claim_mmio(base: u64, size: u64) -> Result<MmioRegion, ClaimError> {
     })
     .is_err()
     {
-        REGISTRY.with(|reg| {
-            let n = reg.claims_len;
-            if let Some(i) = reg.claims[..n]
-                .iter()
-                .position(|c| c.start == r.start && c.end == r.end)
-            {
-                reg.claims.swap(i, n - 1);
-                reg.claims_len -= 1;
-            }
-        });
+        release(r);
         return Err(ClaimError::MapFailed);
     }
     // SAFETY: the range is accessible at this physical address through the linear map (early
     // device block, or mapped as Device memory just above); it is not RAM the kernel knows about, and the registry has recorded
     // it as owned by this region alone, so no other MmioRegion covers any byte of it.
     Ok(unsafe { MmioRegion::new(r.start as usize, size as usize) })
+}
+
+/// Forgets the claim on exactly `r`.
+fn release(r: Range) {
+    REGISTRY.with(|reg| {
+        let n = reg.claims_len;
+        if let Some(i) = reg.claims[..n]
+            .iter()
+            .position(|c| c.start == r.start && c.end == r.end)
+        {
+            reg.claims.swap(i, n - 1);
+            reg.claims_len -= 1;
+        }
+    });
+}
+
+/// Device registers that go back to the pool when dropped, for drivers that can be removed.
+/// The region never leaves this type (only `Io` access is offered), so nothing can reach the
+/// registers after the claim is given up. The mapping stays: claiming the same range again
+/// finds it in place.
+pub struct OwnedMmio {
+    region: MmioRegion,
+    claim: Range,
+}
+
+/// [`claim_mmio`], released again when the result is dropped.
+pub fn claim_owned(base: u64, size: u64) -> Result<OwnedMmio, ClaimError> {
+    let claim = range(base, size)?;
+    Ok(OwnedMmio {
+        region: claim_mmio(base, size)?,
+        claim,
+    })
+}
+
+impl Drop for OwnedMmio {
+    fn drop(&mut self) {
+        release(self.claim);
+    }
+}
+
+impl Io for OwnedMmio {
+    fn size(&self) -> usize {
+        self.region.size()
+    }
+    #[inline]
+    fn read8(&self, offset: usize) -> u8 {
+        self.region.read8(offset)
+    }
+    #[inline]
+    fn write8(&self, offset: usize, value: u8) {
+        self.region.write8(offset, value)
+    }
+    #[inline]
+    fn read16(&self, offset: usize) -> u16 {
+        self.region.read16(offset)
+    }
+    #[inline]
+    fn write16(&self, offset: usize, value: u16) {
+        self.region.write16(offset, value)
+    }
+    #[inline]
+    fn read32(&self, offset: usize) -> u32 {
+        self.region.read32(offset)
+    }
+    #[inline]
+    fn write32(&self, offset: usize, value: u32) {
+        self.region.write32(offset, value)
+    }
+    #[inline]
+    fn read64(&self, offset: usize) -> u64 {
+        self.region.read64(offset)
+    }
+    #[inline]
+    fn write64(&self, offset: usize, value: u64) {
+        self.region.write64(offset, value)
+    }
 }
 
 /// Calls `f` with every claimed range (used to build the initial page tables).

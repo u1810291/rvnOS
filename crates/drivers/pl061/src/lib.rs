@@ -62,6 +62,12 @@ impl<I: Io> Pl061<I> {
         self.update(IE, pin, true);
     }
 
+    /// Masks `pin`'s interrupt and drops a pending one.
+    pub fn disable(&self, pin: u8) {
+        self.update(IE, pin, false);
+        self.io.write32(IC, 1 << pin);
+    }
+
     pub fn level(&self, pin: u8) -> bool {
         self.io.read32((1usize << pin) << 2) != 0
     }
@@ -98,6 +104,16 @@ mod tests {
         assert_eq!(g.io.get(IEV), 8, "rising");
         assert_eq!(g.io.get(IE), 8);
         assert!(g.configure_edge_input(8, Edge::Both).is_err());
+    }
+
+    #[test]
+    fn disabling_a_pin_leaves_the_others_enabled() {
+        let g = gpio();
+        g.enable(3);
+        g.enable(5);
+        g.disable(3);
+        assert_eq!(g.io.get(IE), 1 << 5);
+        assert_eq!(g.io.writes().last(), Some(&(IC, 1 << 3)));
     }
 
     #[test]

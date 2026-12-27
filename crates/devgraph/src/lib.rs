@@ -20,4 +20,4 @@ extern crate alloc;
 pub mod dt;
 mod engine;
 
-pub use engine::{Entry, Graph, NodeId, Outcome, ProbeError, Summary};
+pub use engine::{Entry, Graph, NodeId, Outcome, ProbeError, RebindError, RemoveError, Summary};

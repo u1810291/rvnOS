@@ -1,7 +1,6 @@
 # Writing a driver
 
-This describes the model that exists today (D1, plus D2.1 to D2.3). The rest of D2 (a `Driver`
-trait with `probe`/`remove`) will change the recipe below.
+This describes the model that exists today (D1, and D2 up to the `Driver` trait, D2.4).
 
 ## Rules
 
@@ -25,18 +24,35 @@ trait with `probe`/`remove`) will change the recipe below.
    written on a refused device, start-up state, each operation, interrupt acknowledge.
    Model any non-memory register behaviour (write-1-to-clear, read-clears) with
    `MockIo::on_write` or `script_reads`, or the tests will pass for the wrong reason.
-4. Add the kernel glue `kernel/src/<name>.rs`, modelled on `kernel/src/rtc.rs`:
+4. Add the kernel glue `kernel/src/<name>.rs`, modelled on `kernel/src/rtc.rs`. One value is one
+   device; keep no per-device state in statics:
    ```rust
-   pub fn probe(p: &Probe) -> Result<(), ProbeError> {
-       let dev = MyDriver::new(p.claim(0)?).map_err(|_| ProbeError::Failed("wrong device"))?;
-       DEV.set(dev);                                   // static BootCell
-       crate::interrupts::register_irq(p.node, 0, on_irq)?;
-       Ok(())
+   pub struct My { chip: MyDriver<OwnedMmio>, line: Line }
+
+   impl Driver for My {
+       fn probe(p: &Probe) -> Result<Arc<Self>, ProbeError> {
+           let my = Arc::new(My {
+               chip: MyDriver::new(p.claim_owned(0)?).map_err(ProbeError::Failed)?,
+               line: p.irq(0)?,
+           });
+           my.line.attach(my.clone())?;
+           Ok(my)
+       }
+       fn remove(&self) -> Result<(), &'static str> {
+           self.line.release().map_err(|e| e.as_str())?; // first: no handler runs after this
+           self.chip.stop();
+           Ok(())
+       }
    }
-   fn on_irq() { if let Some(d) = DEV.get() { d.acknowledge(); } }
+
+   impl IrqHandler for My {
+       fn handle(&self) { self.chip.acknowledge(); }
+   }
    ```
+   `remove` must also withdraw the device from any list consumers find it in. Do not hold a lock
+   that `handle` takes while calling `release`: it waits for the handler.
 5. Add one line to `DRIVERS` in `kernel/src/devices.rs`:
-   `driver("my-device", &["vendor,my-device"], crate::my_device::probe)`.
+   `driver::<crate::my_device::My>("my-device", &["vendor,my-device"])`.
 6. Run `cargo test`, `cargo kclippy`, `scripts/test-qemu.sh`.
 
 ## Checklist before a pull request
@@ -44,12 +60,11 @@ trait with `probe`/`remove`) will change the recipe below.
 - [ ] Source for every hardware fact, in the crate's doc comment
 - [ ] Host tests for the failure paths, not only the success path
 - [ ] Interrupt handler acknowledges the device and does no blocking work
-- [ ] A QEMU self-test if the device exists in QEMU
+- [ ] A QEMU self-test if the device exists in QEMU, including `unbind` and `bind`
 - [ ] `docs/` updated if the device adds a new rule or limit
 
 ## Limits today
 
-One instance per driver (state is a static), except disks: `kernel/src/block.rs` is the model for
-per-instance state (D2.3); interrupt handlers may carry their device
-(`interrupts::IrqHandler`, D2.2); no
-remove, suspend or resume; no clock, reset or regulator consumer API. See INVESTIGATION.md.
+Drivers listed as `fixed` in `DRIVERS` predate the trait: one instance (except disks) and no
+removal. There is no shutdown, suspend or resume hook, and no clock, reset or regulator consumer
+API. Interrupt lines are not shared. See IMPLEMENTATION-PLAN.md.

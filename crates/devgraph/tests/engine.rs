@@ -1,4 +1,4 @@
-use devgraph::{Graph, Outcome, ProbeError};
+use devgraph::{Graph, Outcome, ProbeError, RebindError, RemoveError};
 use std::cell::Cell;
 
 fn clock() -> impl Fn() -> u64 {
@@ -186,4 +186,64 @@ fn optional_edges_order_but_never_block() {
     });
     assert_eq!(order, ["a", "b"]);
     assert_eq!(g.entries()[b].outcome, Outcome::Bound);
+}
+
+#[test]
+fn a_supplier_is_removed_after_and_rebound_before_its_consumer() {
+    let mut g = Graph::new();
+    let [gpio, keys] = ["gpio", "keys"].map(|n| g.add(n));
+    g.depend(keys, gpio);
+    g.run(1000, clock(), |_, _, _| Ok(()));
+
+    assert_eq!(g.check_remove(gpio), Err(RemoveError::InUse { by: keys }));
+    assert_eq!(g.check_remove(keys), Ok(()));
+    g.mark_removed(keys);
+    assert_eq!(g.check_remove(keys), Err(RemoveError::NotBound), "twice");
+    assert_eq!(g.check_remove(gpio), Ok(()));
+    g.mark_removed(gpio);
+    let s = g.summary();
+    assert_eq!((s.bound, s.removed), (0, 2));
+    assert!(s.healthy(), "a requested removal is not a failure");
+
+    let blocked = Err(RebindError::SupplierNotReady { supplier: gpio });
+    assert_eq!(g.check_rebind(keys), blocked);
+    assert_eq!(g.check_rebind(gpio), Ok(()));
+    g.record(gpio, 0, 10, 1000, Err(ProbeError::TimedOut));
+    assert_eq!(g.check_rebind(keys), blocked, "a failed probe is not ready");
+    assert_eq!(
+        g.check_rebind(gpio),
+        Ok(()),
+        "a failed probe may be retried"
+    );
+    g.record(gpio, 0, 10, 1000, Ok(()));
+    assert_eq!(g.check_rebind(gpio), Err(RebindError::AlreadyBound));
+    assert_eq!(g.check_rebind(keys), Ok(()));
+}
+
+#[test]
+fn an_optional_supplier_in_use_is_not_removed() {
+    let mut g = Graph::new();
+    let [clock_ctl, uart] = ["clock", "uart"].map(|n| g.add(n));
+    g.depend_optional(uart, clock_ctl);
+    g.run(1000, clock(), |_, _, _| Ok(()));
+    assert_eq!(
+        g.check_remove(clock_ctl),
+        Err(RemoveError::InUse { by: uart })
+    );
+    g.mark_removed(uart);
+    g.mark_removed(clock_ctl);
+    assert_eq!(g.check_rebind(uart), Ok(()), "never required");
+}
+
+#[test]
+fn early_and_cyclic_devices_have_no_lifecycle() {
+    let mut g = Graph::new();
+    let [console, a, b] = ["console", "a", "b"].map(|n| g.add(n));
+    g.depend(a, b);
+    g.depend(b, a);
+    g.mark_early(console);
+    g.run(1000, clock(), |_, _, _| Ok(()));
+    assert_eq!(g.check_remove(console), Err(RemoveError::NotBound));
+    assert_eq!(g.check_rebind(console), Err(RebindError::AlreadyBound));
+    assert_eq!(g.check_rebind(a), Err(RebindError::NotProbeable));
 }

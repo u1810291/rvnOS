@@ -15,19 +15,22 @@
 //! saved 1.6 s on the 2016 Pixel by trimming bootloader UART logging).
 
 use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use devgraph::dt::{self, DriverMatch, DtGraph};
-use devgraph::{Outcome, ProbeError, Summary};
+use devgraph::{NodeId, Outcome, ProbeError, RebindError, RemoveError, Summary};
 use fdt::{Fdt, Node};
-use kcore::resources::claim_mmio;
-use kcore::sync::BootCell;
+use kcore::resources::{OwnedMmio, claim_mmio, claim_owned};
+use kcore::sync::{BootCell, IrqCell};
 use mmio::MmioRegion;
 use pl011::Pl011;
 use samsung_uart::SamsungUart;
 
 use crate::cmdline::Cmdline;
 use crate::console::EarlyConsole;
+use crate::interrupts::Line;
+use crate::wait::SleepLock;
 
 pub const PROBE_BUDGET_MS: u64 = 50;
 
@@ -46,20 +49,76 @@ impl Probe {
             .ok_or(ProbeError::Failed("no CPU-addressable reg"))?;
         claim_mmio(reg.base, reg.size).map_err(|_| ProbeError::Failed("MMIO claim refused"))
     }
+
+    /// As [`Self::claim`], given back when the driver instance is dropped.
+    pub fn claim_owned(&self, index: usize) -> Result<OwnedMmio, ProbeError> {
+        let reg = self
+            .node
+            .mmio_region(index)
+            .ok_or(ProbeError::Failed("no CPU-addressable reg"))?;
+        claim_owned(reg.base, reg.size).map_err(|_| ProbeError::Failed("MMIO claim refused"))
+    }
+
+    /// The node's interrupt `index`, to [`Line::attach`] a handler to.
+    pub fn irq(&self, index: usize) -> Result<Line, ProbeError> {
+        crate::interrupts::resolve(self.node, index)
+    }
 }
 
-pub struct Driver {
+/// A driver whose value is one bound device: all of the device's state is in it, so a driver
+/// binds any number of devices, and each can be removed and bound again ([`unbind`],
+/// [`bind`]).
+pub trait Driver: Send + Sync {
+    /// Sets the device up. On an error everything acquired must be given back, which
+    /// `OwnedMmio` and dropping the half-built value do.
+    fn probe(p: &Probe) -> Result<Arc<Self>, ProbeError>
+    where
+        Self: Sized;
+
+    /// Stops the device: no interrupt, no DMA, no longer offered to consumers. On an error the
+    /// device must still work. Called from a thread; devices that depend on this one are
+    /// already removed. The registers are given back when the last reference drops.
+    fn remove(&self) -> Result<(), &'static str>;
+}
+
+#[derive(Clone, Copy)]
+enum ProbeFn {
+    Instance(fn(&Probe) -> Result<Arc<dyn Driver>, ProbeError>),
+    /// A driver that keeps its state in statics and stays for the whole boot.
+    Fixed(fn(&Probe) -> Result<(), ProbeError>),
+}
+
+pub struct DriverEntry {
     pub name: &'static str,
     pub matches: DriverMatch<'static>,
-    pub probe: fn(&Probe) -> Result<(), ProbeError>,
+    probe: ProbeFn,
 }
 
-const fn driver(
+fn probe_instance<D: Driver + 'static>(p: &Probe) -> Result<Arc<dyn Driver>, ProbeError> {
+    D::probe(p).map(|d| d as Arc<dyn Driver>)
+}
+
+const fn driver<D: Driver + 'static>(
+    name: &'static str,
+    compatible: &'static [&'static str],
+) -> DriverEntry {
+    entry(name, compatible, ProbeFn::Instance(probe_instance::<D>))
+}
+
+const fn fixed(
     name: &'static str,
     compatible: &'static [&'static str],
     probe: fn(&Probe) -> Result<(), ProbeError>,
-) -> Driver {
-    Driver {
+) -> DriverEntry {
+    entry(name, compatible, ProbeFn::Fixed(probe))
+}
+
+const fn entry(
+    name: &'static str,
+    compatible: &'static [&'static str],
+    probe: ProbeFn,
+) -> DriverEntry {
+    DriverEntry {
         name,
         matches: DriverMatch {
             compatible,
@@ -69,22 +128,22 @@ const fn driver(
     }
 }
 
-pub static DRIVERS: &[Driver] = &[
-    driver("gic-v3", &["arm,gic-v3"], crate::interrupts::probe),
-    driver(
+pub static DRIVERS: &[DriverEntry] = &[
+    fixed("gic-v3", &["arm,gic-v3"], crate::interrupts::probe),
+    fixed(
         "arm-timer",
         &["arm,armv8-timer", "arm,armv7-timer"],
         crate::tick::probe,
     ),
-    driver("pl031-rtc", &["arm,pl031"], crate::rtc::probe),
-    driver("pl061-gpio", &["arm,pl061"], crate::gpio::probe),
-    driver("gpio-keys", &["gpio-keys"], crate::gpio::keys_probe),
-    driver("virtio-mmio", &["virtio,mmio"], crate::virtio::probe),
-    driver("smmu-v3", &["arm,smmu-v3"], crate::iommu::probe),
-    driver("pci-host", &["pci-host-ecam-generic"], crate::pci::probe),
-    driver("pl011", &["arm,pl011"], secondary_uart),
-    driver("gs101-uart", &["google,gs101-uart"], secondary_uart),
-    driver(
+    driver::<crate::rtc::Rtc>("pl031-rtc", &["arm,pl031"]),
+    driver::<crate::gpio::Gpio>("pl061-gpio", &["arm,pl061"]),
+    driver::<crate::gpio::GpioKeys>("gpio-keys", &["gpio-keys"]),
+    fixed("virtio-mmio", &["virtio,mmio"], crate::virtio::probe),
+    fixed("smmu-v3", &["arm,smmu-v3"], crate::iommu::probe),
+    fixed("pci-host", &["pci-host-ecam-generic"], crate::pci::probe),
+    fixed("pl011", &["arm,pl011"], secondary_uart),
+    fixed("gs101-uart", &["google,gs101-uart"], secondary_uart),
+    fixed(
         "psci",
         &["arm,psci-1.0", "arm,psci-0.2", "arm,psci"],
         no_psci,
@@ -119,11 +178,17 @@ pub fn console_from_dt(fdt: &Fdt) -> Result<EarlyConsole, &'static str> {
 }
 
 struct Devices {
-    graph: DtGraph<'static>,
-    summary: Summary,
+    fdt: Fdt<'static>,
+    graph: IrqCell<DtGraph<'static>>,
+    /// The instance of every bound [`Driver`].
+    instances: IrqCell<Instances>,
+    /// Held across [`bind`] and [`unbind`]: one change to the graph at a time.
+    changing: SleepLock<()>,
     fault: Option<&'static str>,
     verbose: bool,
 }
+
+type Instances = BTreeMap<NodeId, Arc<dyn Driver>>;
 
 static DEVICES: BootCell<Devices> = BootCell::new();
 
@@ -148,28 +213,160 @@ pub fn probe_all(fdt: Fdt<'static>, cmdline: &Cmdline<'static>) -> Summary {
         g.graph.mark_early(id);
     }
     let fault = cmdline.value("devgraph.fail");
-    let budget = kcore::timer::frequency() * PROBE_BUDGET_MS / 1000;
+    let mut instances = Instances::new();
     let summary = g
         .graph
-        .run(budget, kcore::timer::counter, |_, b, _deadline| {
+        .run(budget(), kcore::timer::counter, |id, b, _deadline| {
             if fault.is_some_and(|c| b.node.is_compatible(c)) {
                 return Err(ProbeError::TimedOut); // injected
             }
-            (DRIVERS[b.driver].probe)(&Probe { node: b.node, fdt })
+            let p = Probe { node: b.node, fdt };
+            match DRIVERS[b.driver].probe {
+                ProbeFn::Instance(probe) => {
+                    instances.insert(id, probe(&p)?);
+                    Ok(())
+                }
+                ProbeFn::Fixed(probe) => probe(&p),
+            }
         });
     crate::timeline::mark("probed");
     let devices = DEVICES.set(Devices {
-        graph: g,
-        summary,
+        fdt,
+        graph: IrqCell::new(g),
+        instances: IrqCell::new(instances),
+        changing: SleepLock::new(),
         fault,
         verbose: cmdline.has("devgraph.verbose"),
     });
+    devices.changing.install(());
     print_devices(devices, !devices.verbose);
     summary
 }
 
 pub fn summary() -> Option<(Summary, Option<&'static str>)> {
-    DEVICES.get().map(|d| (d.summary, d.fault))
+    DEVICES
+        .get()
+        .map(|d| (d.graph.with(|g| g.graph.summary()), d.fault))
+}
+
+fn budget() -> u64 {
+    kcore::timer::frequency() * PROBE_BUDGET_MS / 1000
+}
+
+/// Why [`bind`] or [`unbind`] did nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LifecycleError {
+    /// No such device-tree node, or no driver for it.
+    NoDevice,
+    /// The driver stays for the whole boot (it does not implement [`Driver`]).
+    Fixed,
+    Remove(RemoveError),
+    Rebind(RebindError),
+    /// The driver could not stop the device; it is still bound.
+    Refused(&'static str),
+    Probe(ProbeError),
+}
+
+impl core::fmt::Display for LifecycleError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let device = |f: &mut core::fmt::Formatter<'_>, why: &str, id: NodeId| match DEVICES
+            .get()
+            .map(|d| d.graph.with(|g| g.graph.entries()[id].payload.node))
+        {
+            Some(node) => write!(f, "{why} {}", node.path()),
+            None => f.write_str(why),
+        };
+        match *self {
+            Self::NoDevice => f.write_str("no such device"),
+            Self::Fixed => f.write_str("its driver cannot be removed or bound again"),
+            Self::Remove(RemoveError::NotBound) => f.write_str("not bound"),
+            Self::Remove(RemoveError::InUse { by }) => device(f, "in use by", by),
+            Self::Rebind(RebindError::AlreadyBound) => f.write_str("already bound"),
+            Self::Rebind(RebindError::NotProbeable) => f.write_str("in a dependency cycle"),
+            Self::Rebind(RebindError::SupplierNotReady { supplier }) => {
+                device(f, "needs", supplier)
+            }
+            Self::Refused(why) | Self::Probe(ProbeError::Failed(why)) => f.write_str(why),
+            Self::Probe(ProbeError::Absent) => f.write_str("device absent"),
+            Self::Probe(ProbeError::TimedOut) => f.write_str("probe timed out"),
+        }
+    }
+}
+
+impl Devices {
+    fn find(&self, path: &str) -> Result<(NodeId, dt::Binding<'static>), LifecycleError> {
+        let bindings: Vec<dt::Binding> = self
+            .graph
+            .with(|g| g.graph.entries().iter().map(|e| e.payload).collect());
+        bindings
+            .into_iter()
+            .enumerate()
+            .find(|(_, b)| alloc::format!("{}", b.node.path()) == path)
+            .ok_or(LifecycleError::NoDevice)
+    }
+}
+
+/// Removes the driver from the device at `path`. Refused while a device that depends on it is
+/// bound. Call from a thread.
+pub fn unbind(path: &str) -> Result<(), LifecycleError> {
+    let d = DEVICES.get().ok_or(LifecycleError::NoDevice)?;
+    let _changing = d.changing.lock();
+    let (id, binding) = d.find(path)?;
+    if matches!(DRIVERS[binding.driver].probe, ProbeFn::Fixed(_)) {
+        return Err(LifecycleError::Fixed);
+    }
+    d.graph
+        .with(|g| g.graph.check_remove(id))
+        .map_err(LifecycleError::Remove)?;
+    let instance = d
+        .instances
+        .with(|i| i.get(&id).cloned())
+        .ok_or(LifecycleError::Remove(RemoveError::NotBound))?;
+    instance.remove().map_err(LifecycleError::Refused)?;
+    d.graph.with(|g| g.graph.mark_removed(id));
+    // Both references go here, outside the locks: usually the last ones, which gives the
+    // registers back.
+    drop(d.instances.with(|i| i.remove(&id)));
+    drop(instance);
+    Ok(())
+}
+
+/// Probes the device at `path` again after [`unbind`] or a failed probe. Refused until its
+/// suppliers are bound. Call from a thread.
+pub fn bind(path: &str) -> Result<(), LifecycleError> {
+    let d = DEVICES.get().ok_or(LifecycleError::NoDevice)?;
+    let _changing = d.changing.lock();
+    let (id, binding) = d.find(path)?;
+    let ProbeFn::Instance(probe) = DRIVERS[binding.driver].probe else {
+        return Err(LifecycleError::Fixed);
+    };
+    d.graph
+        .with(|g| g.graph.check_rebind(id))
+        .map_err(LifecycleError::Rebind)?;
+    let start = kcore::timer::counter();
+    let result = probe(&Probe {
+        node: binding.node,
+        fdt: d.fdt,
+    });
+    let end = kcore::timer::counter();
+    let result = result.map(|instance| {
+        d.instances.with(|i| i.insert(id, instance));
+    });
+    d.graph
+        .with(|g| g.graph.record(id, start, end, budget(), result));
+    result.map_err(LifecycleError::Probe)
+}
+
+/// Path of the first device that driver `driver` matches.
+pub fn path_of(driver: &str) -> Option<alloc::string::String> {
+    let node = DEVICES.get()?.graph.with(|g| {
+        g.graph
+            .entries()
+            .iter()
+            .find(|e| DRIVERS[e.payload.driver].name == driver)
+            .map(|e| e.payload.node)
+    })?;
+    Some(alloc::format!("{}", node.path()))
 }
 
 pub fn print() {
@@ -180,9 +377,11 @@ pub fn print() {
 
 /// `quiet`: only nodes that are not bound or early (failures, timeouts, skips, cycles).
 fn print_devices(d: &Devices, quiet: bool) {
-    let s = &d.summary;
+    // A copy: printing takes too long to hold the lock (it masks interrupts).
+    let graph = d.graph.with(|g| g.clone());
+    let s = graph.graph.summary();
     let freq = kcore::timer::frequency();
-    let entries = d.graph.graph.entries();
+    let entries = graph.graph.entries();
     let total: u64 = entries.iter().map(|e| e.end.saturating_sub(e.start)).sum();
     kprintln!(
         "  devices    : {} nodes in {} waves: {} bound, {} early, {} absent; {} failed, {} timed out, {} skipped, {} in cycles; {} optional edges relaxed; probes {} us",
@@ -252,7 +451,7 @@ fn print_devices(d: &Devices, quiet: bool) {
         kprintln!("  devices    : {n} {name} node(s) absent (empty slot or no device)");
     }
     let mut suppliers: BTreeMap<usize, (Node<'static>, usize)> = BTreeMap::new();
-    for u in &d.graph.unmanaged {
+    for u in &graph.unmanaged {
         suppliers
             .entry(u.supplier.offset())
             .or_insert((u.supplier, 0))

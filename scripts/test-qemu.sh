@@ -197,16 +197,24 @@ check "rtc alarm interrupt (SPI)" '[[ $status -eq 0 ]] && grep -q "TEST rtc-alar
 check "no lost wake-ups across 1,000,000 cross-CPU park/unpark hand-offs" '[[ $status -eq 0 ]] && grep -q "TEST sched-wakeup: PASS (1000000 park/unpark hand-offs .*none lost" "$log"'
 
 # Power button: QEMU system_powerdown pulses PL061 GPIO 3 -> gpio-keys -> orderly power-off.
-log="$OUT/power-key.log"; status=0
+# The second run presses it after the self-test removed and rebound both drivers (D2.4).
+power_key() { # name, append
+log="$OUT/$1.log"; status=0
 sock="$(mktemp -u "${TMPDIR:-/tmp}/qemu-mon.XXXXXX").sock"
-scripts/qemu.sh --timeout 30 -- -monitor "unix:$sock,server,nowait" </dev/null >"$log" 2>&1 &
+scripts/qemu.sh --smp 4 --timeout 60 --append "$2" -- -monitor "unix:$sock,server,nowait" </dev/null >"$log" 2>&1 &
 qpid=$!
-for _ in $(seq 1 100); do grep -q "shell: type" "$log" 2>/dev/null && break; sleep 0.1; done
+for _ in $(seq 1 400); do grep -q "shell: type" "$log" 2>/dev/null && break; sleep 0.1; done
 echo system_powerdown | python3 tools/qmon.py "$sock" >/dev/null 2>&1 || true
 wait "$qpid" || status=$?
 rm -f "$sock"
+}
+power_key power-key ""
 check "power key (system_powerdown -> GPIO 3 -> PSCI off)" \
   '[[ $status -eq 0 ]] && grep -q "gpio-keys: power key pressed (GPIO 3)" "$log" && grep -q "power: PSCI SYSTEM_OFF" "$log"'
+
+power_key power-key-rebound "selftest"
+check "power key after its drivers were removed and bound again" \
+  '[[ $status -eq 0 ]] && grep -q "TEST driver-rebind: PASS" "$log" && grep -q "TEST driver-suppliers: PASS" "$log" && grep -q "gpio-keys: power key pressed (GPIO 3)" "$log" && grep -q "power: PSCI SYSTEM_OFF" "$log"'
 
 # Uniprocessor path still works: one CPU, and SMP disabled on four.
 log="$OUT/up.log"; status=0

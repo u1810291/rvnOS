@@ -32,6 +32,7 @@ pub struct Unmanaged<'a> {
     pub property: &'a str,
 }
 
+#[derive(Clone)]
 pub struct DtGraph<'a> {
     pub graph: Graph<Binding<'a>>,
     pub unmanaged: Vec<Unmanaged<'a>>,

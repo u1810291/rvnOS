@@ -31,6 +31,8 @@ pub enum Outcome {
     },
     /// In, or downstream of, a dependency cycle: never probed.
     Cycle,
+    /// Was bound, then removed on request; can be bound again.
+    Removed,
 }
 
 impl Outcome {
@@ -48,8 +50,30 @@ impl Outcome {
             Outcome::TimedOut => "TIMEOUT",
             Outcome::Skipped { .. } => "SKIPPED",
             Outcome::Cycle => "CYCLE",
+            Outcome::Removed => "removed",
         }
     }
+}
+
+/// Why a device cannot be removed now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoveError {
+    /// Not bound by the graph (never bound, already removed, or bound before the graph ran).
+    NotBound,
+    /// `by` is bound and was probed on top of this device: remove it first.
+    InUse { by: NodeId },
+}
+
+/// Why a device cannot be bound again now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RebindError {
+    AlreadyBound,
+    /// Never probed: in a dependency cycle, or the graph has not run.
+    NotProbeable,
+    /// A required supplier is not bound: bind it first.
+    SupplierNotReady {
+        supplier: NodeId,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -83,6 +107,7 @@ pub struct Summary {
     pub timed_out: usize,
     pub skipped: usize,
     pub cycle: usize,
+    pub removed: usize,
     pub over_budget: usize,
     /// Optional edges dropped to break cycles.
     pub relaxed: usize,
@@ -253,18 +278,67 @@ impl<T> Graph<T> {
             let start = now();
             let result = probe(id, &self.entries[id].payload, start.saturating_add(budget));
             let end = now();
-            let e = &mut self.entries[id];
-            e.start = start;
-            e.end = end;
-            e.over_budget = end.saturating_sub(start) > budget;
-            e.outcome = match result {
-                Ok(()) => Outcome::Bound,
-                Err(ProbeError::Absent) => Outcome::Absent,
-                Err(ProbeError::Failed(why)) => Outcome::Failed(why),
-                Err(ProbeError::TimedOut) => Outcome::TimedOut,
-            };
+            self.record(id, start, end, budget, result);
         }
         self.summary()
+    }
+
+    /// Records the result of probing `id` between counter values `start` and `end`.
+    pub fn record(
+        &mut self,
+        id: NodeId,
+        start: u64,
+        end: u64,
+        budget: u64,
+        result: Result<(), ProbeError>,
+    ) {
+        let e = &mut self.entries[id];
+        e.start = start;
+        e.end = end;
+        e.over_budget = end.saturating_sub(start) > budget;
+        e.outcome = match result {
+            Ok(()) => Outcome::Bound,
+            Err(ProbeError::Absent) => Outcome::Absent,
+            Err(ProbeError::Failed(why)) => Outcome::Failed(why),
+            Err(ProbeError::TimedOut) => Outcome::TimedOut,
+        };
+    }
+
+    /// Whether `id` may be removed: bound, and no bound device was probed on top of it. An
+    /// optional supplier counts as used too: the consumer was probed after it and may hold it.
+    pub fn check_remove(&self, id: NodeId) -> Result<(), RemoveError> {
+        if self.entries[id].outcome != Outcome::Bound {
+            return Err(RemoveError::NotBound);
+        }
+        match self.entries.iter().position(|e| {
+            e.outcome.is_ready() && (e.deps.contains(&id) || e.optional.contains(&id))
+        }) {
+            Some(by) => Err(RemoveError::InUse { by }),
+            None => Ok(()),
+        }
+    }
+
+    /// Records that the driver of `id` let go of it (after [`Self::check_remove`]).
+    pub fn mark_removed(&mut self, id: NodeId) {
+        self.entries[id].outcome = Outcome::Removed;
+    }
+
+    /// Whether `id` may be probed (again): not bound, and every required supplier ready.
+    pub fn check_rebind(&self, id: NodeId) -> Result<(), RebindError> {
+        let e = &self.entries[id];
+        match e.outcome {
+            Outcome::Early | Outcome::Bound => return Err(RebindError::AlreadyBound),
+            Outcome::Pending | Outcome::Cycle => return Err(RebindError::NotProbeable),
+            _ => {}
+        }
+        match e
+            .deps
+            .iter()
+            .find(|&&d| !self.entries[d].outcome.is_ready())
+        {
+            Some(&supplier) => Err(RebindError::SupplierNotReady { supplier }),
+            None => Ok(()),
+        }
     }
 
     pub fn summary(&self) -> Summary {
@@ -287,6 +361,7 @@ impl<T> Graph<T> {
                 Outcome::TimedOut => s.timed_out += 1,
                 Outcome::Skipped { .. } => s.skipped += 1,
                 Outcome::Cycle => s.cycle += 1,
+                Outcome::Removed => s.removed += 1,
                 Outcome::Pending => {}
             }
             s.over_budget += usize::from(e.over_budget);
