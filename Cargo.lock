@@ -21,6 +21,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "driver-template"
+version = "0.1.0"
+dependencies = [
+ "mmio",
+]
+
+[[package]]
 name = "elf"
 version = "0.1.0"
 
