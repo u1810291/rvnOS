@@ -183,12 +183,20 @@ routines use `LDTR`/`STTR`, which PAN does not affect.
     its user region and nothing else.
   - Threads hold their address space by `Arc`. The context switch loads TTBR0 (root plus
     ASID) when it differs; the kernel's TTBR1 entries are global, so no flush is needed.
-  - FP/SIMD state (q0-q31, FPSR, FPCR) is per user thread and swapped in `switch_to`; the
-    kernel is soft-float and never touches those registers.
+  - FP/SIMD state (q0-q31, FPSR, FPCR) and `TPIDR_EL0` are per user thread and swapped in
+    `switch_to`; the kernel is soft-float and uses none of them. `TPIDRRO_EL0` is zero.
   - Teardown broadcasts `TLBI ASIDE1IS` before anything is reused.
+- **Loader and process start** ([`processes-from-disk.md`](processes-from-disk.md)).
+  - A program is an ELF held by the kernel (the embedded `init`) or a file read whole from the
+    root filesystem. It is untrusted: `crates/elf` refuses unsafe layouts before anything is
+    mapped, and writable and executable segments among them.
+  - After the last write, the executable pages are cleaned to the point of unification and all
+    instruction caches invalidated (`AddressSpace::sync_instructions`).
+  - Every program starts with `x0` = argc, `x1` = argv (on its stack, at `sp`), every other
+    register zero.
 - **Kernel/user boundary.**
   - EL0 enters the kernel only through exceptions. `SVC` is a syscall (number in x8, args in
-    x0–x2, result in x0).
+    x0–x3, result in x0).
   - Every other synchronous EL0 exception kills only the faulting process.
   - IRQs from EL0 preempt like any other. A pending kill is applied just before returning to
     EL0.
@@ -257,6 +265,7 @@ routines use `LDTR`/`STTR`, which PAN does not affect.
 - **User interface.** System calls:
   - files (read-only, [`filesystem.md`](filesystem.md)): `open`, `read`, `close`, `lseek`,
     `fstat`, `getdents`, with a descriptor table per process;
+  - `spawn(path, len, args, args_len)`: starts a program from disk and returns its pid;
   - `read_input`: blocking, evdev-style events stamped in µs since kernel entry;
   - `display_info`;
   - `fb_map(va)`: maps the framebuffer read-write into the caller, which becomes the

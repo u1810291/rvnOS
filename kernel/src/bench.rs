@@ -53,8 +53,8 @@ fn run_process(mode: u64) -> Option<Status> {
         .and_then(|p| process::wait(p, LIMIT_MS))
 }
 
-/// Process start, fault handling and isolation. Ours is driven from the kernel (there is no
-/// spawn system call): the Linux side re-executes itself, see tools/linux-bench.
+/// Process start, fault handling and isolation. Ours is driven from the kernel, with the
+/// embedded program (no file is read); the Linux side re-executes itself, see tools/linux-bench.
 fn process_scenarios() -> bool {
     use benchcore::iters;
     let start = kcore::timer::counter();

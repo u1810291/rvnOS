@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Makes the root filesystem image the kernel's tests boot with: the files of the ext2 test
+# images (tools/ext2-common.sh), the user programs as built now (/sbin/init, /bin/args,
+# /bin/spawner, /bin/tpidr) and programs that must be refused or are written by hand.
+# Usage: scripts/make-root-image.sh OUT
+# Needs e2fsprogs (mke2fs, e2fsck); without it: exit status 3.
+set -euo pipefail
+[[ $# -eq 1 ]] || { echo "usage: scripts/make-root-image.sh OUT" >&2; exit 2; }
+out="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
+root="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=tools/ext2-common.sh
+. "$root/tools/ext2-common.sh"
+find_e2fsprogs
+[[ -f "$HOME/.cargo/env" ]] && . "$HOME/.cargo/env"
+
+# The same build as kernel/build.rs, so after a kernel build there is nothing left to compile.
+target=aarch64-unknown-none
+(cd "$root/user" && env -u CARGO_ENCODED_RUSTFLAGS -u RUSTFLAGS -u CARGO_TARGET_DIR \
+    -u CARGO_BUILD_TARGET cargo build -q --release --target "$target" -p init -p progs \
+    --target-dir "$root/target/user")
+built="$root/target/user/$target/release"
+strip="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/llvm-strip"
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+src="$work/src"
+ext2_content "$src"
+mkdir -p "$src/sbin" "$src/bin"
+cp "$built/init" "$src/sbin/init"
+for program in args spawner tpidr; do
+    cp "$built/$program" "$src/bin/$program"
+done
+if [[ -x $strip ]]; then
+    "$strip" "$src/sbin/init" "$src"/bin/*
+fi
+python3 -I - "$src/bin" <<'PY'
+import struct, sys
+bin = sys.argv[1]
+
+
+def elf(code, memsz=None, flags=5):
+    """A static PIE of one segment at 0x1000 (System V gABI, ELF64; EM_AARCH64 = 183)."""
+    offset = 64 + 56
+    header = struct.pack("<4sBBB9xHHIQQQIHHHHHH", b"\x7fELF", 2, 1, 1, 3, 183, 1,
+                         0x1000, 64, 0, 0, 64, 56, 1, 0, 0, 0)
+    segment = struct.pack("<IIQQQQQQ", 1, flags, offset, 0x1000, 0x1000, len(code),
+                          memsz or len(code), 0x1000)
+    return header + segment + code
+
+
+def exits(status):
+    """exit(status): movz x0, #status; movz x8, #0; svc #0 (Arm ARM, A64 encodings)."""
+    return struct.pack("<III", 0xD2800000 | status << 5, 0xD2800008, 0xD4000001)
+
+
+files = {
+    "code1": elf(exits(11)),
+    "code2": elf(exits(22)),
+    # 32 MiB of memory from a few bytes of file.
+    "big": elf(exits(0), memsz=32 << 20),
+    # Writable and executable: never loaded.
+    "wx": elf(exits(0), flags=7),
+    "notelf": b"#!/bin/sh\necho not an ELF\n",
+    "truncated": open(bin + "/args", "rb").read(200),
+}
+for name, data in files.items():
+    with open(f"{bin}/{name}", "wb") as f:
+        f.write(data)
+# One byte more than the largest program file (kernel/src/process.rs, MAX_FILE).
+with open(bin + "/huge", "wb") as f:
+    f.truncate((4 << 20) + 1)
+PY
+ext2_fixed "$src"
+
+uuid=11111111-2222-3333-4444-555555555555
+rm -f "$out"
+"$bin/mke2fs" -q -F -N 128 -m 0 -U "$uuid" -b 1024 -t ext2 -O "none,filetype,sparse_super" \
+    -E "root_owner=0:0,hash_seed=$uuid" -d "$src" "$out" 8m
+checked="$("$bin/e2fsck" -fn "$out" 2>&1)" || { echo "$checked" >&2; exit 1; }

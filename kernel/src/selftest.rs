@@ -1627,7 +1627,7 @@ fn user_tests(r: &mut Results) {
     sched::sleep_ms(2000);
     let switches: Vec<u64> = sched::threads()
         .into_iter()
-        .filter(|t| t.name.starts_with("regs-"))
+        .filter(|t| t.name.as_str().starts_with("regs-"))
         .map(|t| t.switches)
         .collect();
     for p in &spinners {

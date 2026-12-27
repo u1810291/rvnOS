@@ -5,6 +5,10 @@
 //! copy through `kcore::user::copy_*_user`, which check EL0 permissions and turn faults into
 //! `EFAULT`. Any other exception from EL0 kills only the faulting process.
 //!
+//! A program starts with `x0` = argc and `x1` = argv on its stack (`proc::stack_image`), every
+//! other register zero. It comes from bytes the kernel holds ([`spawn`]) or from a file
+//! ([`spawn_path`], the `spawn` call).
+//!
 //! Files are read through `open`, `read` and the calls after them (`crate::files`); each
 //! process has its own descriptor table, emptied when it ends.
 //!
@@ -14,25 +18,30 @@
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use kcore::exception::{Esr, TrapFrame};
-use kcore::mm::{AddressSpace, USER_BASE, USER_TOP};
+use kcore::mm::{AddressSpace, USER_BASE, USER_TOP, UserMapError};
 use kcore::sync::IrqCell;
 use mm::paging::Attributes;
-use vfs::Descriptors;
+use proc::{ArgBlock, ArgError, Name};
+use vfs::{Descriptors, PATH_MAX};
 
 use crate::fs::File;
 use crate::sched::{self, Tid};
 
 /// The first user program (user/init), built and embedded by kernel/build.rs.
 pub static INIT_ELF: &[u8] = include_bytes!(env!("USER_INIT_ELF"));
+/// Where boot looks for `init` on the root filesystem.
+pub const INIT_PATH: &[u8] = b"/sbin/init";
 /// init's mode at boot: greet, then echo input to the screen while devices exist (keep in
 /// sync with user/init/src/main.rs).
 pub const INIT_SESSION: u64 = 8;
 
 pub type Pid = u64;
 
+/// Largest program file.
+const MAX_FILE: u64 = 4 << 20;
 const STACK_PAGES: usize = 16;
 /// Top of every user stack, with an unmapped guard region above it.
 const STACK_TOP: u64 = USER_TOP - 0x10_0000;
@@ -74,12 +83,18 @@ pub mod sys {
     pub const FSTAT: u64 = 15;
     /// getdents(fd, buf, len): whole `linux_dirent64` records; the bytes written, 0 at the end.
     pub const GETDENTS: u64 = 16;
+    /// spawn(path, len, args, args_len): starts the program at `path` as a new process and
+    /// returns its pid. `args` is a block of NUL-terminated strings (`proc::ArgBlock`).
+    pub const SPAWN: u64 = 17;
     /// pan_probe(addr): self-test only (refused unless the self-test enabled it). Makes the
     /// kernel read `addr` with an ordinary load; returns 1 if that faulted (PAN working), 0
     /// if it succeeded.
     pub const PAN_PROBE: u64 = 0x100;
     pub const ENOENT: i64 = -2;
     pub const EIO: i64 = -5;
+    pub const E2BIG: i64 = -7;
+    pub const ENOEXEC: i64 = -8;
+    pub const EAGAIN: i64 = -11;
     pub const EBADF: i64 = -9;
     pub const ENOTDIR: i64 = -20;
     pub const EISDIR: i64 = -21;
@@ -116,9 +131,8 @@ pub enum Status {
 }
 
 struct Process {
-    name: &'static str,
-    entry: u64,
-    args: (u64, u64),
+    name: Name,
+    start: Start,
     status: Status,
     kill: bool,
     tid: Option<Tid>,
@@ -141,6 +155,15 @@ pub fn init() {
     });
 }
 
+/// Where a new thread enters EL0.
+#[derive(Debug, Clone, Copy)]
+struct Start {
+    entry: u64,
+    sp: u64,
+    argc: u64,
+    argv: u64,
+}
+
 /// Why a process could not be started. Recoverable: the caller decides (boot prints it and goes
 /// on to the shell; a test counts it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,7 +172,7 @@ pub enum SpawnError {
     NotElf,
     /// Out of ASIDs or memory for a new address space.
     NoAddressSpace,
-    /// A segment's address range overflows.
+    /// A segment or relocation that must not be loaded: sizes, offsets, overlap, W+X.
     BadSegment,
     /// A segment (or the stack) would lie outside user space.
     OutsideUserSpace,
@@ -157,6 +180,30 @@ pub enum SpawnError {
     Map(kcore::mm::UserMapError),
     /// The scheduler could not create the thread.
     NoThread,
+    /// Reading the program file failed, or the path is not a regular file.
+    File(vfs::Error),
+    /// The program file is larger than [`MAX_FILE`].
+    TooLarge,
+    /// More arguments than allowed, or too long.
+    BadArguments,
+    /// No heap for the file, the load plan or the arguments.
+    NoMemory,
+}
+
+impl SpawnError {
+    /// The errno of the `spawn` call. Exhaustive on purpose: a new variant must be given one.
+    fn errno(self) -> i64 {
+        match self {
+            Self::NotElf | Self::BadSegment | Self::OutsideUserSpace | Self::TooLarge => {
+                sys::ENOEXEC
+            }
+            Self::Map(UserMapError::OutOfMemory) | Self::NoMemory => sys::ENOMEM,
+            Self::Map(_) => sys::ENOEXEC,
+            Self::NoAddressSpace | Self::NoThread => sys::EAGAIN,
+            Self::File(e) => crate::files::errno(e),
+            Self::BadArguments => sys::E2BIG,
+        }
+    }
 }
 
 impl core::fmt::Display for SpawnError {
@@ -168,13 +215,30 @@ impl core::fmt::Display for SpawnError {
             Self::OutsideUserSpace => f.write_str("segment outside user space"),
             Self::Map(e) => core::fmt::Display::fmt(e, f),
             Self::NoThread => f.write_str("cannot create the process thread"),
+            Self::File(e) => core::fmt::Display::fmt(e, f),
+            Self::TooLarge => f.write_str("program file too large"),
+            Self::BadArguments => f.write_str("too many or too long arguments"),
+            Self::NoMemory => f.write_str("out of memory"),
         }
     }
 }
 
-impl From<kcore::mm::UserMapError> for SpawnError {
-    fn from(e: kcore::mm::UserMapError) -> Self {
+impl From<UserMapError> for SpawnError {
+    fn from(e: UserMapError) -> Self {
         Self::Map(e)
+    }
+}
+
+impl From<ArgError> for SpawnError {
+    fn from(e: ArgError) -> Self {
+        match e {
+            ArgError::NoMemory => Self::NoMemory,
+            ArgError::TooMany
+            | ArgError::TooLong
+            | ArgError::Unterminated
+            | ArgError::Nul
+            | ArgError::DoesNotFit => Self::BadArguments,
+        }
     }
 }
 
@@ -188,10 +252,19 @@ fn attrs_for(seg: &elf::Segment) -> Attributes {
     }
 }
 
-/// Loads `image` into a new address space. Returns it and the entry address.
-fn load(bytes: &[u8]) -> Result<(Arc<AddressSpace>, u64), SpawnError> {
-    let image = elf::parse(bytes).map_err(|_| SpawnError::NotElf)?;
-    let aspace = AddressSpace::new().ok_or(SpawnError::NoAddressSpace)?;
+/// Loads `bytes` and `args` into a new address space. On an error everything taken for it is
+/// freed.
+fn load(bytes: &[u8], args: &ArgBlock) -> Result<(Arc<AddressSpace>, Start), SpawnError> {
+    let image = elf::parse(bytes).map_err(|e| match e {
+        elf::Error::NoMemory => SpawnError::NoMemory,
+        elf::Error::SegmentOutOfFile
+        | elf::Error::WritableAndExecutable
+        | elf::Error::SegmentsSharePage
+        | elf::Error::TooLarge
+        | elf::Error::RelocationOutOfImage
+        | elf::Error::RelocationReadOnly => SpawnError::BadSegment,
+        _ => SpawnError::NotElf,
+    })?;
     // Position-independent images go at the bottom of user space; static ones must already
     // lie inside it.
     let base = if image.position_independent {
@@ -199,47 +272,54 @@ fn load(bytes: &[u8]) -> Result<(Arc<AddressSpace>, u64), SpawnError> {
     } else {
         0
     };
+    // One unmapped page at least stays below the stack.
+    let stack_base = STACK_TOP - (STACK_PAGES as u64) * mm::PAGE_SIZE;
+    image
+        .check_range(base, USER_BASE, stack_base - mm::PAGE_SIZE)
+        .map_err(|_| SpawnError::OutsideUserSpace)?;
+    let aspace = AddressSpace::new().ok_or(SpawnError::NoAddressSpace)?;
     for seg in &image.segments {
         let (lo, hi) = seg.pages();
-        let (start, end) = (
-            base.checked_add(lo).ok_or(SpawnError::BadSegment)?,
-            base.checked_add(hi).ok_or(SpawnError::BadSegment)?,
-        );
-        if start < USER_BASE || end > STACK_TOP - (STACK_PAGES as u64) * mm::PAGE_SIZE {
-            return Err(SpawnError::OutsideUserSpace);
-        }
         aspace.map_zeroed(
-            start,
-            ((end - start) / mm::PAGE_SIZE) as usize,
+            base + lo,
+            ((hi - lo) / mm::PAGE_SIZE) as usize,
             attrs_for(seg),
         )?;
         aspace.write(base + seg.vaddr, image.file_bytes(bytes, seg))?;
     }
     for r in &image.relocations {
-        aspace.write(base + r.offset, &(base + r.addend).to_le_bytes())?;
+        aspace.write(base + r.offset, &r.value(base).to_le_bytes())?;
     }
-    let stack_base = STACK_TOP - (STACK_PAGES as u64) * mm::PAGE_SIZE;
+    aspace.sync_instructions();
     aspace.map_zeroed(stack_base, STACK_PAGES, Attributes::USER_DATA)?;
-    Ok((aspace, base + image.entry))
+    // A page is left for the program itself.
+    let room = (STACK_PAGES - 1) * mm::PAGE_SIZE as usize;
+    let stack = proc::stack_image(args, STACK_TOP, room)?;
+    aspace.write(stack.sp, &stack.bytes)?;
+    Ok((
+        aspace,
+        Start {
+            entry: base + image.entry,
+            sp: stack.sp,
+            argc: stack.argc,
+            argv: stack.argv,
+        },
+    ))
 }
 
-/// Starts `bytes` (an ELF program) as a new process on `cpu`, with `arg0`/`arg1` in x0/x1.
-pub fn spawn(
-    name: &'static str,
-    bytes: &[u8],
+/// Gives a loaded program a process and a thread on `cpu`.
+fn start(
+    name: Name,
+    (aspace, start): (Arc<AddressSpace>, Start),
     cpu: usize,
-    arg0: u64,
-    arg1: u64,
 ) -> Result<Pid, SpawnError> {
-    let (aspace, entry) = load(bytes)?;
     let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
     PROCS.with(|p| {
         p.insert(
             pid,
             Process {
                 name,
-                entry,
-                args: (arg0, arg1),
+                start,
                 status: Status::Running,
                 kill: false,
                 tid: None,
@@ -268,10 +348,74 @@ pub fn spawn(
     }
 }
 
+/// Starts `bytes` (an ELF program) as a new process on `cpu` with the arguments of the kernel's
+/// own callers: `name`, `mode` and `aux`, the numbers in decimal (user/init reads them).
+pub fn spawn(
+    name: impl Into<Name>,
+    bytes: &[u8],
+    cpu: usize,
+    mode: u64,
+    aux: u64,
+) -> Result<Pid, SpawnError> {
+    let name = name.into();
+    let mut args = ArgBlock::new();
+    args.push(name.as_str().as_bytes())?;
+    args.push_decimal(mode)?;
+    args.push_decimal(aux)?;
+    start(name, load(bytes, &args)?, cpu)
+}
+
+/// Starts the program at `path` as a new process on `cpu`. Reads the disk, so it sleeps.
+pub fn spawn_path(path: &[u8], args: &ArgBlock, cpu: usize) -> Result<Pid, SpawnError> {
+    // The file's buffer is freed at the end of this statement, before the process starts.
+    let loaded = load(&read_program(path)?, args)?;
+    start(Name::of_path(path), loaded, cpu)
+}
+
+/// The whole of the regular file at `path`.
+fn read_program(path: &[u8]) -> Result<Vec<u8>, SpawnError> {
+    let file = crate::fs::open(path).map_err(SpawnError::File)?;
+    let mut open = file.lock().map_err(SpawnError::File)?;
+    let meta = open.metadata();
+    match meta.kind {
+        vfs::Kind::File => {}
+        vfs::Kind::Directory => return Err(SpawnError::File(vfs::Error::IsDirectory)),
+        _ => return Err(SpawnError::File(vfs::Error::Unsupported)),
+    }
+    if meta.size > MAX_FILE {
+        return Err(SpawnError::TooLarge);
+    }
+    let size = meta.size as usize;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(size)
+        .map_err(|_| SpawnError::NoMemory)?;
+    bytes.resize(size, 0);
+    let mut done = 0;
+    while done < size {
+        let rest = bytes.get_mut(done..).unwrap_or_default();
+        match open.read(rest).map_err(SpawnError::File)? {
+            0 => return Err(SpawnError::File(vfs::Error::Io)), // shorter than it says
+            n => done += n,
+        }
+    }
+    Ok(bytes)
+}
+
+/// The online CPUs in turn: where a process goes when nobody names a CPU.
+pub fn next_cpu() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let cpus = crate::smp::cpus().len().max(1);
+    (0..cpus)
+        .map(|_| NEXT.fetch_add(1, Ordering::Relaxed) % cpus)
+        .find(|&cpu| crate::smp::is_ready(cpu))
+        .unwrap_or(0)
+}
+
 /// Kernel side of a process thread: registers itself, then drops to EL0.
 fn user_thread(pid: usize) {
     let pid = pid as Pid;
-    let Some((entry, (a0, a1))) = PROCS.with(|p| p.get(&pid).map(|p| (p.entry, p.args))) else {
+    let Some(start) = PROCS.with(|p| p.get(&pid).map(|p| p.start)) else {
         return;
     };
     if let Some(tid) = sched::current() {
@@ -281,11 +425,11 @@ fn user_thread(pid: usize) {
         crate::timeline::mark("first-user");
         kprintln!(
             "boot: first user process ({}) entering EL0 {} us after kernel entry (M2)",
-            PROCS.with(|p| p.get(&pid).map_or("?", |p| p.name)),
+            PROCS.with(|p| p.get(&pid).map_or(Name::UNKNOWN, |p| p.name)),
             crate::timeline::since_entry_us("first-user")
         );
     }
-    kcore::user::enter_user(entry, STACK_TOP, a0, a1)
+    kcore::user::enter_user(start.entry, start.sp, start.argc, start.argv)
 }
 
 fn current_pid() -> Option<Pid> {
@@ -354,7 +498,7 @@ fn finish(status: Status) -> ! {
         {
             kprintln!(
                 "process {pid} ({}) killed: {reason} (ELR {elr:#x}, FAR {far:#x})",
-                name.unwrap_or("?")
+                name.unwrap_or(Name::UNKNOWN)
             );
         }
     }
@@ -362,7 +506,7 @@ fn finish(status: Status) -> ! {
 }
 
 fn syscall(frame: &mut TrapFrame) {
-    let (nr, a0, a1, a2) = (frame.x[8], frame.x[0], frame.x[1], frame.x[2]);
+    let (nr, a0, a1, a2, a3) = (frame.x[8], frame.x[0], frame.x[1], frame.x[2], frame.x[3]);
     crate::trace::event(crate::trace::Event::Syscall, nr, a0);
     let result: i64 = match nr {
         sys::EXIT => finish(Status::Exited(a0 as i64)),
@@ -394,12 +538,41 @@ fn syscall(frame: &mut TrapFrame) {
         sys::LSEEK => crate::files::lseek(a0, a1 as i64, a2),
         sys::FSTAT => crate::files::fstat(a0, a1),
         sys::GETDENTS => crate::files::getdents(a0, a1, a2),
+        sys::SPAWN => sys_spawn(a0, a1, a2, a3).unwrap_or_else(|errno| errno),
         sys::PAN_PROBE if PAN_PROBE_ENABLED.load(Ordering::Relaxed) => {
             i64::from(kcore::user::privileged_read_faults(a0))
         }
         _ => sys::ENOSYS,
     };
     frame.x[0] = result as u64;
+}
+
+/// The `spawn` call. The path's rules and errnos are those of `open`; the lengths are checked
+/// before either pointer is looked at.
+fn sys_spawn(path: u64, len: u64, args: u64, args_len: u64) -> Result<i64, i64> {
+    if len == 0 {
+        return Err(sys::ENOENT);
+    }
+    if len > PATH_MAX as u64 {
+        return Err(sys::ENAMETOOLONG);
+    }
+    if args_len > proc::MAX_ARG_BYTES as u64 {
+        return Err(sys::E2BIG);
+    }
+    let mut name = crate::files::buffer(len as usize)?;
+    kcore::user::copy_from_user(&mut name, path).map_err(|_| sys::EFAULT)?;
+    let mut block = crate::files::buffer(args_len as usize)?;
+    if !block.is_empty() {
+        kcore::user::copy_from_user(&mut block, args).map_err(|_| sys::EFAULT)?;
+    }
+    let args = ArgBlock::parse(block).map_err(|e| SpawnError::from(e).errno())?;
+    // A system call runs with IRQs masked, and loading a large program takes long: the timer and
+    // the devices of this CPU are served meanwhile, as when a kernel thread loads one. No lock
+    // is held here. Masked again before the way back to EL0, which needs it.
+    kcore::irq::enable();
+    let result = spawn_path(&name, &args, next_cpu());
+    kcore::irq::disable();
+    result.map(|pid| pid as i64).map_err(SpawnError::errno)
 }
 
 /// write(fd, buf, len): fd 1 or 2 = console. Copies through the checked user-copy path.
@@ -624,7 +797,7 @@ pub fn wait(pid: Pid, timeout_ms: u64) -> Option<Status> {
 }
 
 /// `(pid, name, status, bytes written)` of every process.
-pub fn list() -> alloc::vec::Vec<(Pid, &'static str, Status, u64)> {
+pub fn list() -> Vec<(Pid, Name, Status, u64)> {
     PROCS.with(|p| {
         p.iter()
             .map(|(&pid, p)| (pid, p.name, p.status, p.bytes_written))

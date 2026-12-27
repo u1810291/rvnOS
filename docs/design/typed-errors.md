@@ -25,7 +25,9 @@ causes apart without matching text.
 | `MappedError` | same | `probe_unmapped` | the address is mapped |
 | `UserMapError` | same | `AddressSpace::{map_zeroed, map_shared, write}` | too large, bad range, out of memory, conflict, unmapped |
 | `MemoryError` | `kernel/src/memory.rs` | `memory::{plan, init}` | bad image or DTB range, range capacity, no usable RAM, wraps `MmuError` |
-| `SpawnError` | `kernel/src/process.rs` | `process::spawn` | not an ELF, no address space, bad segment, segment outside user space, wraps `UserMapError`, no thread |
+| `SpawnError` | `kernel/src/process.rs` | `process::{spawn, spawn_path}` | not an ELF, no address space, bad segment, segment outside user space, wraps `UserMapError`, no thread, wraps `vfs::Error` (file), file too large, bad arguments, no memory (P2) |
+| `elf::Error` | `crates/elf` | `elf::parse`, `Image::check_range` | why a file is not loaded; the loader maps it to `SpawnError` |
+| `proc::ArgError` | `crates/proc` | `ArgBlock`, `stack_image` | too many, too long, unterminated, NUL inside, no memory, does not fit |
 | `displaydev::Error` | `crates/displaydev` | `displays::{fill, flush, claim}` | no display, framebuffer owned, the driver's own description (D2.8) |
 | `vfs::Error` | `crates/vfs` | `fs::{open, lookup}`, `File`, the file system calls | not found, not a directory, is a directory, name too long, I/O, corrupt, unsupported, no memory, bad descriptor, too many files, invalid, read-only (P1) |
 | `ext2::MountError` | `crates/fs/ext2` | `Ext2::mount`, reported by `fs::mount_root` (boot goes on) | not ext2, incompatible features, bad superblock, disk error, no memory (P1) |
@@ -40,6 +42,11 @@ causes apart without matching text.
 Conversions are explicit `From` impls (`MapError` into `MmuError`, `ZoneError` into `MmuError`,
 `MmuError` into `MemoryError`, `UserMapError` into `SpawnError`). The display driver turns its own errors into
 `displaydev::Error::Device` with their text. No blanket error trait is used: boot, interrupt and syscall contexts differ.
+
+The `spawn` system call turns a `SpawnError` into an errno (`SpawnError::errno`, exhaustive):
+not an ELF, bad segment, outside user space, file too large and mapping errors other than memory
+are `ENOEXEC`; no address space or thread is `EAGAIN`; no memory is `ENOMEM`; bad arguments are
+`E2BIG`; a file error has the errno `open` would give.
 
 `Display` text is unchanged for every message that existed before, so reports and any text people
 search for read the same.

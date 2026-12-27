@@ -1,0 +1,27 @@
+[package]
+name = "progs"
+description = "Small programs for the root filesystem image (scripts/make-root-image.sh), used by the kernel's tests"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "args"
+path = "src/bin/args.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "spawner"
+path = "src/bin/spawner.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "tpidr"
+path = "src/bin/tpidr.rs"
+test = false
+bench = false
+
+[dependencies]
+ulib = { path = "../ulib" }

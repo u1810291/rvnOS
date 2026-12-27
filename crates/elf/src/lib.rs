@@ -5,8 +5,9 @@
 //! (ET_EXEC) or position-independent (ET_DYN) with only RELATIVE relocations, which is what
 //! our user programs are. Everything else is rejected, as are layouts the kernel must not map:
 //! writable+executable segments, segments that share a page with different permissions, an
-//! entry point outside executable code, relocations outside the image, and images larger
-//! than [`MAX_IMAGE`]. The input is untrusted: malformed files return errors, never panic.
+//! entry point outside executable code, relocations outside the image's writable segments, and
+//! images larger than [`MAX_IMAGE`] (so no program maps more than that for its segments). The
+//! input is untrusted: malformed files return errors, never panic.
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
@@ -52,6 +53,12 @@ pub enum Error {
     UnsupportedRelocations,
     UnsupportedRelocationType(u32),
     RelocationOutOfImage,
+    /// A relocation targets a segment the program may not write.
+    RelocationReadOnly,
+    /// No heap for the load plan.
+    NoMemory,
+    /// A segment would lie outside the range the loader allows.
+    OutsideRange,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +87,14 @@ impl Segment {
 pub struct Relative {
     pub offset: u64,
     pub addend: u64,
+}
+
+impl Relative {
+    /// The word to store when the image is loaded at `base`. The addend comes from the file
+    /// and may be anything: the sum wraps, as the result is only a value the program sees.
+    pub fn value(&self, base: u64) -> u64 {
+        base.wrapping_add(self.addend)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,6 +133,20 @@ impl Image {
         let lo = self.segments.iter().map(|s| s.pages().0).min().unwrap_or(0);
         let hi = self.segments.iter().map(|s| s.pages().1).max().unwrap_or(0);
         (lo, hi)
+    }
+
+    /// Checks that every segment's pages, loaded at `base`, lie in `lowest..end`: the loader
+    /// keeps them inside user space and clear of the stack.
+    pub fn check_range(&self, base: u64, lowest: u64, end: u64) -> Result<(), Error> {
+        for segment in &self.segments {
+            let (lo, hi) = segment.pages();
+            let inside = base.checked_add(lo).is_some_and(|lo| lo >= lowest)
+                && base.checked_add(hi).is_some_and(|hi| hi <= end);
+            if !inside {
+                return Err(Error::OutsideRange);
+            }
+        }
+        Ok(())
     }
 
     fn segment_containing(&self, vaddr: u64, len: u64) -> Option<&Segment> {
@@ -188,6 +217,7 @@ pub fn parse(data: &[u8]) -> Result<Image, Error> {
                 if w && x {
                     return Err(Error::WritableAndExecutable);
                 }
+                segments.try_reserve(1).map_err(|_| Error::NoMemory)?;
                 segments.push(Segment {
                     vaddr,
                     memsz,
@@ -255,6 +285,11 @@ pub fn parse(data: &[u8]) -> Result<Image, Error> {
                 return Err(Error::UnsupportedRelocations);
             }
             let file = image.file_offset(rela, relasz).ok_or(Error::Truncated)?;
+            // As many as the file has room for: enough to exhaust the kernel's heap.
+            usize::try_from(relasz / 24)
+                .ok()
+                .and_then(|n| image.relocations.try_reserve_exact(n).ok())
+                .ok_or(Error::NoMemory)?;
             for i in 0..relasz / 24 {
                 let r = (file + i * 24) as usize;
                 let (off, info, addend) = (
@@ -266,8 +301,10 @@ pub fn parse(data: &[u8]) -> Result<Image, Error> {
                 if kind != R_AARCH64_RELATIVE || info >> 32 != 0 {
                     return Err(Error::UnsupportedRelocationType(kind));
                 }
-                if image.segment_containing(off, 8).is_none() {
-                    return Err(Error::RelocationOutOfImage);
+                match image.segment_containing(off, 8) {
+                    None => return Err(Error::RelocationOutOfImage),
+                    Some(s) if !s.writable => return Err(Error::RelocationReadOnly),
+                    Some(_) => {}
                 }
                 image.relocations.push(Relative {
                     offset: off,

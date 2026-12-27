@@ -17,6 +17,7 @@ members = [
     "crates/fs/ext2",
     "crates/sched",
     "crates/elf",
+    "crates/proc",
     "crates/benchcore",
     "crates/drivers/pl011",
     "crates/drivers/samsung-uart",
@@ -48,6 +49,7 @@ default-members = [
     "crates/fs/ext2",
     "crates/sched",
     "crates/elf",
+    "crates/proc",
     "crates/drivers/pl011",
     "crates/drivers/samsung-uart",
     "crates/drivers/gic-v3",
@@ -81,6 +83,7 @@ vfs = { path = "crates/vfs" }
 ext2 = { path = "crates/fs/ext2" }
 sched = { path = "crates/sched" }
 elf = { path = "crates/elf" }
+proc = { path = "crates/proc" }
 kcore = { path = "crates/kcore" }
 pl011 = { path = "crates/drivers/pl011" }
 samsung-uart = { path = "crates/drivers/samsung-uart" }

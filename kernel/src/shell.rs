@@ -125,11 +125,32 @@ fn print_file(path: &str) -> Result<(), vfs::Error> {
     }
 }
 
+/// `run PATH [ARGS...]`: starts the program and prints its pid. argv[0] is the path.
+fn run_program(words: &str) {
+    let mut args = proc::ArgBlock::new();
+    let mut words = words.split_ascii_whitespace();
+    let Some(path) = words.next() else {
+        kprintln!("run: no path");
+        return;
+    };
+    let started = core::iter::once(path)
+        .chain(words)
+        .try_for_each(|word| args.push(word.as_bytes()))
+        .map_err(crate::process::SpawnError::from)
+        .and_then(|()| {
+            crate::process::spawn_path(path.as_bytes(), &args, crate::process::next_cpu())
+        });
+    match started {
+        Ok(pid) => kprintln!("started pid {pid}"),
+        Err(e) => kprintln!("run: {e}"),
+    }
+}
+
 fn execute(command: &str, fdt: &Fdt) {
     match command.trim() {
         "" => {}
         "help" => kprintln!(
-            "commands: uptime, cpus, threads, ps, timeline, mem, devices, bind PATH, unbind PATH, ls [PATH], cat PATH, dt, date, selftest, poweroff, reboot"
+            "commands: uptime, cpus, threads, ps, timeline, mem, devices, bind PATH, unbind PATH, ls [PATH], cat PATH, run PATH [ARGS...], dt, date, selftest, poweroff, reboot"
         ),
         "ls" => ls("/"),
         "cpus" => {
@@ -204,6 +225,7 @@ fn execute(command: &str, fdt: &Fdt) {
             Some(("bind", path)) => report(crate::devices::bind(path.trim())),
             Some(("ls", path)) => ls(path.trim()),
             Some(("cat", path)) => cat(path.trim()),
+            Some(("run", words)) => run_program(words),
             _ => kprintln!("unknown command: {other}"),
         },
     }

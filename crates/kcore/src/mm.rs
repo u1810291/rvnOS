@@ -100,10 +100,9 @@ pub enum UserMapError {
     TooLarge,
     /// Not page aligned, outside the user range, or without user attributes.
     BadRange,
-    /// No frame for a user page, or (`map_shared`) for a page table.
+    /// No frame for a user page or a page table, or no heap to record it.
     OutOfMemory,
-    /// The range collides with an existing mapping, or (`map_zeroed`) page-table frames ran
-    /// out.
+    /// The range collides with an existing mapping.
     Conflict,
     /// A write reached a user address that is not mapped.
     Unmapped,
@@ -734,6 +733,8 @@ fn free_asid(asid: u16) {
 struct UserFrames {
     tables: alloc::vec::Vec<u64>,
     pages: alloc::vec::Vec<u64>,
+    /// The pages of `pages` mapped executable (see [`AddressSpace::sync_instructions`]).
+    text: alloc::vec::Vec<u64>,
 }
 
 /// A user address space: a private root table plus private tables and zero-filled pages for
@@ -770,6 +771,7 @@ impl AddressSpace {
             frames: IrqCell::new(UserFrames {
                 tables: alloc::vec::Vec::new(),
                 pages: alloc::vec::Vec::new(),
+                text: alloc::vec::Vec::new(),
             }),
         }))
     }
@@ -796,9 +798,19 @@ impl AddressSpace {
             return Err(UserMapError::BadRange);
         }
         for i in 0..pages as u64 {
+            // Room to record what this page takes, so nothing can be lost or abort below: one
+            // page and at most three new tables.
+            let mut new_tables = alloc::vec::Vec::new();
+            self.frames
+                .with(|f| {
+                    f.pages.try_reserve(1)?;
+                    f.text.try_reserve(1)?;
+                    f.tables.try_reserve(3)?;
+                    new_tables.try_reserve(3)
+                })
+                .map_err(|_| UserMapError::OutOfMemory)?;
             let page = alloc_pages_raw(1, 1).ok_or(UserMapError::OutOfMemory)?;
             zero_frame(page);
-            let mut new_tables = alloc::vec::Vec::new();
             let result = {
                 let mut tables = PhysTables {
                     alloc: || {
@@ -821,11 +833,17 @@ impl AddressSpace {
                 f.tables.extend_from_slice(&new_tables);
                 if result.is_ok() {
                     f.pages.push(page);
+                    if attrs.executable {
+                        f.text.push(page);
+                    }
                 }
             });
-            if result.is_err() {
+            if let Err(e) = result {
                 let _ = free_pages_raw(page, 1);
-                return Err(UserMapError::Conflict);
+                return Err(match e {
+                    paging::MapError::OutOfTables => UserMapError::OutOfMemory,
+                    _ => UserMapError::Conflict,
+                });
             }
         }
         // New entries only: visible to the walker after a barrier, no TLB maintenance.
@@ -918,6 +936,44 @@ impl AddressSpace {
             done += n;
         }
         Ok(())
+    }
+
+    /// Makes instruction fetches see what [`Self::write`] put into the executable pages. The
+    /// writes went through the data cache, which instruction fetches need not look in, and the
+    /// frames may still have old instructions of an earlier program in an instruction cache
+    /// (Arm ARM, "Synchronization and coherency issues between data and instruction
+    /// accesses"). So: clean those pages' data cache lines to the point of unification by
+    /// address, DSB, invalidate all instruction caches of the inner shareable domain (which
+    /// also covers a VIPT cache's aliases), DSB, ISB. A CPU that later enters this address
+    /// space synchronises its context with the exception return to EL0.
+    ///
+    /// The loader calls this once, after all its writes (segments and relocations) and before
+    /// any thread runs on this address space. Whoever writes executable pages after that must
+    /// call it again.
+    pub fn sync_instructions(&self) {
+        let line = dcache_line();
+        let mut index = 0;
+        // One page per lock, as the lock masks interrupts.
+        while let Some(pa) = self.frames.with(|f| f.text.get(index).copied()) {
+            let mut addr = phys_to_virt(pa);
+            while addr < phys_to_virt(pa) + PAGE_SIZE {
+                // SAFETY: cleaning (write-back) a line of a page this address space owns, at
+                // its linear-map address, changes no data.
+                unsafe { asm!("dc cvau, {}", in(reg) addr, options(nostack, preserves_flags)) };
+                addr += line;
+            }
+            index += 1;
+        }
+        // SAFETY: barriers and instruction-cache invalidation only.
+        unsafe {
+            asm!(
+                "dsb ish",
+                "ic ialluis",
+                "dsb ish",
+                "isb",
+                options(nostack, preserves_flags)
+            )
+        };
     }
 
     /// Removes every translation of this address space's ASID from every CPU's TLB, after the

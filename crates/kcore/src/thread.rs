@@ -30,22 +30,23 @@ struct Context {
 
 const _: () = assert!(core::mem::size_of::<Context>() == 104);
 
-/// FP/SIMD state of a user thread: q0..q31, FPSR, FPCR. Layout shared with `fp.s`. The
-/// kernel is soft-float and never touches these registers, so they only need to move when
-/// the CPU switches between user threads.
+/// State of a user thread that only needs to move when the CPU switches between user threads:
+/// FP/SIMD (q0..q31, FPSR, FPCR; layout shared with `fp.s`, the kernel is soft-float and never
+/// touches them) and TPIDR_EL0, which EL0 writes and the kernel does not use.
 #[repr(C, align(16))]
 struct FpState {
     q: [u128; 32],
     fpsr: u64,
     fpcr: u64,
+    tpidr: u64,
 }
 
-const _: () = assert!(core::mem::size_of::<FpState>() == 528);
+const _: () = assert!(core::mem::size_of::<FpState>() == 544);
 
 pub struct Thread {
     ctx: UnsafeCell<Context>,
-    /// FP/SIMD registers, for user threads only (zero at creation: nothing leaks between
-    /// processes). Accessed under the same ownership rule as `ctx`.
+    /// FP/SIMD registers and TPIDR_EL0, for user threads only (zero at creation: nothing
+    /// leaks between processes). Accessed under the same ownership rule as `ctx`.
     fp: Option<UnsafeCell<alloc::boxed::Box<FpState>>>,
     running: AtomicBool,
     /// `None` for a context adopted from boot (it runs on the CPU's boot stack).
@@ -145,6 +146,7 @@ pub fn create(
                 q: [0; 32],
                 fpsr: 0,
                 fpcr: 0,
+                tpidr: 0,
             }))
         }),
         running: AtomicBool::new(false),
@@ -196,16 +198,24 @@ pub fn switch_to(next: Arc<Thread>) -> Result<(), SwitchError> {
         // SAFETY: barrier only.
         unsafe { core::arch::asm!("isb", options(nostack, preserves_flags)) };
     }
-    // SAFETY: the FP registers belong to the thread this CPU is running (`prev`), whose state
-    // block only this CPU touches; `next`'s block was acquired with its `running` flag. The
-    // kernel never uses FP, so the registers still hold `prev`'s values here.
-    unsafe {
-        if let Some(fp) = &prev.fp {
-            kcore_fp_save(&mut **fp.get());
-        }
-        if let Some(fp) = &next.fp {
-            kcore_fp_load(&**fp.get());
-        }
+    // SAFETY: the FP registers and TPIDR_EL0 belong to the thread this CPU is running
+    // (`prev`), whose state block only this CPU touches; `next`'s block was acquired with its
+    // `running` flag. The kernel never uses them, so they still hold `prev`'s values here.
+    let (save, load) = unsafe {
+        (
+            prev.fp.as_ref().map(|fp| &mut **fp.get()),
+            next.fp.as_ref().map(|fp| &**fp.get()),
+        )
+    };
+    if let Some(state) = save {
+        // SAFETY: a valid, aligned state block of the layout `fp.s` expects.
+        unsafe { kcore_fp_save(state) };
+        state.tpidr = read_sysreg!("tpidr_el0");
+    }
+    if let Some(state) = load {
+        // SAFETY: as above.
+        unsafe { kcore_fp_load(state) };
+        write_sysreg!("tpidr_el0", state.tpidr);
     }
     let prev_ctx = prev.ctx.get();
     let next_ctx = next.ctx.get().cast_const();

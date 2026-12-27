@@ -18,6 +18,7 @@ use gic_v3::Trigger;
 use kcore::smp::MAX_CPUS;
 use kcore::sync::IrqCell;
 use kcore::thread::Thread;
+use proc::Name;
 use sched::{Scheduler, State};
 
 pub use sched::Tid;
@@ -37,7 +38,7 @@ static CONTEXTS: IrqCell<BTreeMap<Tid, Arc<Thread>>> = IrqCell::new(BTreeMap::ne
 /// Entry function and argument of threads that have not started yet.
 type StartTable = BTreeMap<Tid, (fn(usize), usize)>;
 static START: IrqCell<StartTable> = IrqCell::new(BTreeMap::new());
-static NAMES: IrqCell<BTreeMap<Tid, &'static str>> = IrqCell::new(BTreeMap::new());
+static NAMES: IrqCell<BTreeMap<Tid, Name>> = IrqCell::new(BTreeMap::new());
 static NEED_RESCHED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 
 pub fn is_running() -> bool {
@@ -59,8 +60,8 @@ pub fn init() -> Result<(), &'static str> {
     })?;
     let ctx = kcore::thread::adopt_current(boot).ok_or("boot CPU already has a thread")?;
     CONTEXTS.with(|c| c.insert(boot, ctx));
-    NAMES.with(|n| n.insert(boot, "boot"));
-    spawn_inner(0, PRIO_IDLE, true, "idle0", idle_main, 0, None)
+    NAMES.with(|n| n.insert(boot, "boot".into()));
+    spawn_inner(0, PRIO_IDLE, true, "idle0".into(), idle_main, 0, None)
         .ok_or("cannot create idle thread")?;
     Ok(())
 }
@@ -73,7 +74,7 @@ pub fn init_secondary(cpu: usize) -> Result<(), &'static str> {
         .map_err(|_| "cannot adopt secondary context")?;
     let ctx = kcore::thread::adopt_current(tid).ok_or("CPU already has a thread")?;
     CONTEXTS.with(|c| c.insert(tid, ctx));
-    NAMES.with(|n| n.insert(tid, "idle"));
+    NAMES.with(|n| n.insert(tid, "idle".into()));
     Ok(())
 }
 
@@ -96,7 +97,7 @@ fn spawn_inner(
     cpu: usize,
     priority: u8,
     idle: bool,
-    name: &'static str,
+    name: Name,
     f: fn(usize),
     arg: usize,
     aspace: Option<Arc<kcore::mm::AddressSpace>>,
@@ -122,7 +123,7 @@ fn spawn_inner(
 pub fn spawn(
     cpu: usize,
     priority: u8,
-    name: &'static str,
+    name: impl Into<Name>,
     f: fn(usize),
     arg: usize,
 ) -> Option<Tid> {
@@ -136,7 +137,7 @@ pub fn spawn(
 pub fn spawn_with(
     cpu: usize,
     priority: u8,
-    name: &'static str,
+    name: impl Into<Name>,
     f: fn(usize),
     arg: usize,
     aspace: Option<Arc<kcore::mm::AddressSpace>>,
@@ -144,7 +145,7 @@ pub fn spawn_with(
     if usize::from(priority) >= PRIORITIES - 1 || cpu >= MAX_CPUS {
         return None;
     }
-    let tid = spawn_inner(cpu, priority, false, name, f, arg, aspace)?;
+    let tid = spawn_inner(cpu, priority, false, name.into(), f, arg, aspace)?;
     poke(cpu);
     preempt_now_if_needed(cpu);
     Some(tid)
@@ -388,7 +389,7 @@ pub fn stack_info(tid: Tid) -> Option<StackInfo> {
 #[derive(Debug, Clone, Copy)]
 pub struct PanicThread {
     pub tid: Tid,
-    pub name: &'static str,
+    pub name: Name,
     pub cpu: usize,
     pub priority: u8,
     pub state: State,
@@ -429,7 +430,7 @@ pub fn panic_view() -> Option<PanicView> {
             if view.total < PANIC_THREADS {
                 view.threads[view.total] = Some(PanicThread {
                     tid,
-                    name: "?",
+                    name: Name::UNKNOWN,
                     cpu: t.cpu,
                     priority: t.priority,
                     state: t.state,
@@ -452,7 +453,7 @@ pub fn panic_view() -> Option<PanicView> {
 #[derive(Debug, Clone, Copy)]
 pub struct ThreadInfo {
     pub tid: Tid,
-    pub name: &'static str,
+    pub name: Name,
     pub cpu: usize,
     pub priority: u8,
     pub state: State,
@@ -467,7 +468,7 @@ pub fn threads() -> Vec<ThreadInfo> {
             s.threads()
                 .map(|(tid, t)| ThreadInfo {
                     tid,
-                    name: names.get(&tid).copied().unwrap_or("?"),
+                    name: names.get(&tid).copied().unwrap_or(Name::UNKNOWN),
                     cpu: t.cpu,
                     priority: t.priority,
                     state: t.state,

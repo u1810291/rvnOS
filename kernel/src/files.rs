@@ -17,7 +17,7 @@ const CHUNK: usize = 4096;
 
 /// The errno a file failure becomes. Exhaustive on purpose: a new variant must be given an
 /// errno here.
-fn errno(e: Error) -> i64 {
+pub(crate) fn errno(e: Error) -> i64 {
     match e {
         Error::NotFound => sys::ENOENT,
         Error::Io | Error::Corrupt => sys::EIO,
@@ -34,7 +34,7 @@ fn errno(e: Error) -> i64 {
 }
 
 /// A zeroed heap buffer, or `ENOMEM`.
-fn buffer(len: usize) -> Result<Vec<u8>, i64> {
+pub(crate) fn buffer(len: usize) -> Result<Vec<u8>, i64> {
     let mut b = Vec::new();
     b.try_reserve_exact(len).map_err(|_| sys::ENOMEM)?;
     b.resize(len, 0);

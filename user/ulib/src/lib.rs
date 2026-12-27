@@ -1,12 +1,13 @@
-//! User-space runtime. The only `unsafe` here is the `svc` instruction and the accesses to the
-//! mapped framebuffer (`fb`).
+//! User-space runtime. The only `unsafe` here is the `svc` instruction, the accesses to the
+//! mapped framebuffer (`fb`) and the reading of argv (`args`).
 //!
-//! Syscall ABI (kernel/src/syscall.rs): `svc #0`, number in x8, arguments in x0..x2, result
+//! Syscall ABI (kernel/src/syscall.rs): `svc #0`, number in x8, arguments in x0..x3, result
 //! in x0 (negative = error, Linux-style errno values). All other registers are preserved.
 
 #![no_std]
 
 use core::fmt;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 pub mod sys {
     pub const EXIT: u64 = 0;
@@ -26,10 +27,14 @@ pub mod sys {
     pub const LSEEK: u64 = 14;
     pub const FSTAT: u64 = 15;
     pub const GETDENTS: u64 = 16;
+    pub const SPAWN: u64 = 17;
     pub const PAN_PROBE: u64 = 0x100;
 
     pub const ENOENT: i64 = -2;
     pub const EIO: i64 = -5;
+    pub const E2BIG: i64 = -7;
+    pub const ENOEXEC: i64 = -8;
+    pub const EAGAIN: i64 = -11;
     pub const EBADF: i64 = -9;
     pub const ENOTDIR: i64 = -20;
     pub const EISDIR: i64 = -21;
@@ -61,11 +66,16 @@ pub mod sys {
 
     #[inline(always)]
     pub fn syscall(nr: u64, a0: u64, a1: u64, a2: u64) -> i64 {
+        syscall4(nr, a0, a1, a2, 0)
+    }
+
+    #[inline(always)]
+    pub fn syscall4(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64 {
         let ret: u64;
         // SAFETY: the kernel validates every argument; only x0 is written back.
         unsafe {
-            core::arch::asm!("svc #0", inlateout("x0") a0 => ret, in("x1") a1, in("x2") a2, in("x8") nr,
-                options(nostack))
+            core::arch::asm!("svc #0", inlateout("x0") a0 => ret, in("x1") a1, in("x2") a2,
+                in("x3") a3, in("x8") nr, options(nostack))
         };
         ret as i64
     }
@@ -213,6 +223,22 @@ pub mod sys {
 
     pub fn getdents_raw(fd: u64, addr: u64, len: u64) -> i64 {
         syscall(GETDENTS, fd, addr, len)
+    }
+
+    /// Starts the program at `path`; `args` is its arguments, each ended by a NUL. Returns the
+    /// pid or a negative error.
+    pub fn spawn(path: &str, args: &[u8]) -> i64 {
+        spawn_raw(
+            path.as_ptr() as u64,
+            path.len() as u64,
+            args.as_ptr() as u64,
+            args.len() as u64,
+        )
+    }
+
+    /// `spawn` with arbitrary addresses and lengths.
+    pub fn spawn_raw(path: u64, len: u64, args: u64, args_len: u64) -> i64 {
+        syscall4(SPAWN, path, len, args, args_len)
     }
 
     pub fn yield_now() {
@@ -374,14 +400,71 @@ pub mod fb {
     }
 }
 
-/// Defines `_start(arg0, arg1)`, which calls `main(arg0, arg1) -> i64` and exits with its
-/// result.
+static ARGC: AtomicU64 = AtomicU64::new(0);
+static ARGV: AtomicU64 = AtomicU64::new(0);
+
+/// Records where the kernel put the arguments (`entry!` does this).
+///
+/// # Safety
+/// `argv` must be the address of `argc` pointers, each to a NUL-terminated string, and all of
+/// it must stay mapped and unchanged while the program runs.
+pub unsafe fn set_args(argc: u64, argv: u64) {
+    ARGC.store(argc, Ordering::Relaxed);
+    ARGV.store(argv, Ordering::Relaxed);
+}
+
+/// The arguments this program was started with, the program's name first.
+pub fn args() -> Args {
+    Args {
+        next: 0,
+        count: ARGC.load(Ordering::Relaxed),
+    }
+}
+
+pub struct Args {
+    next: u64,
+    count: u64,
+}
+
+impl Iterator for Args {
+    type Item = &'static [u8];
+
+    fn next(&mut self) -> Option<&'static [u8]> {
+        if self.next >= self.count {
+            return None;
+        }
+        let table = ARGV.load(Ordering::Relaxed) as *const *const u8;
+        // SAFETY: `count` is nonzero only after `set_args`, whose contract says the table has
+        // that many pointers, and `next` is below it.
+        let start = unsafe { table.add(self.next as usize).read() };
+        let mut len = 0;
+        // SAFETY: by the same contract the string ends in a NUL, and every byte up to it is
+        // readable.
+        while unsafe { start.add(len).read() } != 0 {
+            len += 1;
+        }
+        self.next += 1;
+        // SAFETY: the `len` bytes just read, unchanged for the life of the program.
+        Some(unsafe { core::slice::from_raw_parts(start, len) })
+    }
+}
+
+/// An argument that is a decimal number.
+pub fn decimal(arg: &[u8]) -> Option<u64> {
+    core::str::from_utf8(arg).ok()?.parse().ok()
+}
+
+/// Defines `_start(argc, argv)`, which records the arguments (see `args`), calls
+/// `main() -> i64` and exits with its result.
 #[macro_export]
 macro_rules! entry {
     ($main:path) => {
         #[unsafe(no_mangle)]
-        pub extern "C" fn _start(arg0: u64, arg1: u64) -> ! {
-            let code: i64 = $main(arg0, arg1);
+        pub extern "C" fn _start(argc: u64, argv: u64) -> ! {
+            // SAFETY: the kernel starts every program with x0 = argc and x1 = argv, on its
+            // stack above the initial stack pointer.
+            unsafe { $crate::set_args(argc, argv) };
+            let code: i64 = $main();
             $crate::sys::exit(code)
         }
     };

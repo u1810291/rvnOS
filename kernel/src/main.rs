@@ -9,8 +9,8 @@
 //!    scheduler (boot context becomes a thread) → secondary CPUs (PSCI CPU_ON, each adopting
 //!    its context as its idle thread) → `ready`
 //! 4. optional self-test (`selftest` on the command line)
-//! 5. the first user process, `init` (user/init, embedded), runs at EL0, then the debug
-//!    shell.
+//! 5. the first user process, `init` (user/init: `/sbin/init` of the root filesystem, or the
+//!    embedded copy), runs at EL0, then the debug shell.
 //!
 //! No hard-coded board addresses: the same binary discovers QEMU `virt` and the Pixel 6 Pro
 //! (GS101) from the device tree the bootloader passes.
@@ -199,12 +199,32 @@ fn boot(info: &'static BootInfo) -> ! {
         power::shutdown(power::Action::Off);
     }
     if sched::is_running() && !cmdline.has("noinit") {
-        match process::spawn("init", process::INIT_ELF, 0, process::INIT_SESSION, 0) {
-            Ok(pid) => kprintln!("boot: started init (pid {pid})"),
-            Err(e) => kprintln!("boot: cannot start init: {e}"),
-        }
+        start_init();
     }
     shell::run(&fdt)
+}
+
+/// `/sbin/init` of the root filesystem; without one, or if it does not load, the copy built
+/// into the kernel.
+fn start_init() {
+    if fs::is_mounted() {
+        let mut args = proc::ArgBlock::new();
+        let started = args
+            .push(process::INIT_PATH)
+            .map_err(process::SpawnError::from)
+            .and_then(|()| process::spawn_path(process::INIT_PATH, &args, 0));
+        match started {
+            Ok(pid) => {
+                kprintln!("boot: started init from /sbin/init (pid {pid})");
+                return;
+            }
+            Err(e) => kprintln!("boot: cannot start /sbin/init: {e}; using the embedded init"),
+        }
+    }
+    match process::spawn("init", process::INIT_ELF, 0, process::INIT_SESSION, 0) {
+        Ok(pid) => kprintln!("boot: started init (embedded, pid {pid})"),
+        Err(e) => kprintln!("boot: cannot start init: {e}"),
+    }
 }
 
 fn banner(info: &BootInfo, fdt: &Fdt) {

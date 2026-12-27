@@ -86,6 +86,7 @@ el1_entry:
     add     x0, x0, :lo12:__boot_stack_top
     mov     sp, x0
     msr     tpidr_el1, xzr          // logical CPU id 0 (kcore::cpu::id)
+    msr     tpidrro_el0, xzr        // EL0 can read it and its reset value is unknown
 
     adrp    x0, __bss_start
     add     x0, x0, :lo12:__bss_start
@@ -257,6 +258,7 @@ secondary_el1:
     mov     sp, x0
     ldr     x0, [x19, #40]          // cpu_id
     msr     tpidr_el1, x0
+    msr     tpidrro_el0, xzr        // EL0 can read it and its reset value is unknown
     mov     x0, x19
     bl      kcore_secondary_main
 

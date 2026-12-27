@@ -1,9 +1,14 @@
-//! Filesystem tests: `fstest` on the command line, with `root=` naming a copy of
-//! crates/fs/ext2/tests/images/ext2-1k.img. Apart from the self-test, which writes to every
-//! disk, these need an ext2 disk and write nothing. Output lines `TEST fs-<name>: PASS|FAIL`.
+//! Filesystem and program tests: `fstest` on the command line, with `root=` naming a copy of an
+//! image made by scripts/make-root-image.sh (the files of the ext2 test images and programs).
+//! Apart from the self-test, which writes to every disk, these need an ext2 disk and write
+//! nothing. Output lines `TEST <name>: PASS|FAIL`.
 
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
+
+use kcore::mm::AddressSpace;
+use proc::ArgBlock;
 
 use crate::process::{self, Pid, Status, sys};
 use crate::sched;
@@ -53,6 +58,12 @@ pub fn run() -> bool {
     );
     concurrent(&mut r, other, third);
     close_on_exit(&mut r, other);
+    spawn_path_rows(&mut r, other);
+    spawn_errors(&mut r, other);
+    spawn_from_user(&mut r, other);
+    spawn_leak(&mut r, other);
+    tpidr(&mut r, other);
+    icache(&mut r, other);
     unbind(&mut r, other); // last: the mount is dead afterwards
     kprintln!("fstest: {}/{} passed", r.passed, r.total);
     r.passed == r.total
@@ -157,6 +168,210 @@ fn close_on_exit(r: &mut Results, cpu: usize) {
         ),
         Err(why) => r.check("fs-close-on-exit", false, format_args!("{why}")),
     }
+}
+
+/// Starts the program `argv[0]` from disk with those arguments.
+fn spawn_disk(cpu: usize, argv: &[&[u8]]) -> Result<Pid, process::SpawnError> {
+    let mut args = ArgBlock::new();
+    for arg in argv {
+        args.push(arg)?;
+    }
+    let path = argv.first().copied().unwrap_or_default();
+    process::spawn_path(path, &args, cpu)
+}
+
+/// [`spawn_disk`] and waits for the program to end.
+fn run_disk(cpu: usize, argv: &[&[u8]]) -> Result<Option<Status>, process::SpawnError> {
+    spawn_disk(cpu, argv).map(|pid| process::wait(pid, 30_000))
+}
+
+fn exited(status: &Result<Option<Status>, process::SpawnError>, code: i64) -> bool {
+    *status == Ok(Some(Status::Exited(code)))
+}
+
+fn spawn_path_rows(r: &mut Results, cpu: usize) {
+    // What `args full` expects (user/progs/src/bin/args.rs).
+    let numbered: Vec<String> = (4..64).map(|i| format!("arg-{i}")).collect();
+    let mut argv: Vec<&[u8]> = alloc::vec![
+        b"/bin/args",
+        b"full",
+        b"",
+        b" two  spaces and one at each end "
+    ];
+    argv.extend(numbered.iter().map(|a| a.as_bytes()));
+    let full = run_disk(cpu, &argv);
+    let code = run_disk(cpu, &[b"/bin/args", b"exit", b"7"]);
+    let none = process::spawn_path(b"/bin/args", &ArgBlock::new(), cpu)
+        .map(|pid| process::wait(pid, 30_000));
+    r.check(
+        "spawn-path",
+        argv.len() == 64 && exited(&full, 0) && exited(&code, 7) && exited(&none, 0),
+        format_args!(
+            "{} arguments checked by the program {full:?}; exit code {code:?}; no arguments {none:?}",
+            argv.len()
+        ),
+    );
+}
+
+/// Free frames left to the test that provokes `ENOMEM`: `/bin/big` needs twice as many.
+const LEFT_FRAMES: usize = 4096;
+
+fn spawn_errors(r: &mut Results, cpu: usize) {
+    let errors = run_disk(cpu, &[b"/bin/spawner", b"errors"]);
+
+    // EAGAIN: the kernel holds every ASID but the one the calling program gets.
+    let released = stacks_released();
+    let mut spaces = Vec::new();
+    while let Some(space) = AddressSpace::new() {
+        spaces.push(space);
+    }
+    let held = spaces.len();
+    spaces.pop();
+    let again = run_disk(cpu, &[b"/bin/spawner", b"eagain"]);
+    drop(spaces);
+
+    // ENOMEM: a load that runs out half way, which must give back what it took.
+    let before = free();
+    let mut hog = Vec::new();
+    let mut chunk = 256;
+    while chunk > 0 && kcore::mm::frame_stats().0 > LEFT_FRAMES {
+        match kcore::mm::alloc_frames(chunk, 1) {
+            Some(frames) => hog.push(frames),
+            None => chunk /= 2,
+        }
+    }
+    let no_memory = run_disk(cpu, &[b"/bin/spawner", b"enomem"]);
+    drop(hog);
+    let after = free();
+    let frames = before
+        .as_ref()
+        .ok()
+        .zip(after.as_ref().ok())
+        .map(|(b, a)| b.1 - a.1);
+    // The process and thread tables keep the helper's entry: only frames are compared.
+    r.check(
+        "spawn-errors",
+        exited(&errors, 0)
+            && released
+            && held > 200
+            && exited(&again, 0)
+            && exited(&no_memory, 0)
+            && frames == Some(0),
+        format_args!(
+            "every errno from user space {errors:?}; EAGAIN with {held} address spaces held {again:?}; ENOMEM part way through a load {no_memory:?}, frames lost {frames:?}"
+        ),
+    );
+}
+
+fn spawn_from_user(r: &mut Results, cpu: usize) {
+    let parent = run_disk(cpu, &[b"/bin/spawner", b"one"]);
+    let (mut child, mut name) = (None, None);
+    if let Ok(Some(Status::Exited(pid))) = parent
+        && let Ok(pid) = Pid::try_from(pid)
+    {
+        child = process::wait(pid, 30_000);
+        name = process::list()
+            .into_iter()
+            .find(|p| p.0 == pid)
+            .map(|p| p.1);
+    }
+    r.check(
+        "spawn-from-user",
+        child == Some(Status::Exited(7)) && name == Some("args".into()),
+        format_args!("parent {parent:?} (its child's pid); child {name:?} {child:?}"),
+    );
+}
+
+/// One program that runs and every kind of spawn that fails.
+fn spawn_round(cpu: usize) -> Result<(), String> {
+    let good = run_disk(cpu, &[b"/bin/args", b"exit", b"0"]);
+    if !exited(&good, 0) {
+        return Err(format!("{good:?}"));
+    }
+    for bad in [
+        &b"/nothing"[..],
+        b"/dir",
+        b"/bin/notelf",
+        b"/bin/truncated",
+        b"/bin/wx",
+        b"/bin/huge",
+    ] {
+        if let Ok(pid) = spawn_disk(cpu, &[bad]) {
+            return Err(format!("{:?} started as {pid}", proc::Name::of_path(bad)));
+        }
+    }
+    Ok(())
+}
+
+/// As [`close_on_exit`], for programs from disk.
+fn spawn_leak(r: &mut Results, cpu: usize) {
+    let outcome = (|| {
+        spawn_round(cpu)?; // warm-up
+        let (mut heap, frames) = free()?;
+        let mut lost = [0i64; ROUNDS];
+        for round in &mut lost {
+            spawn_round(cpu)?;
+            let now = free()?.0;
+            *round = heap - now;
+            heap = now;
+        }
+        Ok::<_, String>((lost, frames - free()?.1))
+    })();
+    let left = crate::fs::open_files();
+    match outcome {
+        Ok((lost, frames)) => r.check(
+            "spawn-leak",
+            lost.iter().min() == Some(&0) && frames == 0 && left == 0,
+            format_args!(
+                "{ROUNDS} rounds of 1 program run and 6 refused: heap bytes lost per round {lost:?} (table entries), frames lost {frames}, files left open {left}"
+            ),
+        ),
+        Err(why) => r.check("spawn-leak", false, format_args!("{why}")),
+    }
+}
+
+/// Two processes on one CPU, each with its own TPIDR_EL0.
+fn tpidr(r: &mut Results, cpu: usize) {
+    let a = spawn_disk(cpu, &[b"/bin/tpidr", b"111"]);
+    let ready = a.is_ok_and(|p| wait_until(5000, || process::bytes_written(p) > 0));
+    let b = spawn_disk(cpu, &[b"/bin/tpidr", b"222"]);
+    let both = [a, b]
+        .iter()
+        .all(|p| p.is_ok_and(|p| process::status(p) == Some(Status::Running)));
+    let sa = a.map(|p| process::wait(p, 30_000));
+    let sb = b.map(|p| process::wait(p, 30_000));
+    r.check(
+        "tpidr",
+        ready && both && exited(&sa, 0) && exited(&sb, 0),
+        format_args!(
+            "two processes on cpu{cpu}, both running at once {both}, each starting at 0 and reading its own value: {sa:?} / {sb:?}"
+        ),
+    );
+}
+
+/// Two programs with different code at the same addresses, run in turn in frames the one
+/// before has just freed: each must run its own instructions. QEMU's TCG has no instruction
+/// cache to be stale, so this cannot fail there; with real caches (`--hvf`, hardware) it can.
+fn icache(r: &mut Results, cpu: usize) {
+    const RUNS: usize = 20;
+    let mut wrong = None;
+    'rounds: for run in 0..RUNS {
+        for (path, code) in [(&b"/bin/code1"[..], 11), (b"/bin/code2", 22)] {
+            let released = stacks_released();
+            let status = run_disk(cpu, &[path]);
+            if !released || !exited(&status, code) {
+                wrong = Some((run, code, released, status));
+                break 'rounds;
+            }
+        }
+    }
+    r.check(
+        "icache",
+        wrong.is_none(),
+        format_args!(
+            "{RUNS} runs each of two programs in reused frames; first wrong one {wrong:?}"
+        ),
+    );
 }
 
 fn read_start(file: &crate::fs::File) -> Result<usize, vfs::Error> {

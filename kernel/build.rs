@@ -47,6 +47,8 @@ fn main() {
             target,
             "-p",
             "init",
+            "-p",
+            "progs", // for the root image (scripts/make-root-image.sh), not embedded
             "--target-dir",
         ])
         .arg(&target_dir)
@@ -60,6 +62,7 @@ fn main() {
     let elf = target_dir.join(target).join("release/init");
     println!("cargo:rustc-env=USER_INIT_ELF={}", elf.display());
     println!("cargo:rerun-if-changed={}", user.join("init").display());
+    println!("cargo:rerun-if-changed={}", user.join("progs").display());
     println!("cargo:rerun-if-changed={}", user.join("ulib").display());
     println!(
         "cargo:rerun-if-changed={}",
