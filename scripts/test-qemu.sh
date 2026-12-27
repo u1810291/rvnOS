@@ -221,6 +221,20 @@ else
   echo "crashtest: FAIL ($log, exit $status)" | tee -a "$summary"; fail=1
 fi
 
+# F3 (docs/kernel/KERNEL-STACK-GUARDS.md): a kernel thread that overflows its stack must end in a
+# classified report from the guard page, on its own emergency stack, not corrupt a neighbour.
+log="$OUT/stackcrash.log"; status=0
+scripts/qemu.sh --smp 2 --append "stackcrash poweroff" --timeout 40 </dev/null >"$log" 2>&1 || status=$?
+if [[ $status -eq 0 ]] && grep -q "KERNEL STACK OVERFLOW on cpu" "$log" && grep -q "data abort (EC 0x25" "$log" && ! grep -q "unhandled exception" "$log"; then
+  echo "stack-overflow: PASS (guard page fault reported with SP, ELR and FAR, powered off)" | tee -a "$summary"
+else
+  echo "stack-overflow: FAIL ($log, exit $status)" | tee -a "$summary"; fail=1
+fi
+# Rollback: kstack=linear keeps contiguous unguarded stacks and the selftest still passes.
+log="$OUT/kstack-linear.log"; status=0
+scripts/qemu.sh --smp 4 --append "selftest poweroff kstack=linear" --timeout 150 </dev/null >"$log" 2>&1 || status=$?
+check "kstack=linear rollback (-smp 4)" '[[ $status -eq 0 ]] && grep -q "SELFTEST: PASS" "$log" && grep -q "kstack-guard: PASS.*kstack=linear" "$log"'
+
 # Fatal-fault policy (F1, docs/kernel/FATAL-FAULTS.md, test REL-001): each kind of fatal fault, on
 # four CPUs, produces exactly one complete report, stops the other CPUs (except the one that hangs
 # on purpose in peer-hang), and powers off.

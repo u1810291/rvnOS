@@ -17,7 +17,7 @@ use alloc::sync::Arc;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::mm::{AddressSpace, OwnedFrames};
+use crate::mm::{AddressSpace, KernelStack};
 use crate::smp::MAX_CPUS;
 use crate::sync::IrqCell;
 
@@ -49,7 +49,7 @@ pub struct Thread {
     fp: Option<UnsafeCell<alloc::boxed::Box<FpState>>>,
     running: AtomicBool,
     /// `None` for a context adopted from boot (it runs on the CPU's boot stack).
-    _stack: Option<OwnedFrames>,
+    _stack: Option<KernelStack>,
     /// User address space (`None`: kernel thread, runs on the empty kernel TTBR0).
     /// Holding the `Arc` keeps the tables alive while the thread can still run.
     aspace: Option<Arc<AddressSpace>>,
@@ -64,6 +64,11 @@ unsafe impl Sync for Thread {}
 unsafe impl Send for Thread {}
 
 impl Thread {
+    /// The thread's kernel stack (`None` for a context adopted from boot).
+    pub fn stack(&self) -> Option<&KernelStack> {
+        self._stack.as_ref()
+    }
+
     pub fn id(&self) -> usize {
         self.id
     }
@@ -113,12 +118,12 @@ pub fn adopt_current(id: usize) -> Option<Arc<Thread>> {
 }
 
 /// A new, not yet running thread that will call `entry(arg)` with IRQs enabled on its own
-/// stack of `stack_pages` pages. `entry` must never return.
+/// stack (`mm::kstack::STACK_PAGES` pages, with a guard below it unless `kstack=linear`).
+/// `entry` must never return.
 pub fn create(
     id: usize,
     entry: fn(usize) -> !,
     arg: usize,
-    stack_pages: usize,
     aspace: Option<Arc<AddressSpace>>,
 ) -> Option<Arc<Thread>> {
     let addr = entry as usize;
@@ -127,12 +132,12 @@ pub fn create(
             e.push((addr, entry));
         }
     });
-    let stack = crate::mm::alloc_frames(stack_pages, 1)?;
+    let stack = KernelStack::new()?;
     let mut ctx = Context::default();
     ctx.x19_x30[0] = entry as usize as u64; // x19
     ctx.x19_x30[1] = arg as u64; // x20
     ctx.x19_x30[11] = kcore_thread_trampoline as *const () as usize as u64; // x30 (return address)
-    ctx.sp = crate::mm::phys_to_virt(stack.phys()) + (stack_pages as u64) * mm::PAGE_SIZE;
+    ctx.sp = stack.top();
     Some(Arc::new(Thread {
         ctx: UnsafeCell::new(ctx),
         fp: aspace.is_some().then(|| {
