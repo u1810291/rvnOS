@@ -7,7 +7,7 @@ every document and which folder a new one belongs in.
 
 ## Project rules
 
-- `unsafe` is allowed only in `crates/kcore` and `crates/mmio` (and `user/ulib`'s `svc` and its mapped-framebuffer accessors).
+- `unsafe` is allowed only in `crates/kcore` and `crates/mmio` (and `user/ulib`'s `svc`, its mapped-framebuffer accessors and its reading of argv).
   Driver and logic crates are `#![forbid(unsafe_code)]`; `kernel` is `#![deny(unsafe_code)]`
   except its two entry symbols.
 - The kernel never dereferences user pointers: use `kcore::user::copy_*_user`.

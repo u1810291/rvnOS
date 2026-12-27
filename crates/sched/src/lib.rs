@@ -9,8 +9,8 @@
 //!   is still running (before it blocks) is remembered and makes its next `block_current`
 //!   return immediately.
 //!
-//! Every operation is O(threads on the CPU) or better and allocation happens only when a
-//! thread is added. The kernel holds one `Scheduler` behind a lock.
+//! Every operation is O(threads that exist) or better: a reaped thread leaves nothing behind.
+//! Allocation happens only when a thread is added. The kernel holds one `Scheduler` behind a lock.
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
@@ -59,6 +59,7 @@ pub enum Error {
     BadTid,
     BadPriority,
     NotCurrent,
+    NoMemory,
 }
 
 struct Cpu {
@@ -68,7 +69,10 @@ struct Cpu {
 }
 
 pub struct Scheduler {
-    threads: Vec<Option<Thread>>,
+    /// Sorted by ID: IDs only grow, and a new thread goes to the end.
+    threads: Vec<(Tid, Thread)>,
+    /// The ID of the next thread.
+    next: Tid,
     cpus: Vec<Cpu>,
     slice: u32,
 }
@@ -98,6 +102,7 @@ impl Scheduler {
     pub fn new(cpus: usize, slice_ticks: u32) -> Self {
         Self {
             threads: Vec::new(),
+            next: 0,
             cpus: (0..cpus)
                 .map(|_| Cpu {
                     queues: core::array::from_fn(|_| VecDeque::new()),
@@ -110,19 +115,20 @@ impl Scheduler {
     }
 
     pub fn thread(&self, tid: Tid) -> Option<&Thread> {
-        self.threads.get(tid)?.as_ref()
+        self.threads.get(self.index(tid)?).map(|(_, t)| t)
+    }
+
+    fn index(&self, tid: Tid) -> Option<usize> {
+        self.threads.binary_search_by_key(&tid, |&(id, _)| id).ok()
     }
 
     pub fn threads(&self) -> impl Iterator<Item = (Tid, &Thread)> {
-        self.threads
-            .iter()
-            .enumerate()
-            .filter_map(|(i, t)| t.as_ref().map(|t| (i, t)))
+        self.threads.iter().map(|(tid, t)| (*tid, t))
     }
 
     /// The ID the next [`Self::add`] will return (IDs are never reused).
     pub fn next_tid(&self) -> Tid {
-        self.threads.len()
+        self.next
     }
 
     pub fn current(&self, cpu: usize) -> Option<Tid> {
@@ -134,10 +140,28 @@ impl Scheduler {
     }
 
     fn get(&mut self, tid: Tid) -> Result<&mut Thread, Error> {
-        self.threads
-            .get_mut(tid)
-            .and_then(Option::as_mut)
-            .ok_or(Error::BadTid)
+        let at = self.index(tid).ok_or(Error::BadTid)?;
+        let (_, t) = self.threads.get_mut(at).ok_or(Error::BadTid)?;
+        Ok(t)
+    }
+
+    /// Makes room for one more thread on `cpu` at `priority`, so that the following
+    /// [`Self::add`] allocates nothing, and neither does any later wake-up: the queue can hold
+    /// every thread that could be in it.
+    pub fn reserve(&mut self, cpu: usize, priority: u8) -> Result<(), Error> {
+        self.threads.try_reserve(1).map_err(|_| Error::NoMemory)?;
+        let peers = self
+            .threads()
+            .filter(|(_, t)| t.cpu == cpu && t.priority == priority)
+            .count();
+        let queue = self
+            .cpu(cpu)?
+            .queues
+            .get_mut(usize::from(priority))
+            .ok_or(Error::BadPriority)?;
+        queue
+            .try_reserve((peers + 1).saturating_sub(queue.len()))
+            .map_err(|_| Error::NoMemory)
     }
 
     /// Adds a thread. `running` marks the context already executing on `cpu` (a boot or
@@ -158,7 +182,8 @@ impl Scheduler {
         if running && c.current.is_some() {
             return Err(Error::NotCurrent);
         }
-        let tid = self.threads.len();
+        let tid = self.next;
+        self.next += 1;
         let c = self.cpu(cpu)?;
         if idle {
             c.idle = Some(tid);
@@ -168,7 +193,7 @@ impl Scheduler {
         } else if !idle {
             c.queues[usize::from(priority)].push_back(tid);
         }
-        self.threads.push(Some(Thread {
+        let thread = Thread {
             cpu,
             priority,
             idle,
@@ -181,7 +206,8 @@ impl Scheduler {
             slice_left: slice,
             runtime: 0,
             switches: u64::from(running),
-        }));
+        };
+        self.threads.push((tid, thread));
         Ok(tid)
     }
 
@@ -196,15 +222,15 @@ impl Scheduler {
     /// Makes runnable the sleepers on `cpu` whose deadline is `<= now`. `now` and the deadlines
     /// share one unit chosen by the caller (the kernel uses counter ticks).
     fn wake_sleepers(&mut self, cpu: usize, now: u64) {
-        let sleepers: Vec<Tid> = self
-            .threads()
-            .filter(|(_, t)| {
-                t.cpu == cpu && matches!(t.state, State::Sleeping { until } if until <= now)
-            })
-            .map(|(i, _)| i)
-            .collect();
-        for tid in sleepers {
-            let _ = self.make_runnable(tid);
+        // By index and without a list: this runs in the timer interrupt.
+        for at in 0..self.threads.len() {
+            let Some((tid, t)) = self.threads.get(at) else {
+                return;
+            };
+            let due = matches!(t.state, State::Sleeping { until } if until <= now);
+            if t.cpu == cpu && due {
+                let _ = self.make_runnable(*tid);
+            }
         }
     }
 
@@ -288,9 +314,10 @@ impl Scheduler {
             && prev_running
             && p != next
         {
-            let t = self.threads[p].as_mut()?;
+            let slice = self.slice;
+            let t = self.get(p).ok()?;
             t.state = State::Runnable;
-            t.slice_left = self.slice;
+            t.slice_left = slice;
             if !t.idle {
                 let prio = usize::from(t.priority);
                 self.cpus[cpu].queues[prio].push_back(p);
@@ -300,12 +327,12 @@ impl Scheduler {
             // The current thread was woken between blocking and switching away (it sat in
             // its own queue): it simply keeps running. Without this it would stay marked
             // Runnable while current and be dropped from every queue at its next switch.
-            let t = self.threads[next].as_mut()?;
+            let t = self.get(next).ok()?;
             t.state = State::Running;
             return None;
         }
         let slice = self.slice;
-        let t = self.threads[next].as_mut()?;
+        let t = self.get(next).ok()?;
         t.state = State::Running;
         t.slice_left = slice;
         t.switches += 1;
@@ -373,7 +400,7 @@ impl Scheduler {
     }
 
     /// Marks the current thread of `cpu` exited; the caller must switch away and never
-    /// return. The slot is freed by [`Self::reap`].
+    /// return. The entry is removed by [`Self::reap`].
     pub fn exit_current(&mut self, cpu: usize) -> Result<Tid, Error> {
         let cur = self.current(cpu).ok_or(Error::NotCurrent)?;
         let t = self.get(cur)?;
@@ -388,11 +415,12 @@ impl Scheduler {
     pub fn reap(&mut self, tid: Tid) -> bool {
         let exited = self.thread(tid).is_some_and(|t| t.state == State::Exited);
         let current = self.cpus.iter().any(|c| c.current == Some(tid));
-        if exited && !current {
-            self.threads[tid] = None;
-            true
-        } else {
-            false
+        match self.index(tid) {
+            Some(at) if exited && !current => {
+                self.threads.remove(at);
+                true
+            }
+            _ => false,
         }
     }
 }
@@ -584,6 +612,47 @@ mod tests {
         assert!(s.reap(t));
         assert!(s.thread(t).is_none());
         assert_eq!(s.wake(t), Err(Error::BadTid));
+    }
+
+    #[test]
+    fn a_reaped_thread_leaves_nothing_behind() {
+        let mut s = one_cpu(1);
+        let stays = s.add(0, 1, false, false).unwrap();
+        for i in 0..10_000 {
+            s.reserve(0, 0).unwrap();
+            let t = s.add(0, 0, false, false).unwrap();
+            assert_eq!(t, stays + 1 + i, "IDs are never reused");
+            assert_eq!(s.schedule(0).map(|sw| sw.next), Some(t));
+            s.exit_current(0).unwrap();
+            assert!(!s.reap(t), "still current");
+            assert!(s.schedule(0).is_some());
+            assert!(s.reap(t));
+            assert_eq!(s.wake(t), Err(Error::BadTid));
+        }
+        assert_eq!(s.threads().count(), 3);
+        assert!(s.threads.capacity() <= 8, "{}", s.threads.capacity());
+        assert!(s.thread(stays).is_some());
+    }
+
+    #[test]
+    fn waking_every_thread_needs_no_memory_after_reserve() {
+        let mut s = one_cpu(1);
+        let mut tids = Vec::new();
+        for _ in 0..100 {
+            s.reserve(0, 0).unwrap();
+            let t = s.add(0, 0, false, false).unwrap();
+            // Asleep, so the queue is empty again when the next one reserves.
+            assert_eq!(s.schedule(0).map(|sw| sw.next), Some(t));
+            assert_eq!(s.block_current(0), Ok(true));
+            s.schedule(0).unwrap();
+            tids.push(t);
+        }
+        let room = s.cpus[0].queues[0].capacity();
+        assert!(room >= tids.len());
+        for t in tids {
+            s.wake(t).unwrap();
+        }
+        assert_eq!(s.cpus[0].queues[0].capacity(), room);
     }
 
     #[test]

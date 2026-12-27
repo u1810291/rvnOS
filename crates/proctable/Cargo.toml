@@ -1,0 +1,9 @@
+[package]
+name = "proctable"
+description = "The table of processes: parents, waiting and removal, as a pure structure"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

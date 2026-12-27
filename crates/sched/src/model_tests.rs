@@ -458,8 +458,8 @@ fn the_checker_detects_a_wrong_next_wake_and_a_sleeper_left_behind() {
         .find(|(_, t)| matches!(t.state, State::Sleeping { .. }))
         .unwrap()
         .0;
-    sim.s.threads[tid].as_mut().unwrap().state = State::Blocked;
-    sim.s.threads[tid].as_mut().unwrap().wake_pending = true;
+    sim.s.get(tid).unwrap().state = State::Blocked;
+    sim.s.get(tid).unwrap().wake_pending = true;
     assert!(sim.check().unwrap_err().contains("pending wake-up"));
 }
 

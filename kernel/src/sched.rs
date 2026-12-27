@@ -18,6 +18,7 @@ use gic_v3::Trigger;
 use kcore::smp::MAX_CPUS;
 use kcore::sync::IrqCell;
 use kcore::thread::Thread;
+use proc::Name;
 use sched::{Scheduler, State};
 
 pub use sched::Tid;
@@ -37,7 +38,7 @@ static CONTEXTS: IrqCell<BTreeMap<Tid, Arc<Thread>>> = IrqCell::new(BTreeMap::ne
 /// Entry function and argument of threads that have not started yet.
 type StartTable = BTreeMap<Tid, (fn(usize), usize)>;
 static START: IrqCell<StartTable> = IrqCell::new(BTreeMap::new());
-static NAMES: IrqCell<BTreeMap<Tid, &'static str>> = IrqCell::new(BTreeMap::new());
+static NAMES: IrqCell<BTreeMap<Tid, Name>> = IrqCell::new(BTreeMap::new());
 static NEED_RESCHED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 
 pub fn is_running() -> bool {
@@ -59,9 +60,17 @@ pub fn init() -> Result<(), &'static str> {
     })?;
     let ctx = kcore::thread::adopt_current(boot).ok_or("boot CPU already has a thread")?;
     CONTEXTS.with(|c| c.insert(boot, ctx));
-    NAMES.with(|n| n.insert(boot, "boot"));
-    spawn_inner(0, PRIO_IDLE, true, "idle0", idle_main, 0, None)
-        .ok_or("cannot create idle thread")?;
+    NAMES.with(|n| n.insert(boot, "boot".into()));
+    spawn_inner(
+        0,
+        PRIO_IDLE,
+        true,
+        "idle0".into(),
+        idle_main,
+        0,
+        Memory::Kernel,
+    )
+    .ok_or("cannot create idle thread")?;
     Ok(())
 }
 
@@ -73,7 +82,7 @@ pub fn init_secondary(cpu: usize) -> Result<(), &'static str> {
         .map_err(|_| "cannot adopt secondary context")?;
     let ctx = kcore::thread::adopt_current(tid).ok_or("CPU already has a thread")?;
     CONTEXTS.with(|c| c.insert(tid, ctx));
-    NAMES.with(|n| n.insert(tid, "idle"));
+    NAMES.with(|n| n.insert(tid, "idle".into()));
     Ok(())
 }
 
@@ -92,21 +101,37 @@ fn thread_main(tid: usize) -> ! {
     exit()
 }
 
+/// What a new thread runs on.
+enum Memory {
+    /// The kernel's: a kernel thread.
+    Kernel,
+    /// A user address space.
+    User(Arc<kcore::mm::AddressSpace>),
+    /// The address space of a forked process, with the caller's FP/SIMD registers.
+    Forked(Arc<kcore::mm::AddressSpace>),
+}
+
 fn spawn_inner(
     cpu: usize,
     priority: u8,
     idle: bool,
-    name: &'static str,
+    name: Name,
     f: fn(usize),
     arg: usize,
-    aspace: Option<Arc<kcore::mm::AddressSpace>>,
+    memory: Memory,
 ) -> Option<Tid> {
     SCHED.with(|s| {
         let s = s.as_mut()?;
         // Create the context before the thread becomes runnable, under the scheduler lock,
         // so no CPU can pick it up half-built.
         let tid = s.next_tid();
-        let ctx = kcore::thread::create(tid, thread_main, tid, aspace)?;
+        // Refused rather than fatal when the heap cannot hold one more thread's entry.
+        s.reserve(cpu, priority).ok()?;
+        let ctx = match memory {
+            Memory::Kernel => kcore::thread::create(tid, thread_main, tid, None)?,
+            Memory::User(a) => kcore::thread::create(tid, thread_main, tid, Some(a))?,
+            Memory::Forked(a) => kcore::thread::create_forked(tid, thread_main, tid, a)?,
+        };
         let added = s.add(cpu, priority, idle, false).ok()?;
         if added != tid {
             return None;
@@ -122,7 +147,7 @@ fn spawn_inner(
 pub fn spawn(
     cpu: usize,
     priority: u8,
-    name: &'static str,
+    name: impl Into<Name>,
     f: fn(usize),
     arg: usize,
 ) -> Option<Tid> {
@@ -136,15 +161,40 @@ pub fn spawn(
 pub fn spawn_with(
     cpu: usize,
     priority: u8,
-    name: &'static str,
+    name: impl Into<Name>,
     f: fn(usize),
     arg: usize,
     aspace: Option<Arc<kcore::mm::AddressSpace>>,
 ) -> Option<Tid> {
+    let memory = aspace.map_or(Memory::Kernel, Memory::User);
+    spawn_on(cpu, priority, name.into(), f, arg, memory)
+}
+
+/// [`spawn_with`] for the thread of a forked process: it starts with the FP/SIMD registers and
+/// TPIDR_EL0 of the calling user thread.
+pub fn spawn_forked(
+    cpu: usize,
+    priority: u8,
+    name: Name,
+    f: fn(usize),
+    arg: usize,
+    aspace: Arc<kcore::mm::AddressSpace>,
+) -> Option<Tid> {
+    spawn_on(cpu, priority, name, f, arg, Memory::Forked(aspace))
+}
+
+fn spawn_on(
+    cpu: usize,
+    priority: u8,
+    name: Name,
+    f: fn(usize),
+    arg: usize,
+    memory: Memory,
+) -> Option<Tid> {
     if usize::from(priority) >= PRIORITIES - 1 || cpu >= MAX_CPUS {
         return None;
     }
-    let tid = spawn_inner(cpu, priority, false, name, f, arg, aspace)?;
+    let tid = spawn_inner(cpu, priority, false, name, f, arg, memory)?;
     poke(cpu);
     preempt_now_if_needed(cpu);
     Some(tid)
@@ -154,6 +204,17 @@ pub fn spawn_with(
 pub fn current() -> Option<Tid> {
     let cpu = kcore::cpu::id();
     SCHED.with(|s| s.as_ref().and_then(|s| s.current(cpu)))
+}
+
+/// Renames the calling thread (`exec`: a thread is called after its program).
+pub fn set_current_name(name: Name) {
+    let Some(tid) = current() else { return };
+    // The entry exists: nothing is allocated.
+    NAMES.with(|n| {
+        if let Some(old) = n.get_mut(&tid) {
+            *old = name;
+        }
+    });
 }
 
 /// After making a thread runnable on this CPU from thread context: switch now if it should
@@ -388,7 +449,7 @@ pub fn stack_info(tid: Tid) -> Option<StackInfo> {
 #[derive(Debug, Clone, Copy)]
 pub struct PanicThread {
     pub tid: Tid,
-    pub name: &'static str,
+    pub name: Name,
     pub cpu: usize,
     pub priority: u8,
     pub state: State,
@@ -429,7 +490,7 @@ pub fn panic_view() -> Option<PanicView> {
             if view.total < PANIC_THREADS {
                 view.threads[view.total] = Some(PanicThread {
                     tid,
-                    name: "?",
+                    name: Name::UNKNOWN,
                     cpu: t.cpu,
                     priority: t.priority,
                     state: t.state,
@@ -452,7 +513,7 @@ pub fn panic_view() -> Option<PanicView> {
 #[derive(Debug, Clone, Copy)]
 pub struct ThreadInfo {
     pub tid: Tid,
-    pub name: &'static str,
+    pub name: Name,
     pub cpu: usize,
     pub priority: u8,
     pub state: State,
@@ -467,7 +528,7 @@ pub fn threads() -> Vec<ThreadInfo> {
             s.threads()
                 .map(|(tid, t)| ThreadInfo {
                     tid,
-                    name: names.get(&tid).copied().unwrap_or("?"),
+                    name: names.get(&tid).copied().unwrap_or(Name::UNKNOWN),
                     cpu: t.cpu,
                     priority: t.priority,
                     state: t.state,

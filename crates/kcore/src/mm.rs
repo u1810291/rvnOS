@@ -14,6 +14,8 @@
 //! The map is an identity map (VA == PA): every `MmioRegion` and physical address handed out
 //! before the MMU was on stays valid. The high-half kernel layout arrives with user space (K6).
 
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::alloc::{GlobalAlloc, Layout};
 use core::arch::asm;
 use core::ptr;
@@ -28,6 +30,7 @@ use mm::range::{PhysRange, RangeSet};
 use mm::zones::{self, MAX_ZONES};
 
 use crate::sync::IrqCell;
+use crate::try_arc::TryArc;
 
 /// Why bringing up memory management failed (`enable` and what it calls). Always fatal at boot,
 /// but typed so the report, the tests and the caller can tell the causes apart.
@@ -100,13 +103,16 @@ pub enum UserMapError {
     TooLarge,
     /// Not page aligned, outside the user range, or without user attributes.
     BadRange,
-    /// No frame for a user page, or (`map_shared`) for a page table.
+    /// No frame for a user page or a page table, or no heap to record it.
     OutOfMemory,
-    /// The range collides with an existing mapping, or (`map_zeroed`) page-table frames ran
-    /// out.
+    /// The range collides with an existing mapping.
     Conflict,
     /// A write reached a user address that is not mapped.
     Unmapped,
+    /// A write reached a page that another address space maps too.
+    Shared,
+    /// No free ASID for one more address space ([`AddressSpace::fork`]).
+    NoAsid,
 }
 
 impl core::fmt::Display for UserMapError {
@@ -117,6 +123,8 @@ impl core::fmt::Display for UserMapError {
             Self::OutOfMemory => "out of memory for user pages or page tables",
             Self::Conflict => "user mapping conflicts or out of page tables",
             Self::Unmapped => "write to an unmapped user address",
+            Self::Shared => "write to a shared user page",
+            Self::NoAsid => "out of address space identifiers",
         })
     }
 }
@@ -731,13 +739,73 @@ fn free_asid(asid: u16) {
     ASIDS.with(|bits| bits[i / 64] &= !(1 << (i % 64)));
 }
 
-struct UserFrames {
-    tables: alloc::vec::Vec<u64>,
-    pages: alloc::vec::Vec<u64>,
+/// One frame of user memory, shared by the address spaces that map it (`fork`, copy on write)
+/// and freed by the last one to drop it.
+struct UserPage {
+    pa: u64,
 }
 
-/// A user address space: a private root table plus private tables and zero-filled pages for
-/// `USER_BASE..USER_TOP`, all freed on drop. It contains no kernel mapping.
+impl Drop for UserPage {
+    fn drop(&mut self) {
+        let _ = free_pages_raw(self.pa, 1);
+    }
+}
+
+/// A page of one address space. `attrs` are what the program may do with it, which the table
+/// entry does not show while the page is shared: a writable one is then mapped read-only.
+struct Mapped {
+    va: u64,
+    page: TryArc<UserPage>,
+    attrs: Attributes,
+}
+
+struct UserFrames {
+    tables: Vec<u64>,
+    /// Sorted by `va`. Shared mappings ([`AddressSpace::map_shared`]) are not in it.
+    pages: Vec<Mapped>,
+}
+
+impl UserFrames {
+    fn find(&self, va: u64) -> Option<usize> {
+        self.pages
+            .binary_search_by_key(&(va & !(PAGE_SIZE - 1)), |p| p.va)
+            .ok()
+    }
+}
+
+/// What [`AddressSpace::resolve_write`] made of a write fault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resolved {
+    /// The page is writable now: the access can be tried again.
+    Yes,
+    /// Not a write this address space allows.
+    NotOurs,
+    /// No memory for a copy of the page. Nothing changed.
+    OutOfMemory,
+}
+
+/// No page is mapped and no `fork` made once less than this fraction of the kernel heap is
+/// free. Page lists and records are allocated with a way to be refused, but one program must
+/// not eat what the kernel keeps for allocations that cannot be (an address space, a thread,
+/// map nodes). The kernel's process start keeps the same reserve.
+const HEAP_RESERVE_FRACTION: u64 = 8;
+/// A copy on write is refused only further down: its record takes a few tens of bytes, and the
+/// writer is killed by a refusal, although somebody else may have filled the heap. Copies are
+/// still refused, so that they cannot use up all of the reserve.
+const COPY_RESERVE_FRACTION: u64 = 16;
+
+/// Whether less than a `1 / fraction` of the heap is free.
+fn heap_below(fraction: u64) -> bool {
+    let (free, total) = heap_stats();
+    free < total / fraction
+}
+
+/// Pages [`AddressSpace::fork`] shares per critical section.
+const FORK_BATCH: usize = 16;
+
+/// A user address space: a private root table plus private tables for `USER_BASE..USER_TOP`, and
+/// pages that are private or shared copy-on-write with address spaces forked from or into it.
+/// It contains no kernel mapping.
 pub struct AddressSpace {
     root: u64,
     asid: u16,
@@ -755,21 +823,45 @@ fn zero_frame(pa: u64) {
     unsafe { core::ptr::write_bytes(phys_to_virt(pa) as *mut u8, 0, PAGE_SIZE as usize) };
 }
 
+/// Removes the translation of the page at `va` under `asid` from every CPU's TLB, after the
+/// table writes before it: DSB ISHST, TLBI VAE1IS (ASID in bits 63:48, VA bits 55:12 in bits
+/// 43:0), DSB ISH, ISB (Arm ARM, TLBI VAE1IS and "TLB maintenance").
+fn invalidate_page(asid: u16, va: u64) {
+    let operand = u64::from(asid) << 48 | ((va >> 12) & 0x0fff_ffff_ffff);
+    // SAFETY: TLB maintenance and barriers only.
+    unsafe {
+        asm!("dsb ishst", "tlbi vae1is, {}", "dsb ish", "isb", in(reg) operand, options(nostack, preserves_flags))
+    };
+}
+
+/// Tables of an existing address space, to change entries: nothing is allocated.
+fn user_tables() -> PhysTables<fn() -> Option<u64>> {
+    PhysTables {
+        alloc: || None,
+        allocated: 0,
+    }
+}
+
 impl AddressSpace {
-    pub fn new() -> Option<alloc::sync::Arc<Self>> {
-        ROOT.with(|r| *r)?; // the kernel's tables exist (MMU enabled)
-        let asid = alloc_asid()?;
+    pub fn new() -> Option<Arc<Self>> {
+        Self::try_new().ok()
+    }
+
+    fn try_new() -> Result<Arc<Self>, UserMapError> {
+        // The kernel's tables exist (MMU enabled).
+        ROOT.with(|r| *r).ok_or(UserMapError::OutOfMemory)?;
+        let asid = alloc_asid().ok_or(UserMapError::NoAsid)?;
         let Some(root) = alloc_pages_raw(1, 1) else {
             free_asid(asid);
-            return None;
+            return Err(UserMapError::OutOfMemory);
         };
         zero_frame(root);
-        Some(alloc::sync::Arc::new(Self {
+        Ok(Arc::new(Self {
             root,
             asid,
             frames: IrqCell::new(UserFrames {
-                tables: alloc::vec::Vec::new(),
-                pages: alloc::vec::Vec::new(),
+                tables: Vec::new(),
+                pages: Vec::new(),
             }),
         }))
     }
@@ -795,50 +887,74 @@ impl AddressSpace {
         {
             return Err(UserMapError::BadRange);
         }
-        for i in 0..pages as u64 {
-            let page = alloc_pages_raw(1, 1).ok_or(UserMapError::OutOfMemory)?;
-            zero_frame(page);
-            let mut new_tables = alloc::vec::Vec::new();
-            let result = {
-                let mut tables = PhysTables {
-                    alloc: || {
-                        let t = alloc_pages_raw(1, 1)?;
-                        new_tables.push(t);
-                        Some(t)
-                    },
-                    allocated: 0,
-                };
-                paging::map(
-                    &mut tables,
-                    self.root,
-                    va + i * PAGE_SIZE,
-                    page,
-                    PAGE_SIZE,
-                    attrs,
-                )
-            };
-            self.frames.with(|f| {
-                f.tables.extend_from_slice(&new_tables);
-                if result.is_ok() {
-                    f.pages.push(page);
-                }
-            });
-            if result.is_err() {
-                let _ = free_pages_raw(page, 1);
-                return Err(UserMapError::Conflict);
-            }
-        }
+        let mut added = 0;
+        let result = (0..pages as u64).try_for_each(|i| {
+            self.map_one_zeroed(va + i * PAGE_SIZE, attrs)?;
+            added += 1;
+            Ok(())
+        });
+        // The new pages went to the end of the list: move them to their place, in one pass (the
+        // list is sorted, and the range had no page in it).
+        self.frames.with(|f| {
+            let old = f.pages.len() - added;
+            let at = f.pages[..old].partition_point(|p| p.va < va);
+            f.pages[at..].rotate_right(added);
+        });
+        result?;
         // New entries only: visible to the walker after a barrier, no TLB maintenance.
         // SAFETY: barrier only.
         unsafe { asm!("dsb ishst", options(nostack, preserves_flags)) };
         Ok(())
     }
 
+    /// One page of [`Self::map_zeroed`], recorded at the end of the page list.
+    fn map_one_zeroed(&self, va: u64, attrs: Attributes) -> Result<(), UserMapError> {
+        // Room to record what this page takes, so nothing can be lost or abort below: one page
+        // and at most three new tables.
+        let mut new_tables = Vec::new();
+        self.frames
+            .with(|f| {
+                f.pages.try_reserve(1)?;
+                f.tables.try_reserve(3)?;
+                new_tables.try_reserve(3)
+            })
+            .map_err(|_| UserMapError::OutOfMemory)?;
+        if heap_below(HEAP_RESERVE_FRACTION) {
+            return Err(UserMapError::OutOfMemory);
+        }
+        let pa = alloc_pages_raw(1, 1).ok_or(UserMapError::OutOfMemory)?;
+        zero_frame(pa);
+        // Frees the frame if it is not recorded below, or if its record cannot be made.
+        let page = TryArc::try_new(UserPage { pa }).map_err(|_| UserMapError::OutOfMemory)?;
+        let result = {
+            let mut tables = PhysTables {
+                alloc: || {
+                    let t = alloc_pages_raw(1, 1)?;
+                    new_tables.push(t);
+                    Some(t)
+                },
+                allocated: 0,
+            };
+            paging::map(&mut tables, self.root, va, pa, PAGE_SIZE, attrs)
+        };
+        self.frames.with(|f| {
+            f.tables.extend_from_slice(&new_tables);
+            if result.is_ok() {
+                f.pages.push(Mapped { va, page, attrs });
+            }
+        });
+        result.map(|_| ()).map_err(|e| match e {
+            paging::MapError::OutOfTables => UserMapError::OutOfMemory,
+            _ => UserMapError::Conflict,
+        })
+    }
+
     /// Maps `pages` existing frames starting at physical address `pa` at `va`, all or nothing:
     /// on an error no page of the range is mapped by this call. The frames stay owned by
     /// whoever allocated them and are not freed with this address space. Once they can be
     /// freed, nothing may run at EL0 or access user memory in this address space (the display's
-    /// framebuffer: its owner has one thread, which never returns to EL0 after giving it up).
+    /// framebuffer: its owner has one thread, which gives it up only when it ends or after `exec`
+    /// has moved it off this address space).
     /// `pa` must be RAM the caller owns.
     pub fn map_shared(
         &self,
@@ -897,13 +1013,201 @@ impl AddressSpace {
         paging::translate(&tables, self.root, va).filter(|(_, a)| a.user)
     }
 
+    /// The address space of a forked process: the same pages at the same addresses, in tables of
+    /// its own. Shared mappings ([`Self::map_shared`]) are not inherited. A writable page is
+    /// mapped read-only here and in the child, until [`Self::resolve_write`] gives the writer
+    /// its own.
+    ///
+    /// Called by the thread that runs on `self`, its only one: nothing else changes the page
+    /// list or writes user memory through it meanwhile, so it is shared a batch at a time, with
+    /// IRQs served in between. The child must not run before this returns.
+    ///
+    /// On return, with the child or with an error, no CPU's TLB holds a writable translation of
+    /// this address space from before. After an error the child is gone; pages of `self` may be
+    /// left read-only although writable by intent, which the write-fault path repairs.
+    pub fn fork(&self) -> Result<Arc<AddressSpace>, UserMapError> {
+        let child = Self::try_new()?;
+        let count = self.frames.with(|f| f.pages.len());
+        // The child's whole list at once: what a big program takes of the heap is refused here,
+        // and the heap left after it must still hold the reserve. A page itself is not copied:
+        // sharing it only raises its count.
+        child
+            .frames
+            .with(|c| c.pages.try_reserve_exact(count))
+            .map_err(|_| UserMapError::OutOfMemory)?;
+        if heap_below(HEAP_RESERVE_FRACTION) {
+            return Err(UserMapError::OutOfMemory);
+        }
+        let result = (0..count)
+            .step_by(FORK_BATCH)
+            .try_for_each(|first| self.share(&child, first, count.min(first + FORK_BATCH)));
+        // Also after an error: entries of this address space were made read-only. The barriers
+        // cover the child's new entries too.
+        self.invalidate_tlb();
+        result.map(|()| child)
+    }
+
+    /// Shares pages `first..end` with `child`, whose list has room for them.
+    fn share(&self, child: &Self, first: usize, end: usize) -> Result<(), UserMapError> {
+        self.frames.with(|parent| {
+            child.frames.with(|c| {
+                for p in &parent.pages[first..end] {
+                    let mut attrs = p.attrs;
+                    if attrs.writable {
+                        attrs.writable = false;
+                        paging::protect_page(&mut user_tables(), self.root, p.va, attrs)
+                            .map_err(|_| UserMapError::Unmapped)?;
+                    }
+                    c.tables
+                        .try_reserve(3)
+                        .map_err(|_| UserMapError::OutOfMemory)?;
+                    let tables = &mut c.tables;
+                    let mut memory = PhysTables {
+                        alloc: || {
+                            let t = alloc_pages_raw(1, 1)?;
+                            tables.push(t);
+                            Some(t)
+                        },
+                        allocated: 0,
+                    };
+                    paging::map(&mut memory, child.root, p.va, p.page.pa, PAGE_SIZE, attrs)
+                        .map_err(|e| match e {
+                            paging::MapError::OutOfTables => UserMapError::OutOfMemory,
+                            _ => UserMapError::Conflict,
+                        })?;
+                    c.pages.push(Mapped {
+                        va: p.va,
+                        page: p.page.clone(),
+                        attrs: p.attrs,
+                    });
+                }
+                Ok(())
+            })
+        })
+    }
+
+    /// Acts on a write to `va` that the page's permissions refused: if the page is writable by
+    /// intent, makes it so, copying it first if another address space maps it too. Called by the
+    /// thread that runs on `self`, its only one.
+    ///
+    /// After `Yes` the entry of `va`'s page is writable and this CPU's TLB holds nothing older.
+    ///
+    /// An access that crosses into the next page needs both. QEMU TCG and an Apple core under
+    /// HVF report in `FAR_EL1` an address in the page that faulted (the access's first byte
+    /// there), but that this is required is not verified from the Arm ARM: should a CPU name
+    /// the first page
+    /// while the second refused, the same fault comes again with the first page already
+    /// writable, and then the next page is resolved too (needless, and harmless, after a stale
+    /// TLB entry). So the instruction completes after at most two faults here: the first leaves
+    /// `va`'s page writable, the second its neighbour, and an access is at most 16 bytes, so it
+    /// touches no third one. Only a `fork` by this thread could make a page read-only again.
+    pub fn resolve_write(&self, va: u64) -> Resolved {
+        // The replaced page is dropped after the lock, and after its translation is gone.
+        let mut old = None;
+        let resolved = self.frames.with(|f| {
+            let Some(i) = f.find(va) else {
+                return Resolved::NotOurs;
+            };
+            if !f.pages[i].attrs.writable {
+                return Resolved::NotOurs;
+            }
+            match self.entry_writable(f.pages[i].va) {
+                None => Resolved::NotOurs,
+                Some(false) => self.make_writable(&mut f.pages[i], &mut old),
+                // Resolved already, or a stale TLB entry, or the fault was the next page's.
+                Some(true) => {
+                    invalidate_page(self.asid, f.pages[i].va);
+                    let next = f.pages[i].va + PAGE_SIZE;
+                    match f.pages.get_mut(i + 1) {
+                        Some(p)
+                            if p.va == next
+                                && p.attrs.writable
+                                && self.entry_writable(next) == Some(false) =>
+                        {
+                            self.make_writable(p, &mut old)
+                        }
+                        _ => Resolved::Yes,
+                    }
+                }
+            }
+        });
+        drop(old);
+        resolved
+    }
+
+    /// Whether the table entry of the user page at `va` lets it be written; `None` if unmapped.
+    fn entry_writable(&self, va: u64) -> Option<bool> {
+        paging::translate(&user_tables(), self.root, va).map(|(_, a)| a.writable)
+    }
+
+    /// Makes `p`, writable by intent and mapped read-only, writable, copying it if another
+    /// address space holds it. A replaced page is left in `old`, for the caller to drop once it
+    /// holds no lock. Called with the frames lock held.
+    fn make_writable(&self, p: &mut Mapped, old: &mut Option<TryArc<UserPage>>) -> Resolved {
+        // W^X: no instruction cache maintenance is needed for what is written here.
+        assert!(!p.attrs.executable, "a writable and executable user page");
+        let mut tables = user_tables();
+        // `get_mut` orders this after the release of the last other holder, so that its reads
+        // of the page happen before the writes allowed here. No second holder can appear: a
+        // page's `TryArc` is cloned only from a list that holds it, this one is the only such
+        // list, and only `fork` of this address space clones from it, which needs this thread.
+        if TryArc::get_mut(&mut p.page).is_some() {
+            if paging::protect_page(&mut tables, self.root, p.va, p.attrs).is_err() {
+                return Resolved::NotOurs;
+            }
+            invalidate_page(self.asid, p.va);
+            return Resolved::Yes;
+        }
+        if heap_below(COPY_RESERVE_FRACTION) {
+            return Resolved::OutOfMemory;
+        }
+        let Some(pa) = alloc_pages_raw(1, 1) else {
+            return Resolved::OutOfMemory;
+        };
+        // Refused: the frame goes back.
+        let Ok(copy) = TryArc::try_new(UserPage { pa }) else {
+            return Resolved::OutOfMemory;
+        };
+        // SAFETY: both are whole frames in the linear map. The new one is owned by `copy`
+        // alone. The old one is mapped read-only by every address space that holds it (a
+        // holder is given write access only once it is the sole one), and the loader never
+        // writes a shared page, so nothing changes it while it is read.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                phys_to_virt(p.page.pa) as *const u8,
+                phys_to_virt(pa) as *mut u8,
+                PAGE_SIZE as usize,
+            )
+        };
+        // The output address changes, so break-before-make (Arm ARM): invalid entry, TLB
+        // invalidation, new entry.
+        if paging::unmap_page(&mut tables, self.root, p.va).is_err() {
+            return Resolved::NotOurs;
+        }
+        invalidate_page(self.asid, p.va);
+        paging::remap_page(&mut tables, self.root, p.va, pa, p.attrs)
+            .expect("the entry just made invalid");
+        // SAFETY: barriers only.
+        unsafe { asm!("dsb ishst", "isb", options(nostack, preserves_flags)) };
+        *old = Some(core::mem::replace(&mut p.page, copy));
+        Resolved::Yes
+    }
+
     /// Writes `bytes` at user address `va` through the kernel's view of the frames (for the
-    /// loader; works on read-only user pages too). Every page must be mapped for EL0.
+    /// loader; works on read-only user pages too). Every page must be mapped for EL0, and not
+    /// shared with another address space.
     pub fn write(&self, va: u64, bytes: &[u8]) -> Result<(), UserMapError> {
         let mut done = 0usize;
         while done < bytes.len() {
             let addr = va + done as u64;
             let (pa, _) = self.translate(addr).ok_or(UserMapError::Unmapped)?;
+            let shared = self.frames.with(|f| {
+                f.find(addr)
+                    .is_some_and(|i| TryArc::get_mut(&mut f.pages[i].page).is_none())
+            });
+            if shared {
+                return Err(UserMapError::Shared);
+            }
             let in_page = (PAGE_SIZE - (addr % PAGE_SIZE)) as usize;
             let n = in_page.min(bytes.len() - done);
             // SAFETY: `pa..pa + n` lies in one user page owned by this address space and
@@ -918,6 +1222,47 @@ impl AddressSpace {
             done += n;
         }
         Ok(())
+    }
+
+    /// Makes instruction fetches see what [`Self::write`] put into the executable pages. The
+    /// writes went through the data cache, which instruction fetches need not look in, and the
+    /// frames may still have old instructions of an earlier program in an instruction cache
+    /// (Arm ARM, "Synchronization and coherency issues between data and instruction
+    /// accesses"). So: clean those pages' data cache lines to the point of unification by
+    /// address, DSB, invalidate all instruction caches of the inner shareable domain (which
+    /// also covers a VIPT cache's aliases), DSB, ISB. A CPU that later enters this address
+    /// space synchronises its context with the exception return to EL0.
+    ///
+    /// The loader calls this once, after all its writes (segments and relocations) and before
+    /// any thread runs on this address space. Whoever writes executable pages after that must
+    /// call it again.
+    pub fn sync_instructions(&self) {
+        let line = dcache_line();
+        let mut index = 0;
+        // One page per lock, as the lock masks interrupts.
+        while let Some((pa, executable)) = self
+            .frames
+            .with(|f| f.pages.get(index).map(|p| (p.page.pa, p.attrs.executable)))
+        {
+            let mut addr = phys_to_virt(pa);
+            while executable && addr < phys_to_virt(pa) + PAGE_SIZE {
+                // SAFETY: cleaning (write-back) a line of a page this address space owns, at
+                // its linear-map address, changes no data.
+                unsafe { asm!("dc cvau, {}", in(reg) addr, options(nostack, preserves_flags)) };
+                addr += line;
+            }
+            index += 1;
+        }
+        // SAFETY: barriers and instruction-cache invalidation only.
+        unsafe {
+            asm!(
+                "dsb ish",
+                "ic ialluis",
+                "dsb ish",
+                "isb",
+                options(nostack, preserves_flags)
+            )
+        };
     }
 
     /// Removes every translation of this address space's ASID from every CPU's TLB, after the
@@ -962,7 +1307,8 @@ impl Drop for AddressSpace {
                 core::mem::take(&mut f.pages),
             )
         });
-        for pa in pages.into_iter().chain(tables) {
+        drop(pages); // frees the frames nothing else maps
+        for pa in tables {
             let _ = free_pages_raw(pa, 1);
         }
         let _ = free_pages_raw(self.root, 1);

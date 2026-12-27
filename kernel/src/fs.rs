@@ -44,6 +44,11 @@ pub fn mount_root(value: Option<&str>) {
     }
 }
 
+/// Whether a root filesystem is mounted.
+pub fn is_mounted() -> bool {
+    ROOT.with(|root| root.is_some())
+}
+
 /// The inode at the absolute `path`; `NotFound` while nothing is mounted.
 pub fn lookup(path: &[u8]) -> Result<Arc<dyn Inode>, Error> {
     let root = ROOT.with(|root| root.clone()).ok_or(Error::NotFound)?;

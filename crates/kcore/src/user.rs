@@ -5,13 +5,14 @@
 //! unmapped one takes a translation fault; either way the exception handler resumes at the
 //! copy's fix-up and the caller gets an error instead of a kernel panic.
 
-use crate::exception::{EC_DABT_CURRENT, Esr, TrapFrame};
-use crate::mm::{USER_BASE, USER_TOP};
+use crate::exception::{EC_DABT_CURRENT, Esr, SPSR_EL0T, TrapFrame};
+use crate::mm::{Resolved, USER_BASE, USER_TOP};
 
 unsafe extern "C" {
-    fn kcore_enter_user(entry: u64, sp: u64, arg0: u64, arg1: u64) -> !;
+    fn kcore_enter_user(entry: u64, sp: u64, arg0: u64, arg1: u64, spsr: u64) -> !;
     fn kcore_copy_from_user(dst: *mut u8, src: u64, len: usize) -> usize;
     fn kcore_copy_to_user(dst: u64, src: *const u8, len: usize) -> usize;
+    fn kcore_resume_user(frame: *const TrapFrame, spsr: u64) -> !;
     fn kcore_probe_read(addr: u64) -> u64;
     fn kcore_user_copy_fixup();
 }
@@ -21,7 +22,32 @@ unsafe extern "C" {
 /// Safe: EL0 code can reach only what the current address space maps for EL0.
 pub fn enter_user(entry: u64, sp: u64, arg0: u64, arg1: u64) -> ! {
     // SAFETY: drops privilege; nothing of the kernel's state is exposed (registers cleared).
-    unsafe { kcore_enter_user(entry, sp, arg0, arg1) }
+    unsafe { kcore_enter_user(entry, sp, arg0, arg1, SPSR_EL0T) }
+}
+
+/// SPSR_EL1.M[4:0] and DAIF (bits 9:6): all zero is EL0t, AArch64, no interrupt masked (Arm
+/// ARM, SPSR_EL1). Bit 5 is reserved.
+const SPSR_MODE_AND_MASKS: u64 = 0x3df;
+
+/// Enters EL0 with every register of `frame`: x0..x30, SP_EL0, ELR and SPSR (a forked process
+/// going on where its parent made the call). Whatever the frame says, the program runs at EL0
+/// with interrupts unmasked. Never returns, like [`enter_user`].
+pub fn resume_user(frame: &TrapFrame) -> ! {
+    // SAFETY: `frame` is a whole `TrapFrame`, read with IRQs masked before the return; SPSR
+    // selects EL0, so the program gets no privilege, and no register keeps a kernel value.
+    unsafe { kcore_resume_user(frame, frame.spsr & !SPSR_MODE_AND_MASKS) }
+}
+
+/// Lets the current address space act on a data abort that refused a write (copy on write).
+/// `NotOurs` for every other exception.
+pub(crate) fn resolve_write_fault(frame: &TrapFrame) -> Resolved {
+    if !mm::fault::is_write_permission_fault(frame.esr) {
+        return Resolved::NotOurs;
+    }
+    // TCR_EL1.TBI0 is 0 (entry.s), so a user address has no tag to strip from FAR.
+    crate::thread::current()
+        .and_then(|t| t.address_space())
+        .map_or(Resolved::NotOurs, |a| a.resolve_write(frame.far))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,12 +81,21 @@ pub fn copy_to_user(dst: u64, src: &[u8]) -> Result<(), Fault> {
     if left == 0 { Ok(()) } else { Err(Fault) }
 }
 
-/// Called first for synchronous exceptions at EL1: resumes a faulting user copy at its fix-up.
+/// Called first for synchronous exceptions at EL1: a faulting user copy is retried if it wrote
+/// to a page shared copy-on-write, and otherwise (also when there is no memory for the copy)
+/// resumed at its fix-up.
+///
+/// The fault runs on the kernel stack of the copying thread with IRQs masked. The callers of the
+/// copies hold no spinlock ([`crate::sync::IrqCell`]) across them, so the locks of the address
+/// space, frames and heap taken here are free. The retry cannot loop: after `Yes` the same
+/// store cannot be refused again ([`crate::mm::AddressSpace::resolve_write`]).
 pub(crate) fn fixup_copy_fault(frame: &mut TrapFrame) -> bool {
     let start = kcore_copy_from_user as *const () as u64;
     let fixup = kcore_user_copy_fixup as *const () as u64;
     if Esr(frame.esr).class() == EC_DABT_CURRENT && (start..fixup).contains(&frame.elr) {
-        frame.elr = fixup;
+        if resolve_write_fault(frame) != Resolved::Yes {
+            frame.elr = fixup;
+        }
         return true;
     }
     false

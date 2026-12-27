@@ -46,7 +46,7 @@ pub(crate) struct Results {
 }
 
 impl Results {
-    fn skip(&self, name: &str, why: &str) {
+    pub(crate) fn skip(&self, name: &str, why: &str) {
         kprintln!("TEST {name}: SKIP ({why})");
     }
 
@@ -111,6 +111,7 @@ pub fn run(fdt: &Fdt, info: Option<&BootInfo>, slow: bool) -> bool {
     error_tests(&mut r);
     map_shared_test(&mut r);
     alloc_failure_tests(&mut r);
+    try_arc_test(&mut r);
     smp_tests(&mut r);
     sched_tests(&mut r, slow);
     kstack_tests(&mut r);
@@ -347,6 +348,55 @@ fn alloc_failure_tests(r: &mut Results) {
         format_args!(
             "{allocations} allocations in read_input; each failed in turn gives ENOMEM and keeps the {EVENTS} queued events; \
              heap free {free_before} -> {free_after} of {size}; unexpected (nth, fired, result, queued): {wrong:?}"
+        ),
+    );
+}
+
+/// The counted pointer of user pages (`kcore::try_arc`): one drop of the value, by the last
+/// holder; mutable access only to a sole holder; no memory hands the value back.
+fn try_arc_test(r: &mut Results) {
+    use core::sync::atomic::AtomicUsize;
+    use kcore::try_arc::TryArc;
+
+    static DROPS: AtomicUsize = AtomicUsize::new(0);
+    struct Value(u64);
+    impl Drop for Value {
+        fn drop(&mut self) {
+            DROPS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let (free_before, _) = kcore::mm::heap_stats();
+    let mut steps = Vec::new();
+    if let Ok(mut first) = TryArc::try_new(Value(1)) {
+        steps.push(TryArc::get_mut(&mut first).is_some());
+        let mut second = first.clone();
+        steps.push(TryArc::get_mut(&mut first).is_none() && TryArc::get_mut(&mut second).is_none());
+        steps.push(second.0 == 1);
+        drop(first);
+        steps.push(DROPS.load(Ordering::Relaxed) == 0);
+        if let Some(value) = TryArc::get_mut(&mut second) {
+            value.0 = 2;
+        }
+        steps.push(second.0 == 2);
+        drop(second);
+        steps.push(DROPS.load(Ordering::Relaxed) == 1);
+    }
+
+    kcore::mm::inject_arm(1);
+    let refused = TryArc::try_new(Value(3));
+    let (_, fired) = kcore::mm::inject_disarm();
+    steps.push(fired && matches!(&refused, Err(value) if value.0 == 3));
+    drop(refused);
+    steps.push(DROPS.load(Ordering::Relaxed) == 2);
+    let after_drops = steps.iter().filter(|&&ok| ok).count();
+    drop(steps);
+    let (free_after, _) = kcore::mm::heap_stats();
+    r.check(
+        "try-arc",
+        after_drops == 8 && free_after == free_before,
+        format_args!(
+            "{after_drops} of 8 steps: clone, drop, get_mut and a refused allocation; heap free {free_before} -> {free_after}"
         ),
     );
 }
@@ -1410,7 +1460,7 @@ const FB_MARKER: u32 = 0x0012_3456; // keep in sync with user/init
 
 fn run_user(name: &'static str, cpu: usize, mode: u64, aux: u64) -> Option<Status> {
     let pid = process::spawn(name, process::INIT_ELF, cpu, mode, aux).ok()?;
-    process::wait(pid, 5000)
+    process::wait_reap(pid, 5000)
 }
 
 fn user_tests(r: &mut Results) {
@@ -1426,6 +1476,7 @@ fn user_tests(r: &mut Results) {
     let pid = process::spawn("hello", process::INIT_ELF, other, HELLO, 0);
     let status = pid.ok().and_then(|p| process::wait(p, 5000));
     let written = pid.map_or(0, process::bytes_written);
+    pid.map(process::reap).ok();
     r.check(
         "user-hello",
         status == Some(Status::Exited(0)) && written > 0,
@@ -1438,8 +1489,8 @@ fn user_tests(r: &mut Results) {
     let a = process::spawn("iso-a", process::INIT_ELF, other, ISOLATION, 0).ok();
     let b = process::spawn("iso-b", process::INIT_ELF, other, ISOLATION, 0).ok();
     let (sa, sb) = (
-        a.and_then(|p| process::wait(p, 5000)),
-        b.and_then(|p| process::wait(p, 5000)),
+        a.and_then(|p| process::wait_reap(p, 5000)),
+        b.and_then(|p| process::wait_reap(p, 5000)),
     );
     r.check(
         "user-isolation",
@@ -1454,8 +1505,8 @@ fn user_tests(r: &mut Results) {
     let a = process::spawn("fp-a", process::INIT_ELF, other, FP_STATE, 0).ok();
     let b = process::spawn("fp-b", process::INIT_ELF, other, FP_STATE, 0).ok();
     let (sa, sb) = (
-        a.and_then(|p| process::wait(p, 5000)),
-        b.and_then(|p| process::wait(p, 5000)),
+        a.and_then(|p| process::wait_reap(p, 5000)),
+        b.and_then(|p| process::wait_reap(p, 5000)),
     );
     r.check(
         "user-fp-state",
@@ -1497,7 +1548,7 @@ fn user_tests(r: &mut Results) {
         }
         let owned = owner.is_some() && process::framebuffer_owner() == owner;
         let contender = run_user("contender", other, FB_CONTEND, 0);
-        let hold = owner.and_then(|p| process::wait(p, 5000));
+        let hold = owner.and_then(|p| process::wait_reap(p, 5000));
         let marker = crate::displays::pixel(3, 2);
         let freed = process::framebuffer_owner().is_none();
         let again = run_user("compositor2", other, FB_HOLD, 0);
@@ -1575,7 +1626,7 @@ fn user_tests(r: &mut Results) {
     sched::sleep_ms(50);
     let running = spinner.and_then(process::status) == Some(Status::Running);
     let killed = spinner.is_some_and(process::kill);
-    let s = spinner.and_then(|p| process::wait(p, 2000));
+    let s = spinner.and_then(|p| process::wait_reap(p, 2000));
     r.check(
         "user-preempt-kill",
         running
@@ -1590,7 +1641,7 @@ fn user_tests(r: &mut Results) {
         format_args!("spinning EL0 process ran 50 ms alongside others, then kill(): {s:?}"),
     );
 
-    let s = survivor.and_then(|p| process::wait(p, 5000));
+    let s = survivor.and_then(|p| process::wait_reap(p, 5000));
     r.check(
         "user-survivor",
         s == Some(Status::Exited(0)),
@@ -1606,6 +1657,9 @@ fn user_tests(r: &mut Results) {
         .map(|p| (p, process::wait(p, 120_000)));
     let (sweep_status, sweep_bytes) =
         sweep.map_or((None, 0), |(p, s)| (s, process::bytes_written(p)));
+    if let Some((p, _)) = sweep {
+        process::reap(p);
+    }
     let settled = wait_until(3000, || kcore::mm::frame_stats().0 == frames_pre_sweep);
     r.check(
         "user-syscall-sweep",
@@ -1627,13 +1681,16 @@ fn user_tests(r: &mut Results) {
     sched::sleep_ms(2000);
     let switches: Vec<u64> = sched::threads()
         .into_iter()
-        .filter(|t| t.name.starts_with("regs-"))
+        .filter(|t| t.name.as_str().starts_with("regs-"))
         .map(|t| t.switches)
         .collect();
     for p in &spinners {
         process::kill(*p);
     }
-    let ends: Vec<_> = spinners.iter().map(|p| process::wait(*p, 5000)).collect();
+    let ends: Vec<_> = spinners
+        .iter()
+        .map(|p| process::wait_reap(*p, 5000))
+        .collect();
     let killed = ends.iter().all(|s| {
         matches!(
             s,
@@ -3148,7 +3205,7 @@ fn display_unbind_mapped_test(r: &mut Results) {
         && wait_until(2000, || process::framebuffer_owner().is_some())
         && process::framebuffer_owner() == owner;
     let refused = crate::devices::unbind(path);
-    let hold = owner.and_then(|p| process::wait(p, 5000));
+    let hold = owner.and_then(|p| process::wait_reap(p, 5000));
     let marker = crate::displays::pixel(3, 2);
     let unbound = unbind_all(&crate::displays::paths());
     let size = crate::displays::size();

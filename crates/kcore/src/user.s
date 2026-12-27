@@ -2,14 +2,14 @@
 
 .section .text, "ax"
 
-// kcore_enter_user(entry, user_sp, arg0, arg1): never returns. Clears every general register
-// so no kernel value reaches EL0. SPSR 0 = EL0t, AArch64, interrupts unmasked.
+// kcore_enter_user(entry, user_sp, arg0, arg1, spsr): never returns. Clears every general
+// register so no kernel value reaches EL0. spsr is exception.rs SPSR_EL0T.
 .global kcore_enter_user
 kcore_enter_user:
     msr     daifset, #0xf
     msr     elr_el1, x0
     msr     sp_el0, x1
-    msr     spsr_el1, xzr
+    msr     spsr_el1, x4
     mov     x0, x2
     mov     x1, x3
     mov     x2, xzr
@@ -41,6 +41,36 @@ kcore_enter_user:
     mov     x28, xzr
     mov     x29, xzr
     mov     x30, xzr
+    eret
+
+// kcore_resume_user(frame, spsr): never returns. Loads every register of a TrapFrame
+// (exception.rs: x0..x30 at 0, ELR at 248, SP_EL0 at 280) and returns to EL0. spsr is passed
+// apart, already restricted to EL0t. The frame may be on this stack: IRQs stay masked, and
+// nothing is stored.
+.global kcore_resume_user
+kcore_resume_user:
+    msr     daifset, #0xf
+    msr     spsr_el1, x1
+    ldr     x1, [x0, #248]
+    msr     elr_el1, x1
+    ldr     x1, [x0, #280]
+    msr     sp_el0, x1
+    ldp     x2, x3, [x0, #16]
+    ldp     x4, x5, [x0, #32]
+    ldp     x6, x7, [x0, #48]
+    ldp     x8, x9, [x0, #64]
+    ldp     x10, x11, [x0, #80]
+    ldp     x12, x13, [x0, #96]
+    ldp     x14, x15, [x0, #112]
+    ldp     x16, x17, [x0, #128]
+    ldp     x18, x19, [x0, #144]
+    ldp     x20, x21, [x0, #160]
+    ldp     x22, x23, [x0, #176]
+    ldp     x24, x25, [x0, #192]
+    ldp     x26, x27, [x0, #208]
+    ldp     x28, x29, [x0, #224]
+    ldr     x30, [x0, #240]
+    ldp     x0, x1, [x0, #0]
     eret
 
 // Copies use LDTRB/STTRB: the access is checked with EL0 permissions, so a "user" pointer

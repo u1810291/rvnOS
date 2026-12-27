@@ -30,35 +30,41 @@ struct Context {
 
 const _: () = assert!(core::mem::size_of::<Context>() == 104);
 
-/// FP/SIMD state of a user thread: q0..q31, FPSR, FPCR. Layout shared with `fp.s`. The
-/// kernel is soft-float and never touches these registers, so they only need to move when
-/// the CPU switches between user threads.
+/// State of a user thread that only needs to move when the CPU switches between user threads:
+/// FP/SIMD (q0..q31, FPSR, FPCR; layout shared with `fp.s`, the kernel is soft-float and never
+/// touches them) and TPIDR_EL0, which EL0 writes and the kernel does not use.
 #[repr(C, align(16))]
 struct FpState {
     q: [u128; 32],
     fpsr: u64,
     fpcr: u64,
+    tpidr: u64,
 }
 
-const _: () = assert!(core::mem::size_of::<FpState>() == 528);
+const _: () = assert!(core::mem::size_of::<FpState>() == 544);
 
 pub struct Thread {
     ctx: UnsafeCell<Context>,
-    /// FP/SIMD registers, for user threads only (zero at creation: nothing leaks between
-    /// processes). Accessed under the same ownership rule as `ctx`.
+    /// FP/SIMD registers and TPIDR_EL0, for user threads only (zero at creation: nothing
+    /// leaks between processes). Accessed under the same ownership rule as `ctx`.
     fp: Option<UnsafeCell<alloc::boxed::Box<FpState>>>,
     running: AtomicBool,
     /// `None` for a context adopted from boot (it runs on the CPU's boot stack).
     _stack: Option<KernelStack>,
     /// User address space (`None`: kernel thread, runs on the empty kernel TTBR0).
-    /// Holding the `Arc` keeps the tables alive while the thread can still run.
-    aspace: Option<Arc<AddressSpace>>,
+    /// Holding the `Arc` keeps the tables alive while the thread can still run. A user thread
+    /// stays one: only the thread itself replaces the `Arc` ([`replace_address_space`], with
+    /// IRQs masked, together with TTBR0). Other CPUs read it in [`switch_to`] and through
+    /// [`Thread::address_space`], hence the lock.
+    aspace: IrqCell<Option<Arc<AddressSpace>>>,
     id: usize,
 }
 
 // SAFETY: `ctx` is written only by `switch_to` on the CPU that is switching this thread out
 // (it holds the `running` flag) and read only when switching it in (after the flag was
-// acquired by compare-and-swap); the flag's acquire/release orders those accesses.
+// acquired by compare-and-swap); the flag's acquire/release orders those accesses. `fp` is
+// accessed by the same CPU at those points, and by the running thread itself with IRQs masked
+// (`reset_user_registers`), so never by two at once. `aspace` is behind its own lock.
 unsafe impl Sync for Thread {}
 // SAFETY: as above; the stack frames are plain owned memory.
 unsafe impl Send for Thread {}
@@ -73,8 +79,9 @@ impl Thread {
         self.id
     }
 
-    pub fn address_space(&self) -> Option<&Arc<AddressSpace>> {
-        self.aspace.as_ref()
+    /// A reference to the thread's address space now: the thread may replace it later.
+    pub fn address_space(&self) -> Option<Arc<AddressSpace>> {
+        self.aspace.with(|a| a.clone())
     }
 
     pub fn is_running(&self) -> bool {
@@ -105,7 +112,7 @@ pub fn adopt_current(id: usize) -> Option<Arc<Thread>> {
         fp: None,
         running: AtomicBool::new(true),
         _stack: None,
-        aspace: None,
+        aspace: IrqCell::new(None),
         id,
     });
     CURRENT[cpu].with(|c| {
@@ -145,13 +152,39 @@ pub fn create(
                 q: [0; 32],
                 fpsr: 0,
                 fpcr: 0,
+                tpidr: 0,
             }))
         }),
         running: AtomicBool::new(false),
         _stack: Some(stack),
-        aspace,
+        aspace: IrqCell::new(aspace),
         id,
     }))
+}
+
+/// [`create`] for the thread of a forked process: its FP/SIMD registers, FPSR, FPCR and
+/// TPIDR_EL0 are those the calling user thread has now. `None` also if the caller is a kernel
+/// thread.
+pub fn create_forked(
+    id: usize,
+    entry: fn(usize) -> !,
+    arg: usize,
+    aspace: Arc<AddressSpace>,
+) -> Option<Arc<Thread>> {
+    let thread = create(id, entry, arg, Some(aspace))?;
+    // Masked: the registers are the calling thread's throughout, and no switch comes between.
+    crate::irq::without_interrupts(|| {
+        // Only a user thread's registers are its own.
+        current()?.fp.as_ref()?;
+        // SAFETY: the new thread's block, which nothing else can reach before it is returned.
+        let state = unsafe { &mut **thread.fp.as_ref()?.get() };
+        // SAFETY: a valid, aligned state block of the layout `fp.s` expects. The kernel is
+        // soft-float, so the registers still hold what the calling program left in them.
+        unsafe { kcore_fp_save(state) };
+        state.tpidr = read_sysreg!("tpidr_el0");
+        Some(())
+    })?;
+    Some(thread)
 }
 
 pub fn current() -> Option<Arc<Thread>> {
@@ -187,25 +220,31 @@ pub fn switch_to(next: Arc<Thread>) -> Result<(), SwitchError> {
         return Err(SwitchError::AlreadyRunning);
     }
     // Kernel mappings are identical in every address space, so TTBR0 can change here.
-    let ttbr0 = next
-        .aspace
-        .as_ref()
-        .map_or_else(crate::mm::kernel_ttbr0, |a| a.ttbr0());
+    let ttbr0 = next.aspace.with(|a| {
+        a.as_ref()
+            .map_or_else(crate::mm::kernel_ttbr0, |a| a.ttbr0())
+    });
     if read_sysreg!("ttbr0_el1") != ttbr0 {
-        write_sysreg!("ttbr0_el1", ttbr0);
-        // SAFETY: barrier only.
-        unsafe { core::arch::asm!("isb", options(nostack, preserves_flags)) };
+        set_ttbr0(ttbr0);
     }
-    // SAFETY: the FP registers belong to the thread this CPU is running (`prev`), whose state
-    // block only this CPU touches; `next`'s block was acquired with its `running` flag. The
-    // kernel never uses FP, so the registers still hold `prev`'s values here.
-    unsafe {
-        if let Some(fp) = &prev.fp {
-            kcore_fp_save(&mut **fp.get());
-        }
-        if let Some(fp) = &next.fp {
-            kcore_fp_load(&**fp.get());
-        }
+    // SAFETY: the FP registers and TPIDR_EL0 belong to the thread this CPU is running
+    // (`prev`), whose state block only this CPU touches; `next`'s block was acquired with its
+    // `running` flag. The kernel never uses them, so they still hold `prev`'s values here.
+    let (save, load) = unsafe {
+        (
+            prev.fp.as_ref().map(|fp| &mut **fp.get()),
+            next.fp.as_ref().map(|fp| &**fp.get()),
+        )
+    };
+    if let Some(state) = save {
+        // SAFETY: a valid, aligned state block of the layout `fp.s` expects.
+        unsafe { kcore_fp_save(state) };
+        state.tpidr = read_sysreg!("tpidr_el0");
+    }
+    if let Some(state) = load {
+        // SAFETY: as above.
+        unsafe { kcore_fp_load(state) };
+        write_sysreg!("tpidr_el0", state.tpidr);
     }
     let prev_ctx = prev.ctx.get();
     let next_ctx = next.ctx.get().cast_const();
@@ -217,6 +256,65 @@ pub fn switch_to(next: Arc<Thread>) -> Result<(), SwitchError> {
     unsafe { kcore_context_switch(prev_ctx, next_ctx) };
     finish_switch();
     Ok(())
+}
+
+fn set_ttbr0(ttbr0: u64) {
+    write_sysreg!("ttbr0_el1", ttbr0);
+    // SAFETY: barrier only.
+    unsafe { core::arch::asm!("isb", options(nostack, preserves_flags)) };
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplaceError {
+    NoCurrentThread,
+    /// The calling thread has no address space to replace.
+    KernelThread,
+}
+
+/// Puts the calling user thread on the address space `new` and returns the one it had, for the
+/// caller to drop. On an error nothing changes.
+///
+/// With IRQs masked the thread's reference and TTBR0_EL1 (root table and ASID in one write)
+/// change together, so no switch sees one without the other; the ISB makes what follows use
+/// the new tables. From then on nothing on this CPU uses the old ones: the thread was their
+/// only user (a process has one thread), and no other CPU runs it. Translations under the old
+/// ASID may still be in TLBs; [`AddressSpace`]'s drop removes them from every CPU before its
+/// frames and its ASID can be used again.
+pub fn replace_address_space(new: Arc<AddressSpace>) -> Result<Arc<AddressSpace>, ReplaceError> {
+    crate::irq::without_interrupts(|| {
+        let thread = current().ok_or(ReplaceError::NoCurrentThread)?;
+        // Only user threads have an FP state block, and they keep their kind for life.
+        if thread.fp.is_none() {
+            return Err(ReplaceError::KernelThread);
+        }
+        let ttbr0 = new.ttbr0();
+        let old = thread.aspace.with(|a| a.replace(new));
+        set_ttbr0(ttbr0);
+        old.ok_or(ReplaceError::KernelThread)
+    })
+}
+
+/// Zeroes the FP/SIMD registers, FPSR, FPCR and TPIDR_EL0 of the running user thread, as a new
+/// program finds them. Does nothing for a kernel thread.
+pub fn reset_user_registers() {
+    // Masked, so that no switch saves the old values over the zeroed block in between.
+    crate::irq::without_interrupts(|| {
+        let Some(thread) = current() else { return };
+        let Some(fp) = thread.fp.as_ref() else {
+            return;
+        };
+        // SAFETY: the block of the thread this CPU is running, which only `switch_to` on
+        // this CPU touches besides here; IRQs are masked, so it cannot run meanwhile.
+        let state = unsafe { &mut **fp.get() };
+        state.q.fill(0);
+        state.fpsr = 0;
+        state.fpcr = 0;
+        state.tpidr = 0;
+        // SAFETY: a valid, aligned state block of the layout `fp.s` expects. The kernel is
+        // soft-float, so loading the registers disturbs nothing of its own.
+        unsafe { kcore_fp_load(state) };
+        write_sysreg!("tpidr_el0", 0);
+    })
 }
 
 /// Runs on the thread that was just switched in: releases the previous thread.

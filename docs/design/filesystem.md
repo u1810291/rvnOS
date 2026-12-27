@@ -153,12 +153,14 @@ end. Nothing limits the time of a `walk` further.
   every byte that steers the whole filesystem and every 61st byte of the rest. A second loop,
   with a fixed seed, sets 1 to 16 metadata fields at once to values at the edges.
 - QEMU: the self-test writes to every disk, so these tests have their own boot argument,
-  `fstest` (`kernel/src/fstest.rs`), with a copy of `ext2-1k.img` as the root disk:
+  `fstest` (`kernel/src/fstest.rs`), with a root disk made by `scripts/make-root-image.sh` (the
+  files of these images and programs):
   `root=0 fstest poweroff`. Rows: `fs-read` (checksum, offsets, `fstat`, listing), `fs-errors`,
   `fs-concurrent` (two processes on two CPUs), `fs-close-on-exit` (four rounds that end by exit,
   fault and kill with files open), `fs-unbind` (`EIO` after the disk is unbound, also after
   binding again). `scripts/test-qemu.sh` runs them on virtio-mmio, PCI and PCI behind the SMMU,
-  and requires the image to be unchanged; it also boots with a `root=` disk that is not ext2 and
+  and requires the image to be unchanged (the program rows are in
+  [`processes-from-disk.md`](processes-from-disk.md)); it also boots with a `root=` disk that is not ext2 and
   types `ls` and `cat` into the shell.
 
 Ended processes keep their table entries until plan step P2.2, so the heap does shrink over time.

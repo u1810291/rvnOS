@@ -5,8 +5,11 @@
 //! (ET_EXEC) or position-independent (ET_DYN) with only RELATIVE relocations, which is what
 //! our user programs are. Everything else is rejected, as are layouts the kernel must not map:
 //! writable+executable segments, segments that share a page with different permissions, an
-//! entry point outside executable code, relocations outside the image, and images larger
-//! than [`MAX_IMAGE`]. The input is untrusted: malformed files return errors, never panic.
+//! entry point outside executable code, relocations outside the image's writable segments,
+//! more than [`MAX_SEGMENTS`] loadable segments, and images larger than [`MAX_IMAGE`] (so no
+//! program maps more than that for its segments). The input is untrusted: malformed files
+//! return errors, never panic. The plan takes a bounded amount of heap whatever the file says:
+//! relocations are not stored, but read again from the file ([`Image::relocations`]).
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
@@ -18,6 +21,10 @@ use alloc::vec::Vec;
 pub const PAGE: u64 = 4096;
 /// Largest span of virtual memory an image may cover.
 pub const MAX_IMAGE: u64 = 64 << 20;
+/// Most loadable segments a file may have.
+pub const MAX_SEGMENTS: usize = 16;
+/// Bytes of one `Elf64_Rela`.
+const RELA_SIZE: u64 = 24;
 
 const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
@@ -52,6 +59,14 @@ pub enum Error {
     UnsupportedRelocations,
     UnsupportedRelocationType(u32),
     RelocationOutOfImage,
+    /// A relocation targets a segment the program may not write.
+    RelocationReadOnly,
+    /// More than [`MAX_SEGMENTS`] loadable segments.
+    TooManySegments,
+    /// No heap for the load plan.
+    NoMemory,
+    /// A segment would lie outside the range the loader allows.
+    OutsideRange,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,12 +97,41 @@ pub struct Relative {
     pub addend: u64,
 }
 
+impl Relative {
+    /// The word to store when the image is loaded at `base`. The addend comes from the file
+    /// and may be anything: the sum wraps, as the result is only a value the program sees.
+    pub fn value(&self, base: u64) -> u64 {
+        base.wrapping_add(self.addend)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Image {
     pub entry: u64,
     pub position_independent: bool,
     pub segments: Vec<Segment>,
-    pub relocations: Vec<Relative>,
+    pub rela: RelaTable,
+}
+
+/// Where the relocation table lies in the file; [`Image::relocations`] reads it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RelaTable {
+    /// File offset of the first entry.
+    pub offset: u64,
+    pub count: u64,
+}
+
+/// `r_offset`, `r_info` and `r_addend` of the `Elf64_Rela` at `at`.
+fn rela_at(data: &[u8], at: u64) -> Result<(u64, u64, u64), Error> {
+    let at = usize::try_from(at)
+        .ok()
+        .filter(|at| at.checked_add(RELA_SIZE as usize).is_some())
+        .ok_or(Error::Truncated)?;
+    Ok((
+        u64_at(data, at)?,
+        u64_at(data, at + 8)?,
+        u64_at(data, at + 16)?,
+    ))
 }
 
 fn u16_at(d: &[u8], o: usize) -> Result<u16, Error> {
@@ -113,11 +157,37 @@ impl Image {
         &data[start..start + segment.filesz as usize]
     }
 
+    /// The relocations, decoded from `data`: the bytes [`parse`] accepted, which it has
+    /// checked entry by entry. Handed other bytes, it yields what they hold, up to where they
+    /// end.
+    pub fn relocations<'a>(&self, data: &'a [u8]) -> impl Iterator<Item = Relative> + use<'a> {
+        let table = self.rela;
+        (0..table.count).map_while(move |i| {
+            let at = i.checked_mul(RELA_SIZE)?.checked_add(table.offset)?;
+            let (offset, _, addend) = rela_at(data, at).ok()?;
+            Some(Relative { offset, addend })
+        })
+    }
+
     /// Lowest and highest (exclusive) page-aligned virtual addresses used.
     pub fn extent(&self) -> (u64, u64) {
         let lo = self.segments.iter().map(|s| s.pages().0).min().unwrap_or(0);
         let hi = self.segments.iter().map(|s| s.pages().1).max().unwrap_or(0);
         (lo, hi)
+    }
+
+    /// Checks that every segment's pages, loaded at `base`, lie in `lowest..end`: the loader
+    /// keeps them inside user space and clear of the stack.
+    pub fn check_range(&self, base: u64, lowest: u64, end: u64) -> Result<(), Error> {
+        for segment in &self.segments {
+            let (lo, hi) = segment.pages();
+            let inside = base.checked_add(lo).is_some_and(|lo| lo >= lowest)
+                && base.checked_add(hi).is_some_and(|hi| hi <= end);
+            if !inside {
+                return Err(Error::OutsideRange);
+            }
+        }
+        Ok(())
     }
 
     fn segment_containing(&self, vaddr: u64, len: u64) -> Option<&Segment> {
@@ -177,6 +247,9 @@ pub fn parse(data: &[u8]) -> Result<Image, Error> {
         let memsz = u64_at(data, o + 40)?;
         match p_type {
             PT_LOAD if memsz > 0 => {
+                if segments.len() == MAX_SEGMENTS {
+                    return Err(Error::TooManySegments);
+                }
                 let end = offset.checked_add(filesz).ok_or(Error::SegmentOutOfFile)?;
                 if filesz > memsz || end > data.len() as u64 {
                     return Err(Error::SegmentOutOfFile);
@@ -188,6 +261,7 @@ pub fn parse(data: &[u8]) -> Result<Image, Error> {
                 if w && x {
                     return Err(Error::WritableAndExecutable);
                 }
+                segments.try_reserve(1).map_err(|_| Error::NoMemory)?;
                 segments.push(Segment {
                     vaddr,
                     memsz,
@@ -217,7 +291,7 @@ pub fn parse(data: &[u8]) -> Result<Image, Error> {
         entry,
         position_independent,
         segments,
-        relocations: Vec::new(),
+        rela: RelaTable::default(),
     };
     let (lo, hi) = image.extent();
     if hi - lo > MAX_IMAGE {
@@ -255,25 +329,23 @@ pub fn parse(data: &[u8]) -> Result<Image, Error> {
                 return Err(Error::UnsupportedRelocations);
             }
             let file = image.file_offset(rela, relasz).ok_or(Error::Truncated)?;
-            for i in 0..relasz / 24 {
-                let r = (file + i * 24) as usize;
-                let (off, info, addend) = (
-                    u64_at(data, r)?,
-                    u64_at(data, r + 8)?,
-                    u64_at(data, r + 16)?,
-                );
+            let count = relasz / RELA_SIZE;
+            for i in 0..count {
+                let (off, info, _) = rela_at(data, file + i * RELA_SIZE)?;
                 let kind = info as u32;
                 if kind != R_AARCH64_RELATIVE || info >> 32 != 0 {
                     return Err(Error::UnsupportedRelocationType(kind));
                 }
-                if image.segment_containing(off, 8).is_none() {
-                    return Err(Error::RelocationOutOfImage);
+                match image.segment_containing(off, 8) {
+                    None => return Err(Error::RelocationOutOfImage),
+                    Some(s) if !s.writable => return Err(Error::RelocationReadOnly),
+                    Some(_) => {}
                 }
-                image.relocations.push(Relative {
-                    offset: off,
-                    addend,
-                });
             }
+            image.rela = RelaTable {
+                offset: file,
+                count,
+            };
         }
     }
     Ok(image)

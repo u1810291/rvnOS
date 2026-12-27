@@ -189,23 +189,29 @@ fn soak(seconds: Option<&str>) -> ! {
 }
 
 /// The workload of REL-003's kernel-internal sweep: start a user process and wait for it.
-fn spawn_workload() -> bool {
+/// `Err` if it was refused, otherwise whether it ran and exited with 0.
+fn spawn_workload() -> Result<bool, crate::process::SpawnError> {
     let cpus = crate::smp::cpus().len().max(1);
     let cpu = if cpus > 1 { 1 } else { 0 };
-    let pid = crate::process::spawn("hello", crate::process::INIT_ELF, cpu, 0, 0);
-    matches!(
-        pid.ok().and_then(|p| crate::process::wait(p, 5000)),
-        Some(crate::process::Status::Exited(0))
-    )
+    let pid = crate::process::spawn("hello", crate::process::INIT_ELF, cpu, 0, 0)?;
+    Ok(crate::process::wait_reap(pid, 5000) == Some(crate::process::Status::Exited(0)))
 }
 
 fn allocfail(arg: Option<&str>) -> ! {
     let nth = arg.and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    let frames = kcore::mm::frame_stats().0;
     kcore::mm::inject_arm(if nth == 0 { u64::MAX } else { nth });
-    let ok = spawn_workload();
+    let result = spawn_workload();
     let (count, fired) = kcore::mm::inject_disarm();
+    let ok = result == Ok(true);
     kprintln!(
         "crashtest: allocfail nth={nth}: {count} allocations, failure injected {fired}, workload ok {ok}"
     );
+    if let Err(e) = result {
+        // Refused, not fatal: nothing may be lost, and the next start must work.
+        let lost = frames.saturating_sub(kcore::mm::frame_stats().0);
+        let again = spawn_workload() == Ok(true);
+        kprintln!("crashtest: allocfail refused: {e}; frames lost {lost}, next start ok {again}");
+    }
     crate::power::off()
 }

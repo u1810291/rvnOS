@@ -21,6 +21,7 @@ One folder per kind of document. If two folders seem to fit, use the question in
 - [`overflow-and-allocation-failure.md`](design/overflow-and-allocation-failure.md): integer overflow and out-of-memory policy (F5)
 - [`typed-errors.md`](design/typed-errors.md): error enums and errno mapping (F6, F7)
 - [`filesystem.md`](design/filesystem.md): reading files from an ext2 disk (P1)
+- [`processes-from-disk.md`](design/processes-from-disk.md): programs from disk, arguments, `/sbin/init` (P2)
 
 ## plans
 

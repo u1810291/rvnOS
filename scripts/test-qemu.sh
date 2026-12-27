@@ -156,25 +156,66 @@ for config in "mmio --devices" "pci-direct --pci --no-iommu" "pci-smmu --pci"; d
     '[[ $status -eq 0 ]] && grep -q "SELFTEST: PASS" "$log" && grep -q "TEST virtio-blk-multi: PASS" "$log" && python3 tools/check-qemu-output.py disk-id "$OUT/disk.img" && python3 tools/check-qemu-output.py disk-id "$OUT/disk2.img"'
 done
 
-# Files from disk (P1): a copy of an ext2 image as the root filesystem, on every transport. The
-# self-test writes to every disk, so these tests have their own boot argument, and the image
-# must be unchanged afterwards.
-fs_image=crates/fs/ext2/tests/images/ext2-1k.img
+# Files and programs from disk (P1, P2): a copy of a root image with freshly built programs
+# (scripts/make-root-image.sh) as the root filesystem, on every transport and, where there is
+# one, with real caches (HVF). The self-test writes to every disk, so these tests have their own
+# boot argument, and the image must be unchanged afterwards.
+fs_image="$OUT/root.img"
 fs_rows() { # reads $log
   local test
-  for test in fs-read fs-errors fs-concurrent fs-close-on-exit fs-unbind; do
+  for test in fs-read fs-errors fs-concurrent fs-close-on-exit spawn-path spawn-errors \
+    spawn-from-user spawn-leak wait-status wait-sleep wait-errors wait-kill orphans spawn-storm \
+    wait-race tpidr icache exec-basic exec-state exec-files exec-errors exec-chain exec-kill \
+    exec-threads-of-others fork-basic fork-isolation fork-kernel-writes fork-files fork-exec-wait \
+    fork-churn fork-oom fork-storm fork-tlb fork-cross-page kill-at-start \
+    spawn-heap fs-unbind; do
     grep -q "TEST $test: PASS" "$log" || return 1
   done
+  # Without a display these say they were skipped.
+  for test in exec-framebuffer fork-framebuffer; do
+    if [[ $args == *--devices* ]]; then
+      grep -q "TEST $test: PASS" "$log" || return 1
+    else
+      grep -qE "TEST $test: (PASS|SKIP)" "$log" || return 1
+    fi
+  done
 }
-for config in "mmio --devices" "pci-direct --pci --no-iommu" "pci-smmu --pci"; do
-  read -r name args <<<"$config"
-  log="$OUT/fs-$name.log"; status=0
+root_image=1; status=0
+scripts/make-root-image.sh "$fs_image" || status=$?
+if [[ $status -eq 3 ]]; then
+  root_image=0
+  echo "files and programs from disk, init from disk: SKIP (no mke2fs: install e2fsprogs)" | tee -a "$summary"
+elif [[ $status -ne 0 ]]; then
+  root_image=0; fail=1
+  echo "root filesystem image: FAIL (scripts/make-root-image.sh, exit $status)" | tee -a "$summary"
+fi
+if [[ $root_image == 1 ]]; then
+  fs_configs=("mmio --devices" "pci-direct --pci --no-iommu" "pci-smmu --pci")
+  [[ "$(sysctl -n kern.hv_support 2>/dev/null)" == 1 ]] && fs_configs+=("hvf --hvf --devices")
+  for config in "${fs_configs[@]}"; do
+    read -r name args <<<"$config"
+    log="$OUT/fs-$name.log"; status=0
+    cp "$fs_image" "$OUT/ext2.img"
+    # shellcheck disable=SC2086
+    scripts/qemu.sh --smp 4 $args --disk "$OUT/ext2.img" --append "root=0 fstest poweroff" --timeout 120 </dev/null >"$log" 2>&1 || status=$?
+    check "files and programs from disk ($name)" \
+      '[[ $status -eq 0 ]] && grep -q "boot: root filesystem ext2 on disk 0" "$log" && grep -q "FSTEST: PASS" "$log" && ! grep -q "KERNEL PANIC" "$log" && fs_rows && cmp -s "$fs_image" "$OUT/ext2.img"'
+  done
+
+  # A normal boot: init comes from the disk. The timeout ends it (status 142).
+  log="$OUT/init-disk.log"; status=0
   cp "$fs_image" "$OUT/ext2.img"
-  # shellcheck disable=SC2086
-  scripts/qemu.sh --smp 4 $args --disk "$OUT/ext2.img" --append "root=0 fstest poweroff" --timeout 60 </dev/null >"$log" 2>&1 || status=$?
-  check "files from disk ($name)" \
-    '[[ $status -eq 0 ]] && grep -q "boot: root filesystem ext2 on disk 0" "$log" && grep -q "FSTEST: PASS" "$log" && ! grep -q "KERNEL PANIC" "$log" && fs_rows && cmp -s "$fs_image" "$OUT/ext2.img"'
-done
+  scripts/qemu.sh --smp 4 --devices --disk "$OUT/ext2.img" --append "root=0" --timeout 15 </dev/null >"$log" 2>&1 || status=$?
+  check "init from /sbin/init" \
+    '[[ $status -eq 142 ]] && grep -q "boot: started init from /sbin/init (pid 1)" "$log" && grep -q "\[pid 1\] hello from user space (EL0)" "$log" && ! grep -q "KERNEL PANIC" "$log"'
+fi
+
+# A root filesystem without /sbin/init: the embedded copy starts, and the boot says so.
+log="$OUT/init-embedded.log"; status=0
+cp crates/fs/ext2/tests/images/ext2-1k.img "$OUT/ext2.img"
+scripts/qemu.sh --smp 4 --devices --disk "$OUT/ext2.img" --append "root=0" --timeout 15 </dev/null >"$log" 2>&1 || status=$?
+check "embedded init without /sbin/init" \
+  '[[ $status -eq 142 ]] && grep -q "boot: cannot start /sbin/init: no such file or directory; using the embedded init" "$log" && grep -q "boot: started init (embedded, pid 1)" "$log" && grep -q "\[pid 1\] hello from user space (EL0)" "$log" && ! grep -q "KERNEL PANIC" "$log"'
 
 # A root= disk that is not ext2 is reported, and boot goes on.
 log="$OUT/fs-not-ext2.log"; status=0
@@ -333,10 +374,11 @@ done
 
 # The shell reads the root filesystem: ls and cat typed on the console.
 log="$OUT/fs-shell.log"; status=0
+shell_image=crates/fs/ext2/tests/images/ext2-1k.img
 fifo="$(mktemp -u "${TMPDIR:-/tmp}/qemu-console.XXXXXX")"
 mkfifo "$fifo"
 exec 3<>"$fifo" # the shell's input, held open
-cp "$fs_image" "$OUT/ext2.img"
+cp "$shell_image" "$OUT/ext2.img"
 # No --timeout: qemu.sh would run QEMU in the background, without this input.
 scripts/qemu.sh --smp 4 --devices --disk "$OUT/ext2.img" --append "root=0" <"$fifo" >"$log" 2>&1 &
 qpid=$!
@@ -353,7 +395,7 @@ wait "$qpid" || status=$?
 exec 3>&-
 rm -f "$fifo"
 check "shell ls and cat on the root filesystem" \
-  '[[ $status -eq 0 ]] && grep -Eq "^d +[0-9]+ dir" "$log" && grep -Eq "^- +17 hello.txt" "$log" && grep -Eq "^- +100000 pattern.bin" "$log" && grep -Eq "^l +9 link" "$log" && grep -q "^Hello from ext2!" "$log" && cmp -s "$fs_image" "$OUT/ext2.img"'
+  '[[ $status -eq 0 ]] && grep -Eq "^d +[0-9]+ dir" "$log" && grep -Eq "^- +17 hello.txt" "$log" && grep -Eq "^- +100000 pattern.bin" "$log" && grep -Eq "^l +9 link" "$log" && grep -q "^Hello from ext2!" "$log" && cmp -s "$shell_image" "$OUT/ext2.img"'
 
 # SPI interrupt path end to end: PL031 alarm (SPI) -> GIC distributor -> handler; the same
 # slow run does the 1,000,000-round lost-wake-up test (K5 acceptance).
@@ -524,12 +566,15 @@ count=$(grep -o 'nth=0: [0-9]* allocations' "$log" | grep -o '[0-9]*' | tail -1)
 if [[ $status -ne 0 || -z $count || $count -lt 5 ]]; then
   echo "allocation failure sweep: FAIL (could not count the allocations: $log, exit $status)" | tee -a "$summary"; fail=1
 else
-  bad=""
+  bad=""; refused=0; fatal=0
   for n in $(seq 1 $((count + 1))); do
     log="$OUT/allocfail-$n.log"; status=0
     scripts/qemu.sh --smp 2 --append "crashtest=allocfail allocfail=$n poweroff" --timeout 30 </dev/null >"$log" 2>&1 || status=$?
     if [[ $status -eq 0 ]] && [[ $(grep -c "KERNEL PANIC" "$log") -eq 1 ]] && grep -q "memory allocation of [0-9]* bytes failed" "$log" && grep -q "end of panic report" "$log"; then
-      :
+      fatal=$((fatal + 1))
+    elif [[ $status -eq 0 ]] && ! grep -q "KERNEL PANIC" "$log" && grep -q "failure injected true, workload ok false" "$log" \
+         && grep -q "allocfail refused: .*; frames lost 0, next start ok true" "$log"; then
+      refused=$((refused + 1))  # the start was refused with an error, nothing was lost
     elif [[ $status -eq 0 ]] && ! grep -q "KERNEL PANIC" "$log" && grep -q "failure injected false, workload ok true" "$log" \
          && [[ $(grep -o "nth=$n: [0-9]* allocations" "$log" | grep -o "[0-9]* allocations" | grep -o "[0-9]*" | tail -1) -lt $n ]]; then
       :  # this run made fewer than n allocations (the count varies from boot to boot): nothing to fail
@@ -538,7 +583,7 @@ else
     fi
   done
   if [[ -z $bad ]]; then
-    echo "allocation failure sweep (REL-003, kernel-internal): PASS (each of the $count heap allocations failed in turn: one report, 'memory allocation ... failed', powered off)" | tee -a "$summary"
+    echo "allocation failure sweep (REL-003, kernel-internal): PASS ($((count + 1)) runs, the N-th heap allocation failing in run N: $refused refused the start with nothing lost, $fatal ended in one panic report, $((count + 1 - refused - fatal)) made fewer than N)" | tee -a "$summary"
   else
     echo "allocation failure sweep (REL-003, kernel-internal): FAIL (indices:$bad; logs in $OUT/allocfail-*.log)" | tee -a "$summary"; fail=1
   fi

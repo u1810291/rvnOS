@@ -4,7 +4,7 @@
 # soft-float kernel.
 [workspace]
 resolver = "3"
-members = ["ulib", "init"]
+members = ["ulib", "init", "progs"]
 
 [workspace.package]
 version = "0.1.0"

@@ -1,4 +1,5 @@
-//! First user program. `mode` (x0 at entry) selects what it does; `aux` (x1) is a parameter.
+//! First user program. Its first argument, `mode` (a decimal number), selects what it does; the
+//! second, `aux`, is a parameter. Without a mode it runs its `SESSION` mode (`/sbin/init`).
 //! Exit code 0 = behaved as expected. Faulting modes never exit: the kernel kills them.
 
 #![no_std]
@@ -86,7 +87,12 @@ const KEY_COLOURS: [u32; 8] = [
 /// Each process has its own copy at the same virtual address.
 static MARK: AtomicU64 = AtomicU64::new(0);
 
-fn main(mode: u64, aux: u64) -> i64 {
+fn main() -> i64 {
+    let mut args = ulib::args().skip(1);
+    let mut number = |absent: u64| args.next().map_or(Some(absent), ulib::decimal);
+    let (Some(mode), Some(aux)) = (number(SESSION), number(0)) else {
+        return 2;
+    };
     let pid = sys::getpid();
     match mode {
         HELLO => {
@@ -561,7 +567,7 @@ fn sys_sweep(pid: u64) -> i64 {
     // argument set, the special numbers (powers of two and their predecessors, the probe
     // number that must stay refused, the top of the range) with all of them.
     let small = [0, 1, u64::MAX, dots];
-    for nr in 17..=255u64 {
+    for nr in 21..=255u64 {
         for &a0 in &small {
             for &a1 in &small {
                 for &a2 in &small {
@@ -610,6 +616,61 @@ fn sys_sweep(pid: u64) -> i64 {
                 for nr in [sys::READ, sys::CLOSE, sys::LSEEK, sys::FSTAT, sys::GETDENTS] {
                     s.call(nr, [a0, a1, a2], |r| r == sys::EBADF);
                 }
+            }
+        }
+    }
+
+    // spawn and exec: no argument here is an absolute path, so nothing starts or replaces this
+    // program. Their fourth is one of raw_call's patterns, a length far too large, so also try real ones.
+    for &a0 in &args {
+        for &a1 in &args {
+            for &a2 in &args {
+                let ok = |r| {
+                    matches!(
+                        r,
+                        sys::ENOENT | sys::ENAMETOOLONG | EFAULT | EINVAL | sys::E2BIG
+                    )
+                };
+                for nr in [sys::SPAWN, sys::EXEC] {
+                    s.call(nr, [a0, a1, a2], ok);
+                    for a3 in [0, 1, dots, u64::MAX] {
+                        s.calls += 1;
+                        let r = sys::syscall4(nr, a0, a1, a2, a3);
+                        if !ok(r) {
+                            s.failures += 1;
+                            println!(
+                                "[pid {pid}] sys-sweep FAIL: nr {nr} ({a0:#x}, {a1:#x}, {a2:#x}, {a3:#x}) -> {r}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // fork takes no arguments, so it succeeds whatever the registers hold: parent and child
+    // both find them kept. The child is waited for before this process goes on.
+    for &a in &args {
+        let (r, kept) = raw_call(sys::FORK, a, a, a);
+        if r == 0 {
+            sys::exit(i64::from(!kept));
+        }
+        s.calls += 1;
+        let child = sys::wait(r);
+        let clean = child.is_ok_and(|(p, status)| p as i64 == r && sys::exited(status) == Some(0));
+        if r <= 0 || !kept || !clean {
+            s.failures += 1;
+            println!("[pid {pid}] sys-sweep FAIL: fork -> {r}, kept {kept}, wait {child:?}");
+        }
+    }
+
+    // wait: by now this process has no children, so no pid is one of them.
+    for &a0 in &args {
+        for &a1 in &args {
+            for &a2 in &args {
+                s.call(sys::WAIT, [a0, a1, a2], |r| {
+                    matches!(r, sys::ECHILD | EINVAL)
+                });
             }
         }
     }

@@ -25,7 +25,7 @@ crates/mm/               memory plan, bitmap allocator, heap, page tables, zones
 crates/devgraph/         device dependency graph from the DT: waves, budgets, failure propagation
 crates/sched/            scheduler policy: priority run queues, slices, sleep/wake (safe; host-tested)
 crates/elf/              ELF64 load plans for user programs (safe; host-tested, fuzzed)
-user/                    user-space workspace: ulib runtime + init (built and embedded by kernel/build.rs)
+user/                    user-space workspace: ulib runtime, init (embedded in the kernel) and programs for the disk
 crates/drivers/          pl011 · samsung-uart (GS101) · gic-v3 · amba · pl031 · pl061
                          · pci (ECAM, BARs, capabilities, host bridge from the DT)
                          · smmu-v3 (stream table, stage-1 contexts, I/O page tables, queues)
