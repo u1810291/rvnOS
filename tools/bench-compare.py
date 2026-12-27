@@ -29,10 +29,25 @@ SCENARIOS = [
     ("compute_int", "integer hash (10M rounds)", 1, "ns/round", True),
     ("compute_fp", "32x32 f64 matrix product", 1000, "us/product", True),
     ("compute_mem", "sieve below 30000", 1000, "us/sieve", True),
+    ("syscall_clock", "clock read by system call", 1, "ns/call", True),
     ("sleep_10ms", "sleep 10 ms", 1_000_000, "ms/sleep", True),
+    ("proc_spawn_exit", "start a trivial process and wait for it", 1000, "us/process", True),
+    ("proc_fault_reap", "start a process that faults, reap it", 1000, "us/process", True),
+    ("isolation", "survivor's compute time while 20 faulters die", 1_000_000, "ms", True),
+    ("blk_read_4k", "virtio-blk read, 4 KiB", 1000, "us/read", True),
+    ("blk_read_1m", "virtio-blk read, 1 MiB", 1000, "us/read", True),
+    ("blk_write_4k", "virtio-blk write, 4 KiB", 1000, "us/write", True),
+    ("blk_flush", "virtio-blk flush after 256 writes", 1000, "us", True),
     ("boot", "boot to first user program", 1_000_000, "ms", False),
 ]
-CHECKED = {"compute_int", "compute_fp", "compute_mem"}
+# Scenarios whose output must be identical on both systems (compute results, the data read or
+# written, the number of faults seen): otherwise the two did different work.
+CHECKED = {
+    "compute_int", "compute_fp", "compute_mem",
+    "proc_fault_reap", "isolation", "blk_read_4k", "blk_read_1m", "blk_write_4k",
+}
+# Fewer boots than this per system, and the spread is not evidence (roadmap section 6).
+MIN_RUNS = 10
 
 
 def parse(path, linux):
@@ -69,6 +84,22 @@ def collect(paths, linux):
     return values, checks
 
 
+def span(xs, div):
+    """`min-max` of a system's samples, in the table's unit."""
+    if not xs:
+        return "n/a"
+    return f"{min(xs) / div:,.1f}-{max(xs) / div:,.1f}"
+
+
+def spread(a, b):
+    """Whether the two systems' samples are separated, and whether there are enough of them."""
+    if not a or not b:
+        return "n/a"
+    if len(a) < MIN_RUNS or len(b) < MIN_RUNS:
+        return f"few runs (<{MIN_RUNS})"
+    return "clear" if max(a) < min(b) or max(b) < min(a) else "overlap"
+
+
 def main(argv):
     if "--ours" not in argv or "--linux" not in argv:
         print(__doc__, file=sys.stderr)
@@ -80,8 +111,8 @@ def main(argv):
     linux, linux_chk = collect(linux_paths, linux=True)
 
     bad = []
-    print("| Scenario | Unit | This kernel | Linux | Ratio (ours / Linux) | Runs (ours/Linux) |")
-    print("|---|---|---:|---:|---:|---:|")
+    print("| Scenario | Unit | This kernel | Linux | Ratio (ours / Linux) | Runs (ours/Linux) | Ours min-max | Linux min-max | Spread |")
+    print("|---|---|---:|---:|---:|---:|---:|---:|---|")
     for name, label, div, unit, _ in SCENARIOS:
         a, b = ours.get(name), linux.get(name)
         fa = f"{statistics.median(a) / div:,.1f}" if a else "n/a"
@@ -91,7 +122,10 @@ def main(argv):
         if name in CHECKED and ours_chk.get(name) != linux_chk.get(name):
             note = " (CHECKSUM MISMATCH)"
             bad.append(name)
-        print(f"| {label}{note} | {unit} | {fa} | {fb} | {ratio} | {len(a or [])}/{len(b or [])} |")
+        print(
+            f"| {label}{note} | {unit} | {fa} | {fb} | {ratio} | {len(a or [])}/{len(b or [])} |"
+            f" {span(a, div)} | {span(b, div)} | {spread(a, b)} |"
+        )
     if bad:
         print(f"\nChecksum mismatch in {', '.join(bad)}: the two systems did different work.", file=sys.stderr)
         return 1
