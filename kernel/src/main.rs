@@ -34,9 +34,11 @@ mod bench;
 mod block;
 mod cmdline;
 mod console;
+mod crashtest;
 mod devices;
 mod display;
 mod dma;
+mod fatal;
 mod gpio;
 mod input;
 mod interrupts;
@@ -53,6 +55,7 @@ mod smp;
 mod stackcrash;
 mod tick;
 mod timeline;
+mod trace;
 mod virtio;
 mod wait;
 
@@ -99,6 +102,8 @@ fn boot(info: &'static BootInfo) -> ! {
             || cmdline.has("bench")
             || cmdline.has("benchsleep"),
     );
+    trace::set_enabled(cmdline.value("trace") != Some("off"));
+    fatal::init(cmdline.value("panic"));
     kcore::exception::set_sync_handler(selftest::sync_hook);
 
     if let Err(e) = memory::init(&fdt, info) {
@@ -114,6 +119,7 @@ fn boot(info: &'static BootInfo) -> ! {
         }
     );
 
+    tick::init(cmdline.value("tick"));
     let devices = devices::probe_all(fdt, &cmdline);
     timeline::mark("devices");
     if interrupts::is_ready() {
@@ -160,8 +166,7 @@ fn boot(info: &'static BootInfo) -> ! {
         power::off();
     }
     if cmdline.has("crashtest") {
-        kprintln!("crashtest: raising an unhandled exception");
-        kcore::cpu::unhandled_breakpoint();
+        crashtest::run(cmdline.value("crashtest"));
     }
     if cmdline.has("stackcrash") {
         stackcrash::run();
@@ -251,6 +256,5 @@ fn banner(info: &BootInfo, fdt: &Fdt) {
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     kcore::irq::disable();
-    kprintln!("\nKERNEL PANIC: {info}");
-    power::panic_action()
+    fatal::fatal(info)
 }

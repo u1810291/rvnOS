@@ -203,6 +203,15 @@ log="$OUT/nosmp.log"; status=0
 scripts/qemu.sh --smp 4 --append "selftest poweroff nosmp" --timeout 30 </dev/null >"$log" 2>&1 || status=$?
 check "nosmp on 4 CPUs" '[[ $status -eq 0 ]] && grep -q "SELFTEST: PASS" "$log" && ! grep -q "CPUs ready" "$log"'
 
+# Tickless idle (F2): idle CPUs take (almost) no timer interrupts; tick=periodic is the rollback
+# and must keep the old rate (the row then only reports the baseline).
+log="$OUT/tickless.log"; status=0
+scripts/qemu.sh --smp 4 --append "selftest poweroff" --timeout 60 </dev/null >"$log" 2>&1 || status=$?
+check "tickless idle (-smp 4)" '[[ $status -eq 0 ]] && grep -q "SELFTEST: PASS" "$log" && grep -q "idle-wakeups: PASS.*(tickless)" "$log"'
+log="$OUT/tickperiodic.log"; status=0
+scripts/qemu.sh --smp 4 --append "selftest poweroff tick=periodic" --timeout 60 </dev/null >"$log" 2>&1 || status=$?
+check "tick=periodic rollback (-smp 4)" '[[ $status -eq 0 ]] && grep -q "SELFTEST: PASS" "$log" && grep -q "idle-wakeups: PASS.*(periodic)" "$log"'
+
 # Failure path: an unhandled exception must be reported and must not hang.
 log="$OUT/crashtest.log"; status=0
 scripts/qemu.sh --append "crashtest poweroff" --timeout 30 </dev/null >"$log" 2>&1 || status=$?
@@ -225,6 +234,55 @@ fi
 log="$OUT/kstack-linear.log"; status=0
 scripts/qemu.sh --smp 4 --append "selftest poweroff kstack=linear" --timeout 150 </dev/null >"$log" 2>&1 || status=$?
 check "kstack=linear rollback (-smp 4)" '[[ $status -eq 0 ]] && grep -q "SELFTEST: PASS" "$log" && grep -q "kstack-guard: PASS.*kstack=linear" "$log"'
+
+# Fatal-fault policy (F1, docs/kernel/FATAL-FAULTS.md, test REL-001): each kind of fatal fault, on
+# four CPUs, produces exactly one complete report, stops the other CPUs (except the one that hangs
+# on purpose in peer-hang), and powers off.
+fatal_case() { # kind, then fixed strings the report must contain
+  local kind="$1"; shift
+  local log="$OUT/fatal-$kind.log" status=0 ok=1 missing=""
+  scripts/qemu.sh --smp 4 --append "crashtest=$kind poweroff" --timeout 60 </dev/null >"$log" 2>&1 || status=$?
+  [[ $status -eq 0 && $(grep -c "KERNEL PANIC" "$log") -eq 1 ]] || ok=0
+  for pat in "build   : " "where   : " "cpus    :" "trace   :" "end of panic report" "$@"; do
+    grep -qF -- "$pat" "$log" || { ok=0; missing="$missing [$pat]"; }
+  done
+  if [[ $kind != peer-hang ]] && grep -q "NOT STOPPED" "$log"; then ok=0; missing="$missing [a CPU was not stopped]"; fi
+  if [[ $ok == 1 ]]; then
+    echo "fatal-fault $kind: PASS (one report on 4 CPUs, powered off)" | tee -a "$summary"
+  else
+    echo "fatal-fault $kind: FAIL ($log, exit $status, missing:$missing)" | tee -a "$summary"; fail=1
+  fi
+}
+fatal_case brk "BRK (AArch64)" "ELR 0x" "x30 " "exception frame"
+fatal_case dabt "data abort (EC 0x25" "FAR 0xffffff0000000000" "x28 "
+fatal_case iabt "instruction abort (EC 0x21" "ELR 0xffffff0000000000"
+fatal_case lock "scheduler state unavailable"
+fatal_case tick "panic inside the tick handler" " irq "
+fatal_case secondary "where   : cpu1" "cpu0: stopped"
+fatal_case peer-hang "cpu0: reporting" "cpu1: NOT STOPPED"
+
+# The policies: halt keeps the report and stays up, reset asks PSCI, legacy is the rollback.
+log="$OUT/fatal-halt.log"; status=0
+scripts/qemu.sh --smp 4 --append "crashtest=dabt panic=halt" --timeout 10 </dev/null >"$log" 2>&1 || status=$?
+if [[ $status -eq 142 ]] && grep -q "end of panic report" "$log" && ! grep -q "^power:" "$log"; then
+  echo "fatal-fault policy halt: PASS (report printed, machine left halted)" | tee -a "$summary"
+else
+  echo "fatal-fault policy halt: FAIL ($log, exit $status)" | tee -a "$summary"; fail=1
+fi
+log="$OUT/fatal-reset.log"; status=0
+scripts/qemu.sh --smp 4 --append "crashtest=dabt panic=reset" --timeout 30 </dev/null >"$log" 2>&1 || status=$?
+if [[ $status -eq 0 ]] && grep -q "end of panic report" "$log" && grep -q "PSCI SYSTEM_RESET" "$log"; then
+  echo "fatal-fault policy reset: PASS (report printed, PSCI SYSTEM_RESET)" | tee -a "$summary"
+else
+  echo "fatal-fault policy reset: FAIL ($log, exit $status)" | tee -a "$summary"; fail=1
+fi
+log="$OUT/fatal-legacy.log"; status=0
+scripts/qemu.sh --smp 4 --append "crashtest=dabt panic=legacy poweroff" --timeout 30 </dev/null >"$log" 2>&1 || status=$?
+if [[ $status -eq 0 ]] && grep -q "KERNEL PANIC: " "$log" && ! grep -q "build   : " "$log"; then
+  echo "fatal-fault policy legacy: PASS (one-line message, as before F1)" | tee -a "$summary"
+else
+  echo "fatal-fault policy legacy: FAIL ($log, exit $status)" | tee -a "$summary"; fail=1
+fi
 
 # TMR-001 (docs/kernel/TEST-PLAN.md): the sleep sweep under QEMU's deterministic, instruction-counted
 # time, where host timing cannot move a sample. Every sleep must last at least the requested time,
