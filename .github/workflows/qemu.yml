@@ -3,12 +3,11 @@
 # runner say nothing about the Pixel: the suite is a pass/fail gate here.
 name: QEMU acceptance
 
-# Runs on pull requests and by hand, not on pushes to main: the pull request already ran this
-# suite on the same code, and a run is about 5 minutes of the account's monthly Actions minutes.
-# The cost is that the merge commit itself is not run; start it by hand (workflow_dispatch) when
-# that matters.
+# Paused until after 1 January 2027, when the account's monthly Actions minutes reset: only
+# started by hand (workflow_dispatch). The suite is about 5 minutes a run. Until then run
+# scripts/test-qemu.sh locally before every push (project rule). To switch it back on, restore
+# the `pull_request:` trigger under `on:` (it ran on every pull request, not on pushes to main).
 on:
-  pull_request:
   workflow_dispatch:
     inputs:
       repeat:
