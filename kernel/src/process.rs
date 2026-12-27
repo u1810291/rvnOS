@@ -62,6 +62,7 @@ pub mod sys {
     /// if it succeeded.
     pub const PAN_PROBE: u64 = 0x100;
     pub const EIO: i64 = -5;
+    pub const ENOMEM: i64 = -12;
     pub const EBUSY: i64 = -16;
     pub const EFAULT: i64 = -14;
     pub const ENODEV: i64 = -19;
@@ -315,17 +316,38 @@ fn write(fd: u64, buf: u64, len: u64) -> i64 {
 }
 
 fn read_input(buf: u64, max: u64) -> i64 {
-    let max = (max as usize).min(MAX_INPUT_EVENTS);
-    let mut events = Vec::new();
-    if crate::input::read(&mut events, max).is_err() {
-        return sys::ENODEV;
-    }
-    if events.is_empty() {
+    let (count, bytes) = match take_input(max) {
+        Ok(taken) => taken,
+        Err(errno) => return errno,
+    };
+    if count == 0 {
         return 0; // also the presence check: read_input(NULL, 0)
+    }
+    // Events already taken from the queue are lost if the copy faults, like a bad read()
+    // buffer on Linux.
+    match kcore::user::copy_to_user(buf, &bytes) {
+        Ok(()) => count as i64,
+        Err(_) => sys::EFAULT,
+    }
+}
+
+/// The kernel side of `read_input`: takes up to `max` events from the queue and encodes them.
+/// `Err` is the errno to return. Both buffers are reserved before the first event leaves the
+/// queue, so a failed allocation (`ENOMEM`) loses nothing.
+pub(crate) fn take_input(max: u64) -> Result<(usize, Vec<u8>), i64> {
+    let max = (max as usize).min(MAX_INPUT_EVENTS);
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(max * INPUT_EVENT_SIZE)
+        .map_err(|_| sys::ENOMEM)?;
+    let mut events = Vec::new();
+    match crate::input::read(&mut events, max) {
+        Ok(_) => {}
+        Err(crate::input::ReadError::NoDevice) => return Err(sys::ENODEV),
+        Err(crate::input::ReadError::NoMemory) => return Err(sys::ENOMEM),
     }
     let freq = kcore::timer::frequency();
     let t0 = crate::timeline::entry_counter();
-    let mut bytes = Vec::with_capacity(events.len() * INPUT_EVENT_SIZE);
     for s in &events {
         bytes.extend_from_slice(&s.event.kind.to_le_bytes());
         bytes.extend_from_slice(&s.event.code.to_le_bytes());
@@ -333,12 +355,7 @@ fn read_input(buf: u64, max: u64) -> i64 {
         let us = kcore::timer::ticks_to_us(s.counter.saturating_sub(t0), freq);
         bytes.extend_from_slice(&us.to_le_bytes());
     }
-    // Events already taken from the queue are lost if the copy faults, like a bad read()
-    // buffer on Linux.
-    match kcore::user::copy_to_user(buf, &bytes) {
-        Ok(()) => events.len() as i64,
-        Err(_) => sys::EFAULT,
-    }
+    Ok((events.len(), bytes))
 }
 
 /// Process that owns the framebuffer (0: none).

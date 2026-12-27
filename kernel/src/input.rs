@@ -81,6 +81,14 @@ pub fn bind(dev: &'static Device) -> Result<(), &'static str> {
             None => alloc::string::String::new(),
         }
     );
+    // The interrupt handler pushes into the queue: reserve it now so that never allocates.
+    if QUEUE
+        .with(|q| q.events.try_reserve_exact(QUEUE_CAP))
+        .is_err()
+    {
+        dev.set_bus_master(false);
+        return Err("no memory for the input event queue");
+    }
     DEVICE.with(|d| *d = Some(input));
     dev.register_irq(on_irq)?;
     Ok(())
@@ -119,19 +127,29 @@ fn on_irq() {
     }
 }
 
+/// Why [`read`] gave nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadError {
+    NoDevice,
+    /// The buffer for the events could not be allocated. Nothing was taken from the queue.
+    NoMemory,
+}
+
 pub fn is_present() -> bool {
     DEVICE.with(|d| d.is_some())
 }
 
 /// Moves up to `max` queued events into `out`. With none queued, sleeps until one arrives
 /// (or a wake-up such as a kill) and returns what is there then, possibly nothing.
-pub fn read(out: &mut Vec<Stamped>, max: usize) -> Result<usize, &'static str> {
+pub fn read(out: &mut Vec<Stamped>, max: usize) -> Result<usize, ReadError> {
     if !is_present() {
-        return Err("no input device");
+        return Err(ReadError::NoDevice);
     }
     if max == 0 {
         return Ok(0);
     }
+    // Everything that can fail happens before an event leaves the queue, and outside its lock.
+    out.try_reserve(max).map_err(|_| ReadError::NoMemory)?;
     for attempt in 0..2 {
         let me = sched::current();
         let n = QUEUE.with(|q| {
