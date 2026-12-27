@@ -14,6 +14,34 @@ pub const MAX_ZONES: usize = 8;
 /// (up to this many bytes).
 pub const ZONE_ALIGN: u64 = 2 << 20;
 
+/// Why [`layout`] could not carve the frame zones. Always fatal at boot (no memory manager
+/// without it), but typed so the report and the tests can tell the causes apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZoneError {
+    /// More RAM ranges than [`MAX_ZONES`].
+    TooManyRanges,
+    /// A range set ran out of room while removing the consumed or bitmap storage.
+    RangeCapacity,
+    /// No free range is large enough for a zone's bitmap.
+    NoBitmapStorage,
+}
+
+impl ZoneError {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::TooManyRanges => "more DT memory ranges than frame zones",
+            Self::RangeCapacity => "memory map: too many ranges",
+            Self::NoBitmapStorage => "no RAM for a frame bitmap",
+        }
+    }
+}
+
+impl core::fmt::Display for ZoneError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ZonePlan {
     /// The RAM range the zone manages.
@@ -57,13 +85,13 @@ pub fn layout(
     ram: &[PhysRange],
     usable: &Ranges,
     consumed: PhysRange,
-) -> Result<ZoneLayout, &'static str> {
+) -> Result<ZoneLayout, ZoneError> {
     if ram.len() > MAX_ZONES {
-        return Err("more DT memory ranges than frame zones");
+        return Err(ZoneError::TooManyRanges);
     }
     let mut free = *usable;
     free.remove(consumed)
-        .map_err(|_| "memory map: too many ranges")?;
+        .map_err(|_| ZoneError::RangeCapacity)?;
     let mut zones = [ZonePlan::default(); MAX_ZONES];
     for (zone, &r) in zones.iter_mut().zip(ram) {
         let base = r.start & !(ZONE_ALIGN - 1);
@@ -77,13 +105,12 @@ pub fn layout(
             .filter(|f| r.contains_range(f))
             .find(fits)
             .or_else(|| free.as_slice().iter().find(fits))
-            .ok_or("no RAM for a frame bitmap")?;
+            .ok_or(ZoneError::NoBitmapStorage)?;
         let storage = PhysRange {
             start: host.start,
             end: host.start + need,
         };
-        free.remove(storage)
-            .map_err(|_| "memory map: too many ranges")?;
+        free.remove(storage).map_err(|_| ZoneError::RangeCapacity)?;
         *zone = ZonePlan {
             ram: r,
             base,
@@ -160,6 +187,32 @@ mod tests {
         let ram: Vec<_> = (0..9)
             .map(|i| r(i * 0x1000_0000, i * 0x1000_0000 + MIB))
             .collect();
-        assert!(layout(&ram, &Ranges::new(), PhysRange::default()).is_err());
+        assert_eq!(
+            layout(&ram, &Ranges::new(), PhysRange::default()).unwrap_err(),
+            ZoneError::TooManyRanges
+        );
+    }
+
+    #[test]
+    fn no_room_for_a_bitmap() {
+        let ram = [r(0x8000_0000, 0x8800_0000)];
+        // Nothing usable: the bitmap has nowhere to live.
+        assert_eq!(
+            layout(&ram, &Ranges::new(), PhysRange::default()).unwrap_err(),
+            ZoneError::NoBitmapStorage
+        );
+    }
+
+    #[test]
+    fn error_text_is_unchanged() {
+        // Boot reports print these; scripts and people grep them.
+        assert_eq!(
+            ZoneError::TooManyRanges.to_string(),
+            "more DT memory ranges than frame zones"
+        );
+        assert_eq!(
+            ZoneError::NoBitmapStorage.to_string(),
+            "no RAM for a frame bitmap"
+        );
     }
 }

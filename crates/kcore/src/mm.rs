@@ -332,7 +332,8 @@ unsafe fn enable_mmu(root: u64) {
 }
 
 fn init_frames(plan: &Plan, consumed: PhysRange) -> Result<(usize, usize), &'static str> {
-    let layout = zones::layout(plan.ram.as_slice(), &plan.usable, consumed)?;
+    let layout =
+        zones::layout(plan.ram.as_slice(), &plan.usable, consumed).map_err(|e| e.as_str())?;
     let mut total = 0;
     FRAMES.with(|state| {
         for (slot, zone) in state.zones.iter_mut().zip(layout.zones()) {
