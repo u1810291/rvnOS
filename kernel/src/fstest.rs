@@ -4,6 +4,7 @@
 //! nothing. Output lines `TEST <name>: PASS|FAIL`.
 
 mod exec;
+mod fork;
 
 use alloc::format;
 use alloc::string::String;
@@ -46,6 +47,7 @@ pub fn run() -> bool {
     let other = usize::from(cpus > 1);
     let third = if cpus > 2 { 2 } else { 0 };
 
+    fork::spawn_heap(&mut r, other, third);
     let s = run_user("fs-read", other, FS_READ, 0);
     r.check(
         "fs-read",
@@ -68,6 +70,7 @@ pub fn run() -> bool {
     tpidr(&mut r, other);
     icache(&mut r, other);
     exec::rows(&mut r, other, third);
+    fork::rows(&mut r, other, third);
     unbind(&mut r, other); // last: the mount is dead afterwards
     kprintln!("fstest: {}/{} passed", r.passed, r.total);
     r.passed == r.total
@@ -443,14 +446,32 @@ fn orphans(r: &mut Results, cpu: usize) {
     );
 }
 
+/// Runs `argv`, a program that makes processes until it is refused and holds them for a moment
+/// after printing a line. Meanwhile the table has all a program may fill it with, and the
+/// kernel still starts a program of its own.
+fn storm_round(cpu: usize, argv: &[&[u8]]) -> Result<(), String> {
+    let pid = spawn_disk(cpu, argv).map_err(|e| format!("{e}"))?;
+    let printed = wait_until(30_000, || process::bytes_written(pid) > 0);
+    let held = process::list().len();
+    let own = run_disk(cpu, &[b"/bin/args", b"exit", b"0"]);
+    let status = process::wait_reap(pid, 60_000);
+    let full = proctable::MAX_ENTRIES - proctable::KERNEL_ENTRIES;
+    if !printed || held < full || !exited(&own, 0) || status != Some(Status::Exited(0)) {
+        return Err(format!(
+            "{status:?}; {held} processes of {full} held; the kernel's own meanwhile {own:?}"
+        ));
+    }
+    Ok(())
+}
+
 /// A program that starts programs until it is refused, several times over.
 fn spawn_storm(r: &mut Results, cpu: usize) {
     let round = || {
         let before = process::list().len();
-        let status = run_disk(cpu, &[b"/bin/waiter", b"storm"]);
+        storm_round(cpu, &[b"/bin/waiter", b"storm"])?;
         let left = process::list().len();
-        if !exited(&status, 0) || left != before {
-            return Err(format!("{status:?}; processes {before} -> {left}"));
+        if left != before {
+            return Err(format!("processes {before} -> {left}"));
         }
         Ok(())
     };
@@ -471,7 +492,7 @@ fn spawn_storm(r: &mut Results, cpu: usize) {
             "spawn-storm",
             lost == [0; ROUNDS] && frames == 0,
             format_args!(
-                "{ROUNDS} rounds of spawning until refused, then waiting for all: heap bytes lost per round {lost:?}, frames lost {frames}"
+                "{ROUNDS} rounds of spawning until refused, with a spawn of the kernel's own meanwhile, then waiting for all: heap bytes lost per round {lost:?}, frames lost {frames}"
             ),
         ),
         Err(why) => r.check("spawn-storm", false, format_args!("{why}")),

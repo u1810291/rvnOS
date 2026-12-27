@@ -131,14 +131,20 @@ fn a_finished_process_cannot_finish_or_be_killed_again() {
 fn a_full_table_refuses_and_pids_are_not_reused() {
     let mut t = T::new();
     let first = add(&mut t, None);
-    for _ in 1..MAX_ENTRIES {
+    for _ in 1..MAX_ENTRIES - KERNEL_ENTRIES {
         add(&mut t, Some(first));
     }
-    assert!(t.is_full());
+    // A process gets no more; the kernel does.
+    assert!(t.is_full(Some(first)) && !t.is_full(None));
+    assert_eq!(t.insert(Some(first), 41), Err((InsertError::Full, 41)));
+    for _ in 0..KERNEL_ENTRIES {
+        add(&mut t, None);
+    }
+    assert!(t.is_full(None));
     assert_eq!(t.insert(None, 42), Err((InsertError::Full, 42)));
     // A finished one still takes its place until removed.
     t.finish(2, 0);
-    assert!(t.is_full());
+    assert!(t.is_full(None));
     t.remove_child(first, 2).unwrap();
     assert_eq!(add(&mut t, None), MAX_ENTRIES as Pid + 1);
 }
@@ -198,7 +204,8 @@ fn random_sequences_match_a_naive_model() {
                     .find(|e| e.0 == a && e.2.is_none())
                     .map(|e| e.0);
                 let got = t.insert(parent, 0);
-                if m.live.len() == MAX_ENTRIES {
+                let limit = MAX_ENTRIES - parent.map_or(0, |_| KERNEL_ENTRIES);
+                if m.live.len() >= limit {
                     assert_eq!(got, Err((InsertError::Full, 0)), "step {step}");
                 } else {
                     m.last += 1;

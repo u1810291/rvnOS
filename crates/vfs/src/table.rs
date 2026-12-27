@@ -60,6 +60,17 @@ impl<T: Clone> Descriptors<T> {
             .ok_or(Error::BadDescriptor)
     }
 
+    /// A second table with the same objects under the same numbers, independent from then on.
+    /// The objects are clones of the handles: an open file and its offset are shared.
+    pub fn try_clone(&self) -> Result<Self, Error> {
+        let mut slots = Vec::new();
+        slots
+            .try_reserve_exact(self.slots.len())
+            .map_err(|_| Error::NoMemory)?;
+        slots.extend_from_slice(&self.slots);
+        Ok(Self { slots })
+    }
+
     /// Empties the table, returning everything that was open so that it can be closed.
     pub fn drain(&mut self) -> impl Iterator<Item = T> + use<T> {
         core::mem::take(&mut self.slots).into_iter().flatten()

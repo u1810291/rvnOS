@@ -20,11 +20,15 @@ pub type Pid = u64;
 
 /// Entries at most, running and finished together.
 pub const MAX_ENTRIES: usize = 256;
+/// The last entries are for children of the kernel (the shell, boot, tests): a process's child
+/// is refused while this many or fewer are free, so no program can keep the kernel from
+/// starting one.
+pub const KERNEL_ENTRIES: usize = 16;
 
 /// Why [`Table::insert`] refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InsertError {
-    /// [`MAX_ENTRIES`] entries exist.
+    /// As many entries as the parent may fill the table to exist ([`Table::is_full`]).
     Full,
     NoMemory,
 }
@@ -96,8 +100,13 @@ impl<P, S: Copy, W: Copy> Table<P, S, W> {
         self.entries.is_empty()
     }
 
-    pub fn is_full(&self) -> bool {
-        self.entries.len() >= MAX_ENTRIES
+    /// Whether no child of `parent` (`None`: of the kernel) can be added.
+    pub fn is_full(&self, parent: Option<Pid>) -> bool {
+        let limit = match parent {
+            None => MAX_ENTRIES,
+            Some(_) => MAX_ENTRIES - KERNEL_ENTRIES,
+        };
+        self.entries.len() >= limit
     }
 
     fn index(&self, pid: Pid) -> Option<usize> {
@@ -117,7 +126,7 @@ impl<P, S: Copy, W: Copy> Table<P, S, W> {
     /// Adds a running process, a child of the process `parent` or of the kernel (`None`). A
     /// refused payload comes back.
     pub fn insert(&mut self, parent: Option<Pid>, payload: P) -> Result<Pid, (InsertError, P)> {
-        if self.is_full() {
+        if self.is_full(parent) {
             return Err((InsertError::Full, payload));
         }
         if self.entries.try_reserve(1).is_err() {

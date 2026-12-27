@@ -23,12 +23,13 @@ causes apart without matching text.
 | `ZoneError` | `crates/mm/src/zones.rs` | `zones::layout` strings | too many RAM ranges, range capacity, no storage for a frame bitmap |
 | `MmuError` | `crates/kcore/src/mm.rs` | `enable`, `init_frames`, `init_heap`, `map_linear`, `map_device` | already enabled, no 4 KiB granule, no early pool, no root table, range capacity, a page-map error (wraps `paging::MapError`), zone error, frame overlap, no heap or heap metadata |
 | `MappedError` | same | `probe_unmapped` | the address is mapped |
-| `UserMapError` | same | `AddressSpace::{map_zeroed, map_shared, write}` | too large, bad range, out of memory, conflict, unmapped |
+| `UserMapError` | same | `AddressSpace::{map_zeroed, map_shared, write, fork}` | too large, bad range, out of memory, conflict, unmapped, shared page, no ASID |
 | `MemoryError` | `kernel/src/memory.rs` | `memory::{plan, init}` | bad image or DTB range, range capacity, no usable RAM, wraps `MmuError` |
-| `SpawnError` | `kernel/src/process.rs` | `process::{spawn, spawn_path}`, the `exec` call | not an ELF, no address space, bad segment, segment outside user space, wraps `UserMapError`, no thread, wraps `vfs::Error` (file), file too large, bad arguments, no memory, too many processes (P2) |
+| `SpawnError` | `kernel/src/process.rs` | `process::{spawn, spawn_path}`, the `exec` call | not an ELF, no address space, bad segment, segment outside user space, wraps `UserMapError`, no thread, wraps `vfs::Error` (file), file too large, bad arguments, malformed argument block, no memory, too many processes (P2) |
+| `paging::PageError` | `crates/mm/src/paging.rs` | `protect_page`, `remap_page` | not mapped, in a block, occupied, refused arguments (P2.5) |
 | `thread::ReplaceError` | `crates/kcore/src/thread.rs` | `replace_address_space` | no current thread, kernel thread; `exec` maps it to `EINVAL` (P2.4) |
 | `proctable::InsertError` | `crates/proctable` | `Table::insert` | full, no memory; `process.rs` maps it to `SpawnError` |
-| `elf::Error` | `crates/elf` | `elf::parse`, `Image::check_range` | why a file is not loaded; the loader maps it to `SpawnError` |
+| `elf::Error` | `crates/elf` | `elf::parse`, `Image::check_range` | why a file is not loaded, among them more than 16 loadable segments; the loader maps it to `SpawnError` |
 | `proc::ArgError` | `crates/proc` | `ArgBlock`, `stack_image` | too many, too long, unterminated, NUL inside, no memory, does not fit |
 | `displaydev::Error` | `crates/displaydev` | `displays::{fill, flush, claim}` | no display, framebuffer owned, the driver's own description (D2.8) |
 | `vfs::Error` | `crates/vfs` | `fs::{open, lookup}`, `File`, the file system calls | not found, not a directory, is a directory, name too long, I/O, corrupt, unsupported, no memory, bad descriptor, too many files, invalid, read-only (P1) |
@@ -45,10 +46,10 @@ Conversions are explicit `From` impls (`MapError` into `MmuError`, `ZoneError` i
 `MmuError` into `MemoryError`, `UserMapError` into `SpawnError`). The display driver turns its own errors into
 `displaydev::Error::Device` with their text. No blanket error trait is used: boot, interrupt and syscall contexts differ.
 
-The `spawn` and `exec` system calls turn a `SpawnError` into an errno (`SpawnError::errno`, exhaustive):
+The `spawn`, `exec` and `fork` system calls turn a `SpawnError` into an errno (`SpawnError::errno`, exhaustive):
 not an ELF, bad segment, outside user space, file too large and mapping errors other than memory
-are `ENOEXEC`; no address space, no thread or a full process table is `EAGAIN`; no memory is `ENOMEM`; bad arguments are
-`E2BIG`; a file error has the errno `open` would give.
+are `ENOEXEC`; no address space (or no ASID), no thread or a full process table is `EAGAIN`; no memory is `ENOMEM`; bad arguments are
+`E2BIG`; a block that does not end with a NUL is `EINVAL`; a file error has the errno `open` would give.
 
 `Display` text is unchanged for every message that existed before, so reports and any text people
 search for read the same.

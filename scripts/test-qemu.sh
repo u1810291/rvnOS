@@ -166,15 +166,19 @@ fs_rows() { # reads $log
   for test in fs-read fs-errors fs-concurrent fs-close-on-exit spawn-path spawn-errors \
     spawn-from-user spawn-leak wait-status wait-sleep wait-errors wait-kill orphans spawn-storm \
     wait-race tpidr icache exec-basic exec-state exec-files exec-errors exec-chain exec-kill \
-    exec-threads-of-others fs-unbind; do
+    exec-threads-of-others fork-basic fork-isolation fork-kernel-writes fork-files fork-exec-wait \
+    fork-churn fork-oom fork-storm fork-tlb fork-cross-page kill-at-start \
+    spawn-heap fs-unbind; do
     grep -q "TEST $test: PASS" "$log" || return 1
   done
-  # Without a display this one says it was skipped.
-  if [[ $args == *--devices* ]]; then
-    grep -q "TEST exec-framebuffer: PASS" "$log"
-  else
-    grep -qE "TEST exec-framebuffer: (PASS|SKIP)" "$log"
-  fi
+  # Without a display these say they were skipped.
+  for test in exec-framebuffer fork-framebuffer; do
+    if [[ $args == *--devices* ]]; then
+      grep -q "TEST $test: PASS" "$log" || return 1
+    else
+      grep -qE "TEST $test: (PASS|SKIP)" "$log" || return 1
+    fi
+  done
 }
 root_image=1; status=0
 scripts/make-root-image.sh "$fs_image" || status=$?

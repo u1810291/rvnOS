@@ -52,6 +52,7 @@ pub mod smp;
 pub mod sync;
 pub mod thread;
 pub mod timer;
+pub mod try_arc;
 pub mod user;
 
 core::arch::global_asm!(include_str!("entry.s"));

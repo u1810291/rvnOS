@@ -179,14 +179,16 @@ TTBR0 root. PAN (K9) makes a stray privileged access to a user page fault; the u
 routines use `LDTR`/`STTR`, which PAN does not affect.
 
 - **Address spaces and switching.**
-  - A process's address space is its own TTBR0 root table, with private tables and pages for
-    its user region and nothing else.
+  - A process's address space is its own TTBR0 root table with private tables for its user
+    region and nothing else. Its pages are private, or shared copy-on-write after `fork`.
   - Threads hold their address space by `Arc`. The context switch loads TTBR0 (root plus
     ASID) when it differs; the kernel's TTBR1 entries are global, so no flush is needed.
   - FP/SIMD state (q0-q31, FPSR, FPCR) and `TPIDR_EL0` are per user thread and swapped in
     `switch_to`; the kernel is soft-float and uses none of them. `TPIDRRO_EL0` is zero.
   - `exec` gives a running thread another address space: reference and TTBR0 change together
     with IRQs masked, then the old one is dropped.
+  - `fork` maps the parent's frames into the child, read-only in both where writable by
+    intent, and invalidates the parent's ASID on all CPUs before the child can run.
   - Teardown broadcasts `TLBI ASIDE1IS` before anything is reused.
 - **Loader and process start** ([`processes-from-disk.md`](processes-from-disk.md)).
   - A program is an ELF held by the kernel (the embedded `init`) or a file read whole from the
@@ -199,7 +201,10 @@ routines use `LDTR`/`STTR`, which PAN does not affect.
 - **Kernel/user boundary.**
   - EL0 enters the kernel only through exceptions. `SVC` is a syscall (number in x8, args in
     x0–x3, result in x0).
-  - Every other synchronous EL0 exception kills only the faulting process.
+  - A write refused by the permissions of a page shared after `fork` gives the writer its own
+    copy and retries, at EL0 and in `copy_to_user` at EL1 (`AddressSpace::resolve_write`).
+  - Every other synchronous EL0 exception kills only the faulting process, as does a write
+    that needs a copy when there is no memory.
   - IRQs from EL0 preempt like any other. A pending kill is applied just before returning to
     EL0.
   - The trap frame saves `SP_EL0`, because user threads can be preempted mid-instruction
@@ -216,8 +221,7 @@ routines use `LDTR`/`STTR`, which PAN does not affect.
   - User programs live in the separate `user/` workspace and are embedded by
     `kernel/build.rs`.
 - **Planned:**
-  - multiple threads per process;
-  - `fork`.
+  - multiple threads per process.
 
 ## 3d. Devices and DMA (K7, implemented)
 

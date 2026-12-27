@@ -275,7 +275,12 @@ fn refusals(kept: &Kept) -> i64 {
         refused!(kept, 10, sys::exec_raw(at, len, bad, 2), sys::EFAULT);
     }
     refused!(kept, 11, sys::exec(path, &[0; 65]), sys::E2BIG);
-    refused!(kept, 12, sys::exec(path, b"args\0unterminated"), sys::E2BIG);
+    refused!(
+        kept,
+        12,
+        sys::exec(path, b"args\0unterminated"),
+        sys::EINVAL
+    );
     for too_long in [16 * 1024 + 1, u64::MAX] {
         refused!(
             kept,

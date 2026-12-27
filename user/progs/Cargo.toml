@@ -54,6 +54,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "forker"
+path = "src/bin/forker.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "touch"
 path = "src/bin/touch.rs"
 test = false

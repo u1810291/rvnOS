@@ -2,7 +2,7 @@
 # Makes the root filesystem image the kernel's tests boot with: the files of the ext2 test
 # images (tools/ext2-common.sh), the user programs as built now (/sbin/init, /bin/args,
 # /bin/spawner, /bin/tpidr, /bin/waiter and, for exec, /bin/execer, /bin/chain, /bin/dirty,
-# /bin/fresh, /bin/touch) and programs that must be refused or are written by hand.
+# /bin/fresh, /bin/touch, for fork /bin/forker) and programs that must be refused or are written by hand.
 # Usage: scripts/make-root-image.sh OUT
 # Needs e2fsprogs (mke2fs, e2fsck); without it: exit status 3.
 set -euo pipefail
@@ -28,7 +28,7 @@ src="$work/src"
 ext2_content "$src"
 mkdir -p "$src/sbin" "$src/bin"
 cp "$built/init" "$src/sbin/init"
-for program in args spawner tpidr waiter execer chain dirty fresh touch; do
+for program in args spawner tpidr waiter execer chain dirty fresh touch forker; do
     cp "$built/$program" "$src/bin/$program"
 done
 if [[ -x $strip ]]; then
@@ -71,6 +71,34 @@ files = {
 for name, data in files.items():
     with open(f"{bin}/{name}", "wb") as f:
         f.write(data)
+# Large files for the kernel's heap limits: the largest a program file may be and one of which
+# the heap holds one but not two (both sparse, neither an ELF), and a program that is nearly all
+# relocations.
+with open(bin + "/heap-4m", "wb") as f:
+    f.truncate(4 << 20)
+with open(bin + "/heap-half", "wb") as f:
+    f.truncate(5 << 19)
+
+
+def relocating(count):
+    """A static PIE whose data is one word and `count` R_AARCH64_RELATIVE entries for it, the
+    value base + 33; it exits with that word (AArch64 ELF ABI; Arm ARM, LDR (literal))."""
+    text = struct.pack("<III", 0x58000000 | (0x1000 // 4) << 5, 0xD2800008, 0xD4000001)
+    dynamic = struct.pack("<8Q", 7, 0x2048, 8, 24 * count, 9, 24, 0, 0)
+    data = bytes(8) + dynamic + struct.pack("<QQQ", 0x2000, 1027, 33) * count
+    offset = 64 + 3 * 56
+    header = struct.pack("<4sBBB9xHHIQQQIHHHHHH", b"\x7fELF", 2, 1, 1, 3, 183, 1,
+                         0x1000, 64, 0, 0, 64, 56, 3, 0, 0, 0)
+    segments = [(1, 5, offset, 0x1000, len(text)),
+                (1, 6, offset + len(text), 0x2000, len(data)),
+                (2, 6, offset + len(text) + 8, 0x2008, len(dynamic))]
+    table = b"".join(struct.pack("<IIQQQQQQ", kind, flags, at, va, va, size, size, 8)
+                     for kind, flags, at, va, size in segments)
+    return header + table + text + data
+
+
+with open(bin + "/heap-relocs", "wb") as f:
+    f.write(relocating((3 << 20) // 24))
 # One byte more than the largest program file (kernel/src/process.rs, MAX_FILE).
 with open(bin + "/huge", "wb") as f:
     f.truncate((4 << 20) + 1)
@@ -80,5 +108,5 @@ ext2_fixed "$src"
 uuid=11111111-2222-3333-4444-555555555555
 rm -f "$out"
 "$bin/mke2fs" -q -F -N 128 -m 0 -U "$uuid" -b 1024 -t ext2 -O "none,filetype,sparse_super" \
-    -E "root_owner=0:0,hash_seed=$uuid" -d "$src" "$out" 8m
+    -E "root_owner=0:0,hash_seed=$uuid" -d "$src" "$out" 16m
 checked="$("$bin/e2fsck" -fn "$out" 2>&1)" || { echo "$checked" >&2; exit 1; }

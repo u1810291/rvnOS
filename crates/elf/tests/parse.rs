@@ -103,7 +103,7 @@ fn parses_pie_with_relative_relocations() {
         "bss part zero-filled by the loader"
     );
     assert_eq!(
-        img.relocations,
+        img.relocations(&program().build()).collect::<Vec<_>>(),
         [Relative {
             offset: 0x2018,
             addend: 0x1010
@@ -326,7 +326,17 @@ fn assert_safe(data: &[u8], image: &elf::Image) {
         "entry {:#x} not inside an executable segment",
         image.entry
     );
-    for r in &image.relocations {
+    assert!(
+        image.segments.len() <= elf::MAX_SEGMENTS,
+        "too many segments"
+    );
+    let relocations: Vec<Relative> = image.relocations(data).collect();
+    assert_eq!(
+        relocations.len() as u64,
+        image.rela.count,
+        "a lost relocation"
+    );
+    for r in relocations {
         let end = r
             .offset
             .checked_add(8)
@@ -447,7 +457,7 @@ fn the_oracle_rejects_images_the_loader_must_never_see() {
         entry,
         position_independent: true,
         segments,
-        relocations: vec![],
+        rela: elf::RelaTable::default(),
     };
     assert_safe(&data, &image(vec![good], 0x1000));
     let bad = [
@@ -515,7 +525,49 @@ fn relocations_only_into_writable_segments() {
 #[test]
 fn a_huge_addend_wraps_instead_of_overflowing() {
     let image = parse(&relocating(0x2018, u64::MAX)).unwrap();
-    assert_eq!(image.relocations[0].value(0x80_0000_0000), 0x7f_ffff_ffff);
+    let first = image.relocations(&relocating(0x2018, u64::MAX)).next();
+    assert_eq!(first.unwrap().value(0x80_0000_0000), 0x7f_ffff_ffff);
+}
+
+#[test]
+fn relocations_of_other_bytes_stop_instead_of_panicking() {
+    let file = program().build();
+    let image = parse(&file).unwrap();
+    for other in [
+        &file[..0],
+        &file[..64],
+        &file[..image.rela.offset as usize + 23],
+    ] {
+        assert_eq!(image.relocations(other).count(), 0);
+    }
+    for rela in [
+        elf::RelaTable {
+            offset: u64::MAX - 8,
+            count: 3,
+        },
+        elf::RelaTable {
+            offset: 0,
+            count: u64::MAX,
+        },
+    ] {
+        let mut wrong = image.clone();
+        wrong.rela = rela;
+        assert!(wrong.relocations(&file).count() <= file.len() / 24);
+    }
+}
+
+#[test]
+fn loadable_segments_are_capped() {
+    let with = |n: u64| {
+        let mut b = Builder::new();
+        for i in 0..n {
+            b = b.seg(1, R | X, 0x1000 * (i + 1), vec![0; 8], 8);
+        }
+        parse(&b.build()).map(|image| image.segments.len())
+    };
+    let most = elf::MAX_SEGMENTS;
+    assert_eq!(with(most as u64), Ok(most));
+    assert_eq!(with(most as u64 + 1), Err(Error::TooManySegments));
 }
 
 #[test]

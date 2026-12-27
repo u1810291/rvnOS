@@ -1,9 +1,34 @@
 //! Physical memory plan from the device tree, handed to `kcore::mm`.
 
+use alloc::vec::Vec;
 use fdt::{Fdt, Region};
 use kcore::boot::BootInfo;
+use kcore::sync::IrqCell;
 use mm::plan::{self, Plan, Reservation};
 use mm::range::PhysRange;
+
+/// A process is not started, and no large buffer made, unless this fraction of the kernel heap
+/// stays free: what is then taken without a way to be refused (a thread, an address space and
+/// map nodes, about 2 KiB a process) fits, however much programs ask for.
+pub const HEAP_RESERVE_FRACTION: u64 = 8;
+
+/// An empty buffer with room for `size` bytes, for sizes a program or a disk chooses; `None`
+/// if the heap left after it would go below the reserve.
+///
+/// One lock makes the check and the allocation a single step among the CPUs doing the same, so
+/// two large buffers cannot both pass the check. It is taken only here and before the heap's
+/// own lock; nothing that holds the heap's lock comes here.
+pub fn large_buffer(size: usize) -> Option<Vec<u8>> {
+    static RESERVING: IrqCell<()> = IrqCell::new(());
+    RESERVING.with(|()| {
+        let (free, total) = kcore::mm::heap_stats();
+        free.checked_sub(size as u64)
+            .filter(|&rest| rest >= total / HEAP_RESERVE_FRACTION)?;
+        let mut buffer = Vec::new();
+        buffer.try_reserve_exact(size).ok()?;
+        Some(buffer)
+    })
+}
 
 /// Why the memory plan could not be made or the memory manager could not start. Fatal at boot
 /// (`main` panics with the text), but typed so the cause is not a string match.

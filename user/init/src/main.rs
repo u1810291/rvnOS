@@ -567,7 +567,7 @@ fn sys_sweep(pid: u64) -> i64 {
     // argument set, the special numbers (powers of two and their predecessors, the probe
     // number that must stay refused, the top of the range) with all of them.
     let small = [0, 1, u64::MAX, dots];
-    for nr in 20..=255u64 {
+    for nr in 21..=255u64 {
         for &a0 in &small {
             for &a1 in &small {
                 for &a2 in &small {
@@ -648,7 +648,23 @@ fn sys_sweep(pid: u64) -> i64 {
         }
     }
 
-    // wait: this process has no children, so no pid is one of them.
+    // fork takes no arguments, so it succeeds whatever the registers hold: parent and child
+    // both find them kept. The child is waited for before this process goes on.
+    for &a in &args {
+        let (r, kept) = raw_call(sys::FORK, a, a, a);
+        if r == 0 {
+            sys::exit(i64::from(!kept));
+        }
+        s.calls += 1;
+        let child = sys::wait(r);
+        let clean = child.is_ok_and(|(p, status)| p as i64 == r && sys::exited(status) == Some(0));
+        if r <= 0 || !kept || !clean {
+            s.failures += 1;
+            println!("[pid {pid}] sys-sweep FAIL: fork -> {r}, kept {kept}, wait {child:?}");
+        }
+    }
+
+    // wait: by now this process has no children, so no pid is one of them.
     for &a0 in &args {
         for &a1 in &args {
             for &a2 in &args {

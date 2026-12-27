@@ -373,6 +373,77 @@ pub fn unmap_page<M: TableMemory>(mem: &mut M, root: u64, va: u64) -> Result<u64
     Ok(e & ADDR_MASK)
 }
 
+/// Why a change to one existing page ([`protect_page`], [`remap_page`]) was refused. Nothing
+/// is written and no table is made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageError {
+    /// No level-3 table for `va`, or (to change) no page there.
+    NotMapped,
+    /// `va` lies inside a 2 MiB or 1 GiB block.
+    InBlock,
+    /// (To write a new entry) the entry is still valid.
+    Occupied,
+    /// Arguments [`map`] would refuse.
+    Refused(MapError),
+}
+
+/// The level-3 table and index that hold `va`'s entry, if the tables down to it exist.
+fn page_entry<M: TableMemory>(mem: &M, root: u64, va: u64) -> Result<(u64, usize), PageError> {
+    if !is_canonical(va) {
+        return Err(PageError::NotMapped);
+    }
+    let mut table = root;
+    for level in 0..3 {
+        let e = mem.read(table, index(va, level));
+        if e & VALID == 0 {
+            return Err(PageError::NotMapped);
+        }
+        if is_leaf(e, level) {
+            return Err(PageError::InBlock);
+        }
+        table = e & ADDR_MASK;
+    }
+    Ok((table, index(va, 3)))
+}
+
+/// Gives the mapped 4 KiB page at `va` the attributes `attrs`, keeping its physical address,
+/// memory type and size, so no break-before-make is needed (Arm ARM, "break-before-make"; a
+/// change of permissions alone does not call for it). The caller must invalidate the TLB for
+/// `va` before relying on the new permissions.
+pub fn protect_page<M: TableMemory>(
+    mem: &mut M,
+    root: u64,
+    va: u64,
+    attrs: Attributes,
+) -> Result<(), PageError> {
+    let (table, i) = page_entry(mem, root, va)?;
+    let e = mem.read(table, i);
+    if e & VALID == 0 {
+        return Err(PageError::NotMapped);
+    }
+    check_range(va, e & ADDR_MASK, PAGE_SIZE, attrs).map_err(PageError::Refused)?;
+    mem.write(table, i, leaf_descriptor(e & ADDR_MASK, attrs, 3));
+    Ok(())
+}
+
+/// Maps `va` to `pa` where [`unmap_page`] left an invalid entry: the second half of
+/// break-before-make. The caller has invalidated the TLB for `va` in between.
+pub fn remap_page<M: TableMemory>(
+    mem: &mut M,
+    root: u64,
+    va: u64,
+    pa: u64,
+    attrs: Attributes,
+) -> Result<(), PageError> {
+    check_range(va, pa, PAGE_SIZE, attrs).map_err(PageError::Refused)?;
+    let (table, i) = page_entry(mem, root, va)?;
+    if mem.read(table, i) & VALID != 0 {
+        return Err(PageError::Occupied);
+    }
+    mem.write(table, i, leaf_descriptor(pa, attrs, 3));
+    Ok(())
+}
+
 /// Software walk: physical address and attributes of `va`, or `None` if unmapped.
 pub fn translate<M: TableMemory>(mem: &M, root: u64, va: u64) -> Option<(u64, Attributes)> {
     if !is_canonical(va) {
@@ -479,6 +550,70 @@ mod tests {
             translate(&m, root, va + PAGE_SIZE).map(|t| t.0),
             Some(0xa000_0000)
         );
+    }
+
+    #[test]
+    fn protect_page_changes_only_that_entrys_permissions() {
+        let mut m = FakeMemory::new(16);
+        let root = new_root(&mut m).unwrap();
+        let data = Attributes::USER_DATA;
+        map(&mut m, root, GIB, 0x5000_0000, 2 * PAGE_SIZE, data).unwrap();
+        let tables = m.tables.len();
+        let read_only = Attributes::USER_RODATA;
+        assert_eq!(protect_page(&mut m, root, GIB, read_only), Ok(()));
+        assert_eq!(translate(&m, root, GIB), Some((0x5000_0000, read_only)));
+        assert_eq!(
+            translate(&m, root, GIB + PAGE_SIZE),
+            Some((0x5000_1000, data))
+        );
+        assert_eq!(protect_page(&mut m, root, GIB, data), Ok(()));
+        assert_eq!(translate(&m, root, GIB), Some((0x5000_0000, data)));
+        let rwx = Attributes {
+            writable: true,
+            ..Attributes::USER_TEXT
+        };
+        assert_eq!(
+            protect_page(&mut m, root, GIB, rwx),
+            Err(PageError::Refused(MapError::WritableAndExecutable))
+        );
+        for va in [GIB + 2 * PAGE_SIZE, 4 * GIB] {
+            assert_eq!(
+                protect_page(&mut m, root, va, data),
+                Err(PageError::NotMapped)
+            );
+        }
+        assert_eq!(translate(&m, root, GIB), Some((0x5000_0000, data)));
+        assert_eq!(m.tables.len(), tables);
+    }
+
+    #[test]
+    fn remap_page_fills_only_an_invalid_page_entry() {
+        let mut m = FakeMemory::new(16);
+        let root = new_root(&mut m).unwrap();
+        let data = Attributes::USER_DATA;
+        map(&mut m, root, GIB, 0x5000_0000, PAGE_SIZE, data).unwrap();
+        assert_eq!(
+            remap_page(&mut m, root, GIB, 0x6000_0000, data),
+            Err(PageError::Occupied)
+        );
+        assert_eq!(unmap_page(&mut m, root, GIB), Ok(0x5000_0000));
+        assert_eq!(remap_page(&mut m, root, GIB, 0x6000_0000, data), Ok(()));
+        assert_eq!(translate(&m, root, GIB), Some((0x6000_0000, data)));
+        let tables = m.tables.len();
+        assert_eq!(
+            remap_page(&mut m, root, 4 * GIB, 0x6000_0000, data),
+            Err(PageError::NotMapped)
+        );
+        map(&mut m, root, 2 * GIB, 0x4000_0000, 2 * MIB, data).unwrap();
+        assert_eq!(
+            remap_page(&mut m, root, 2 * GIB, 0x6000_0000, data),
+            Err(PageError::InBlock)
+        );
+        assert_eq!(
+            protect_page(&mut m, root, 2 * GIB, data),
+            Err(PageError::InBlock)
+        );
+        assert_eq!(m.tables.len(), tables + 1);
     }
 
     #[test]

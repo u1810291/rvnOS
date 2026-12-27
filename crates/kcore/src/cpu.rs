@@ -11,6 +11,12 @@ pub fn id() -> usize {
     read_sysreg!("tpidr_el1") as usize
 }
 
+/// Whether the atomic instructions of FEAT_LSE are there: ID_AA64ISAR0_EL1.Atomic, bits
+/// 23:20, is 0b0010 (Arm ARM, ID_AA64ISAR0_EL1). EL0 cannot read the register here.
+pub fn has_lse() -> bool {
+    (read_sysreg!("id_aa64isar0_el1") >> 20) & 0xf >= 2
+}
+
 pub fn midr() -> u64 {
     read_sysreg!("midr_el1")
 }

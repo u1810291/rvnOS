@@ -96,6 +96,7 @@ All on QEMU TCG. Commands are in `scripts/test-qemu.sh`.
 | Before: fail each of 19 allocations of a process start-up | 19 of 19 end in one fail-stop report |
 | After, kernel-internal sweep (suite row) | each of the 19 allocations (and the one past the end) ends in one report with `memory allocation ... failed`, or, past the end, in a normal exit; none hangs or double-panics |
 | Since plan step P2.1 (loading and arguments use fallible allocation) | 58 runs: 49 refuse the start with an error, lose no frames, and the next start works; 7 end in one panic report; 2 made too few allocations to fail one |
+| Since plan step P2.5 (user pages counted by `TryArc`, which can be refused) | 88 runs: 84 refuse the start with nothing lost, 3 end in one panic report, 1 made too few allocations to fail one. With the pages in `Arc` it was 39 panics of 89 |
 | After, syscall path (selftest row `alloc-failure-input`, run with the input device) | `read_input` makes 2 allocations; failing each in turn gives `ENOMEM`, the 8 queued events stay queued, and the heap's free bytes are unchanged (4158288 before and after) |
 | Overflow (suite row `fatal-fault overflow`) | `attempt to add with overflow`, one report |
 | Host tests, fmt, clippy | see the pull request |

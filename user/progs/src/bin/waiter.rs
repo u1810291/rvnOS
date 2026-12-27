@@ -188,6 +188,8 @@ fn storm() -> i64 {
         expect!(1, children <= MOST, true);
     };
     println!("waiter: {children} programs started before errno {refused}");
+    // The table stays full meanwhile: the kernel tries its own `spawn`.
+    sys::sleep_ms(300);
     expect!(2, refused == sys::EAGAIN || refused == sys::ENOMEM, true);
     expect!(3, children >= 100, true);
     for _ in 0..children {

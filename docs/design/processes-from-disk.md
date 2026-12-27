@@ -1,8 +1,8 @@
 # Programs from disk: spawn, wait, exec, fork (P2)
 
 Status: design for plan step P2 in
-[`driver-and-linux-parity-plan.md`](../plans/driver-and-linux-parity-plan.md). P2.1 to P2.4
-implemented; `fork` is not. Files are read through the layer of
+[`driver-and-linux-parity-plan.md`](../plans/driver-and-linux-parity-plan.md). P2.1 to P2.5
+implemented. Files are read through the layer of
 [`filesystem.md`](filesystem.md).
 
 ## What was wrong before (fixed)
@@ -30,13 +30,13 @@ the panic report still allocates nothing.
 
 ## Loading
 
-The whole file is read into the heap (at most 4 MiB, `try_reserve`), then mapped by the loader.
-The buffer is freed before the process starts. A path that is not a regular file is refused.
+The whole file is read into the heap (at most 4 MiB), then mapped by the loader. The buffer is
+freed before the process starts. A path that is not a regular file is refused.
 Nothing checks the execute permission yet (P4). The kernel heap is itself at most 4 MiB, so the
 real limit is lower and a file close to it gets `ENOMEM`.
 
-The file is untrusted. Refused before anything is mapped (`crates/elf`): segments spanning more
-than 64 MiB, overlapping or sharing a page, file bytes past the end, writable and executable, an
+The file is untrusted. Refused before anything is mapped (`crates/elf`): more than 16 loadable
+segments, segments spanning more than 64 MiB, overlapping or sharing a page, file bytes past the end, writable and executable, an
 entry point outside code, relocations outside a writable segment. A segment may not reach the
 page below the stack. A load that fails part way drops the address space, which frees it.
 
@@ -58,19 +58,51 @@ After the last write the loader calls `AddressSpace::sync_instructions`.
 
 As implemented (`crates/proctable`, `kernel/src/process.rs`):
 
-- The table holds at most 256 entries, running and finished together. `spawn` then gives `EAGAIN`,
-  checked before the file is read and again at insert.
+- The table holds at most 256 entries, running and finished together. A process's `spawn` or
+  `fork` gets `EAGAIN` once 240 exist, checked before the file is read and again at insert: the
+  last 16 are for children of the kernel (the shell, boot, tests). With 255 ASIDs and at most 240
+  processes started by programs, some are left for `exec`. This does not stop one program from
+  keeping other programs from starting others: per-user limits are plan step P4.
 - An entry nobody can ask for is first marked dead (invisible to every lookup) and then taken out
   one at a time, so ending a process allocates nothing.
 - The shell reaps the programs it started, before each prompt and at the next `run`, and says once
   how each ended. Kernel tests and benchmarks reap what they spawn.
 - `spawn` is also refused (`ENOMEM`) while less than an eighth of the kernel heap is free, as some
-  of what a start allocates cannot be refused: the `Arc` of the thread (about 200 bytes) and of the
-  address space (about 100), the thread's FP state (544), nodes of the thread maps (a few hundred
-  bytes each) and the entry-point list (16 bytes, once per entry point).
+  of what a start allocates cannot be refused (see "Kernel heap" below).
 - The scheduler's table holds only threads that exist, sorted by id (ids are never reused). It used
   to keep a slot for every thread ever made, which every timer tick walked. `Scheduler::reserve`
   makes room fallibly, also in the run queue for every thread that could be woken into it.
+
+## Kernel heap
+
+The heap is at most 4 MiB. These allocations of a process start cannot be refused by stable
+Rust, and end in a panic when the heap is empty: the `Arc` of the thread (about 200 bytes) and of
+the address space (about 100), the thread's FP state (544), nodes of the thread maps, also of the
+map from thread to process (a few hundred bytes each), the entry-point list (16 bytes, once per
+entry point), and, on opening a file, the `Arc`s of the file and its inode. A user page's
+reference count is not among them: `kcore::try_arc::TryArc` can be refused.
+
+To keep room for them:
+
+- A process is started only while an eighth of the heap is free, asked before the file is read
+  and again before the address space is made.
+- A buffer whose size a program or a disk chooses (the program file, paths, argument blocks,
+  `read` and `getdents` buffers) is made by `memory::large_buffer`: it must leave an eighth free,
+  and one lock makes the check and the allocation one step among CPUs.
+- Mapping pages and `fork` are refused below the same eighth. A copy on write is refused only
+  below a sixteenth: a refusal there kills the writer, who may not be the one who filled the
+  heap, and a copy's record is small.
+- The ELF load plan has a fixed bound: relocations are read from the file, not stored.
+
+Limits: these are checks, not an account per process, so one program can still make others'
+calls fail with `ENOMEM`. A file needs a run of free heap, not only enough free bytes: after
+large loads the free heap can be cut up, and a program that loaded before is refused (seen in
+`spawn-heap`: a 3 MiB program loads on a fresh boot, but not after rounds of large loads from two
+CPUs, with 4 MiB free).
+
+A kill sent before a new process's thread has run is seen by the thread as it records itself,
+and it ends without entering EL0. `sleep_ms` is cut short by a kill, also by one sent just
+before the sleep begins.
 
 ## exec
 
@@ -108,7 +140,7 @@ Difference from the design above: none in behaviour.
   parent's TLB entries are removed before `fork` returns.
 - A write fault on such a page: if this address space is the only holder, the page becomes
   writable again. Otherwise it is copied. Replacing a frame changes the output address, so the entry is
-  first made invalid and its TLB entry removed on all CPUs (break-before-make, Arm ARM D8).
+  first made invalid and its TLB entry removed on all CPUs (break-before-make, Arm ARM).
 - The kernel's own copies to user memory (`copy_to_user`) meet the same fault at EL1. The same function
   resolves it before the copy's fix-up gives `EFAULT`.
 - Out of memory while copying: the process is killed ("out of memory"); a kernel copy gives `EFAULT`.
@@ -117,6 +149,31 @@ Difference from the design above: none in behaviour.
 - A mapped framebuffer is not inherited: shared mappings are not in the page list.
 
 A process still has one thread, so nothing else of the caller runs during `exec` or `fork`.
+
+As implemented (`crates/kcore/src/mm.rs`, `kernel/src/process.rs`):
+
+- Memory is overcommitted: `fork` needs frames only for the child's tables and kernel stack, so a
+  later write, of the parent or of the child, can find none. The writer is killed; there is no
+  other choice of victim.
+- A write fault is a data abort with a permission fault status, `WnR` = 1 and `CM` = 0
+  (`crates/mm/src/fault.rs`). TBI is off for TTBR0, so `FAR_EL1` needs no masking.
+- The sole-holder test is `TryArc::get_mut`. No second holder can appear while the writer runs:
+  only `fork` of the same address space clones from its list.
+- A store can cross into a second shared page. QEMU TCG and an Apple core under HVF report in
+  `FAR_EL1` an address in the page that faulted. That the architecture requires it is not
+  verified, so a fault on a page already writable also resolves the next page if that one needs
+  it; no test reaches this.
+- Removing the TLB invalidation between the invalid and the new entry of a copy shows in no test,
+  as the stale entry is read-only and the next write faults again. With several threads in one
+  address space (P3) another CPU could go on reading the old frame: it matters then.
+- `fork` takes the address space's lock for 16 pages at a time and serves IRQs in between. It
+  invalidates the parent's ASID on all CPUs also when it fails; pages left read-only are made
+  writable again by the fault path.
+- The page list costs 24 bytes of kernel heap per page and address space, and a page's record a
+  few tens of bytes. Both can be refused (`ENOMEM`, or the kill above); `fork` reserves the whole
+  list first.
+- The descriptor table is cloned fallibly (`Descriptors::try_clone`). A parent killed during `fork`
+  gets no child if the kill is seen, else the child lives on as an orphan.
 
 ## Placement
 
@@ -132,10 +189,11 @@ that name a CPU keep doing so. Threads stay pinned to their CPU.
 | 19 | `exec(path, len, args, args_len)` | does not return on success |
 | 20 | `fork()` | pid in the parent, 0 in the child |
 
-17 to 19 exist so far. The path of `spawn` follows `open`'s rules and errnos (the path need not end in a
+The path of `spawn` follows `open`'s rules and errnos (the path need not end in a
 NUL; `args` is not looked at when `args_len` is 0). Its own errnos: `ENOEXEC` (not a loadable
-program, a bad segment, or a file over 4 MiB), `E2BIG` (arguments), `EAGAIN` (no ASID or no
-thread), `ENOMEM`. The shell's `run PATH [ARGS...]` does the same as the call.
+program, a bad segment, or a file over 4 MiB), `E2BIG` (too many or too long arguments), `EINVAL`
+(an argument block that does not end with a NUL), `EAGAIN` (no ASID, no thread or no table
+entry), `ENOMEM`. The shell's `run PATH [ARGS...]` does the same as the call.
 
 `wait`: `pid` is -1 (any child) or a child's pid; `flags` is 0 or 1; `status` is the address of a
 u32 (any alignment) or 0. `EINVAL` (other pid or flags), `ECHILD` (no such child, which includes
@@ -160,6 +218,15 @@ says why first. The `boot: started init ...` line says which one runs.
   `exec-files`, `exec-errors`, `exec-chain`, `exec-kill`, `exec-threads-of-others` (stale TLB
   entries can only show with real TLBs, under HVF) and `exec-framebuffer` (skipped without a
   display).
+- QEMU, implemented for `fork` (`kernel/src/fstest/fork.rs`, `user/progs/src/bin/forker.rs`):
+  `fork-basic`, `fork-isolation`, `fork-kernel-writes`, `fork-files`, `fork-exec-wait`,
+  `fork-churn`, `fork-framebuffer` (skipped without a display), `fork-oom`, `fork-storm` and
+  `fork-tlb`. A missing TLB invalidation between the invalid and the new entry of a copy shows in
+  no test: the stale entry is read-only, so the next write faults again and is resolved.
+- QEMU, limits: `spawn-heap` (large files from two CPUs; runs first), `fork-cross-page` (stores
+  across a page boundary, exclusives and LSE on shared pages), `kill-at-start`, and in
+  `spawn-storm` and `fork-storm` a kernel `spawn` while a program holds all the entries it may.
+  The self-test row `try-arc` checks the counted pointer.
 - QEMU (`fstest` with a disk holding freshly built programs, made by `scripts/make-root-image.sh`): `init` from disk;
   spawn and wait with exit status; every error of each call; exec failure leaves the caller running;
   1000 rounds of fork, exec and wait lose no frames, heap or ASIDs; parent and child do not see each
@@ -171,4 +238,4 @@ says why first. The `boot: started init ...` line says which one runs.
 1. `kcore`: instruction-cache maintenance, `TPIDR_EL0`. Names, arguments, `spawn` from a path, `/sbin/init` (P2.1, P2.3). Done.
 2. Parents, `wait`, removal (P2.2). Done.
 3. `exec` (P2.4). Done.
-4. `fork` (P2.5).
+4. `fork` (P2.5). Done.

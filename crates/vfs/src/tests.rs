@@ -323,3 +323,29 @@ fn an_entry_is_not_passed_until_the_cookie_moves() {
     d.advance_to(first.next);
     assert_ne!(d.next_entry().unwrap().unwrap(), first);
 }
+
+#[test]
+fn a_cloned_table_shares_the_objects_and_nothing_else() {
+    let shared = Arc::new(AtomicUsize::new(0));
+    let mut t = Descriptors::new();
+    for _ in 0..3 {
+        t.insert(shared.clone()).unwrap();
+    }
+    t.remove(4).unwrap();
+    let mut copy = t.try_clone().unwrap();
+    // The same numbers and the same objects.
+    for n in [3, 5] {
+        copy.get(n).unwrap().fetch_add(1, Ordering::Relaxed);
+    }
+    assert_eq!(shared.load(Ordering::Relaxed), 2);
+    assert!(copy.get(4).is_err());
+    assert_eq!(Arc::strong_count(&shared), 5);
+    // Changes to one table are not seen by the other.
+    copy.remove(3).unwrap();
+    assert!(t.get(3).is_ok());
+    assert_eq!(copy.insert(shared.clone()), Ok(3));
+    t.remove(5).unwrap();
+    assert!(copy.get(5).is_ok());
+    drop(copy);
+    assert_eq!(Arc::strong_count(&shared), 2);
+}

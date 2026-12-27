@@ -2,11 +2,12 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use crate::mm::Resolved;
 use crate::sync::BootCell;
 
 /// Registers saved on exception entry. Layout shared with `vectors.s`.
 #[repr(C)]
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct TrapFrame {
     pub x: [u64; 31],
     pub elr: u64,
@@ -100,8 +101,18 @@ pub type SyncHandler = fn(&mut TrapFrame) -> bool;
 pub type IrqHandler = fn(&mut TrapFrame);
 /// An SVC from EL0: read arguments from the frame, write the result to `frame.x[0]`.
 pub type SyscallHandler = fn(&mut TrapFrame);
-/// Any other synchronous exception from EL0. Must not return to the faulting code.
-pub type UserFaultHandler = fn(&mut TrapFrame) -> !;
+/// Why [`UserFaultHandler`] is called.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserFault {
+    /// The exception the syndrome in the frame describes.
+    Exception,
+    /// A write the program may make needed a copy of a shared page, and there was no memory.
+    OutOfMemory,
+}
+
+/// Any other synchronous exception from EL0, except the copy-on-write faults that are resolved
+/// here. Must not return to the faulting code.
+pub type UserFaultHandler = fn(&mut TrapFrame, UserFault) -> !;
 /// Runs just before every return to EL0 (e.g. to act on a pending kill).
 pub type UserReturnHook = fn(&mut TrapFrame);
 
@@ -188,7 +199,11 @@ extern "C" fn kcore_exception_entry(kind: u64, frame: &mut TrapFrame) {
                 USER_FAULT_HANDLER.get(),
             ) {
                 (EC_SVC64, Some(syscall), _) => syscall(frame),
-                (_, _, Some(fault)) => fault(frame),
+                (_, _, Some(fault)) => match crate::user::resolve_write_fault(frame) {
+                    Resolved::Yes => {}
+                    Resolved::NotOurs => fault(frame, UserFault::Exception),
+                    Resolved::OutOfMemory => fault(frame, UserFault::OutOfMemory),
+                },
                 _ => fatal(kind, frame),
             }
             before_user_return(frame);

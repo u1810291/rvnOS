@@ -30,6 +30,7 @@ pub mod sys {
     pub const SPAWN: u64 = 17;
     pub const WAIT: u64 = 18;
     pub const EXEC: u64 = 19;
+    pub const FORK: u64 = 20;
     pub const PAN_PROBE: u64 = 0x100;
 
     pub const ENOENT: i64 = -2;
@@ -230,7 +231,8 @@ pub mod sys {
     }
 
     /// Starts the program at `path`; `args` is its arguments, each ended by a NUL. Returns the
-    /// pid or a negative error.
+    /// pid or a negative error: `E2BIG` for too many or too long arguments, `EINVAL` for a
+    /// block that does not end with a NUL.
     pub fn spawn(path: &str, args: &[u8]) -> i64 {
         spawn_raw(
             path.as_ptr() as u64,
@@ -259,6 +261,12 @@ pub mod sys {
     /// `exec` with arbitrary addresses and lengths.
     pub fn exec_raw(path: u64, len: u64, args: u64, args_len: u64) -> i64 {
         syscall4(EXEC, path, len, args, args_len)
+    }
+
+    /// Makes a copy of this process: 0 in the child, the child's pid in the parent, or a
+    /// negative error.
+    pub fn fork() -> i64 {
+        syscall(FORK, 0, 0, 0)
     }
 
     /// `wait`: any child.

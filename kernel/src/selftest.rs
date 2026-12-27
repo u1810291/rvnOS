@@ -111,6 +111,7 @@ pub fn run(fdt: &Fdt, info: Option<&BootInfo>, slow: bool) -> bool {
     error_tests(&mut r);
     map_shared_test(&mut r);
     alloc_failure_tests(&mut r);
+    try_arc_test(&mut r);
     smp_tests(&mut r);
     sched_tests(&mut r, slow);
     kstack_tests(&mut r);
@@ -347,6 +348,55 @@ fn alloc_failure_tests(r: &mut Results) {
         format_args!(
             "{allocations} allocations in read_input; each failed in turn gives ENOMEM and keeps the {EVENTS} queued events; \
              heap free {free_before} -> {free_after} of {size}; unexpected (nth, fired, result, queued): {wrong:?}"
+        ),
+    );
+}
+
+/// The counted pointer of user pages (`kcore::try_arc`): one drop of the value, by the last
+/// holder; mutable access only to a sole holder; no memory hands the value back.
+fn try_arc_test(r: &mut Results) {
+    use core::sync::atomic::AtomicUsize;
+    use kcore::try_arc::TryArc;
+
+    static DROPS: AtomicUsize = AtomicUsize::new(0);
+    struct Value(u64);
+    impl Drop for Value {
+        fn drop(&mut self) {
+            DROPS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let (free_before, _) = kcore::mm::heap_stats();
+    let mut steps = Vec::new();
+    if let Ok(mut first) = TryArc::try_new(Value(1)) {
+        steps.push(TryArc::get_mut(&mut first).is_some());
+        let mut second = first.clone();
+        steps.push(TryArc::get_mut(&mut first).is_none() && TryArc::get_mut(&mut second).is_none());
+        steps.push(second.0 == 1);
+        drop(first);
+        steps.push(DROPS.load(Ordering::Relaxed) == 0);
+        if let Some(value) = TryArc::get_mut(&mut second) {
+            value.0 = 2;
+        }
+        steps.push(second.0 == 2);
+        drop(second);
+        steps.push(DROPS.load(Ordering::Relaxed) == 1);
+    }
+
+    kcore::mm::inject_arm(1);
+    let refused = TryArc::try_new(Value(3));
+    let (_, fired) = kcore::mm::inject_disarm();
+    steps.push(fired && matches!(&refused, Err(value) if value.0 == 3));
+    drop(refused);
+    steps.push(DROPS.load(Ordering::Relaxed) == 2);
+    let after_drops = steps.iter().filter(|&&ok| ok).count();
+    drop(steps);
+    let (free_after, _) = kcore::mm::heap_stats();
+    r.check(
+        "try-arc",
+        after_drops == 8 && free_after == free_before,
+        format_args!(
+            "{after_drops} of 8 steps: clone, drop, get_mut and a refused allocation; heap free {free_before} -> {free_after}"
         ),
     );
 }

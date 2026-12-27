@@ -61,8 +61,16 @@ pub fn init() -> Result<(), &'static str> {
     let ctx = kcore::thread::adopt_current(boot).ok_or("boot CPU already has a thread")?;
     CONTEXTS.with(|c| c.insert(boot, ctx));
     NAMES.with(|n| n.insert(boot, "boot".into()));
-    spawn_inner(0, PRIO_IDLE, true, "idle0".into(), idle_main, 0, None)
-        .ok_or("cannot create idle thread")?;
+    spawn_inner(
+        0,
+        PRIO_IDLE,
+        true,
+        "idle0".into(),
+        idle_main,
+        0,
+        Memory::Kernel,
+    )
+    .ok_or("cannot create idle thread")?;
     Ok(())
 }
 
@@ -93,6 +101,16 @@ fn thread_main(tid: usize) -> ! {
     exit()
 }
 
+/// What a new thread runs on.
+enum Memory {
+    /// The kernel's: a kernel thread.
+    Kernel,
+    /// A user address space.
+    User(Arc<kcore::mm::AddressSpace>),
+    /// The address space of a forked process, with the caller's FP/SIMD registers.
+    Forked(Arc<kcore::mm::AddressSpace>),
+}
+
 fn spawn_inner(
     cpu: usize,
     priority: u8,
@@ -100,7 +118,7 @@ fn spawn_inner(
     name: Name,
     f: fn(usize),
     arg: usize,
-    aspace: Option<Arc<kcore::mm::AddressSpace>>,
+    memory: Memory,
 ) -> Option<Tid> {
     SCHED.with(|s| {
         let s = s.as_mut()?;
@@ -109,7 +127,11 @@ fn spawn_inner(
         let tid = s.next_tid();
         // Refused rather than fatal when the heap cannot hold one more thread's entry.
         s.reserve(cpu, priority).ok()?;
-        let ctx = kcore::thread::create(tid, thread_main, tid, aspace)?;
+        let ctx = match memory {
+            Memory::Kernel => kcore::thread::create(tid, thread_main, tid, None)?,
+            Memory::User(a) => kcore::thread::create(tid, thread_main, tid, Some(a))?,
+            Memory::Forked(a) => kcore::thread::create_forked(tid, thread_main, tid, a)?,
+        };
         let added = s.add(cpu, priority, idle, false).ok()?;
         if added != tid {
             return None;
@@ -144,10 +166,35 @@ pub fn spawn_with(
     arg: usize,
     aspace: Option<Arc<kcore::mm::AddressSpace>>,
 ) -> Option<Tid> {
+    let memory = aspace.map_or(Memory::Kernel, Memory::User);
+    spawn_on(cpu, priority, name.into(), f, arg, memory)
+}
+
+/// [`spawn_with`] for the thread of a forked process: it starts with the FP/SIMD registers and
+/// TPIDR_EL0 of the calling user thread.
+pub fn spawn_forked(
+    cpu: usize,
+    priority: u8,
+    name: Name,
+    f: fn(usize),
+    arg: usize,
+    aspace: Arc<kcore::mm::AddressSpace>,
+) -> Option<Tid> {
+    spawn_on(cpu, priority, name, f, arg, Memory::Forked(aspace))
+}
+
+fn spawn_on(
+    cpu: usize,
+    priority: u8,
+    name: Name,
+    f: fn(usize),
+    arg: usize,
+    memory: Memory,
+) -> Option<Tid> {
     if usize::from(priority) >= PRIORITIES - 1 || cpu >= MAX_CPUS {
         return None;
     }
-    let tid = spawn_inner(cpu, priority, false, name.into(), f, arg, aspace)?;
+    let tid = spawn_inner(cpu, priority, false, name, f, arg, memory)?;
     poke(cpu);
     preempt_now_if_needed(cpu);
     Some(tid)

@@ -75,7 +75,7 @@ fn errors() -> i64 {
     }
     // Arguments: too many, too long, not NUL-terminated.
     expect!(11, sys::spawn(path, &[0; 65]), sys::E2BIG);
-    expect!(12, sys::spawn(path, b"args\0unterminated"), sys::E2BIG);
+    expect!(12, sys::spawn(path, b"args\0unterminated"), sys::EINVAL);
     for too_long in [16 * 1024 + 1, u64::MAX] {
         expect!(13, sys::spawn_raw(at, len, UNMAPPED, too_long), sys::E2BIG);
     }

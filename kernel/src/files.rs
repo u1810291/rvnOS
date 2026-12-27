@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 use vfs::{Error, Kind, PATH_MAX, Whence};
 
 use crate::fs::File;
+use crate::memory;
 use crate::process::{self, sys};
 
 /// Most bytes of one `read` or `getdents` call.
@@ -35,8 +36,7 @@ pub(crate) fn errno(e: Error) -> i64 {
 
 /// A zeroed heap buffer, or `ENOMEM`.
 pub(crate) fn buffer(len: usize) -> Result<Vec<u8>, i64> {
-    let mut b = Vec::new();
-    b.try_reserve_exact(len).map_err(|_| sys::ENOMEM)?;
+    let mut b = memory::large_buffer(len).ok_or(sys::ENOMEM)?;
     b.resize(len, 0);
     Ok(b)
 }
@@ -160,8 +160,7 @@ fn try_getdents(fd: u64, buf: u64, len: u64) -> Result<i64, i64> {
     }
     // One chunk at most: returning fewer entries than would fit is allowed.
     let limit = len.min(CALL_MAX).min(CHUNK as u64) as usize;
-    let mut records = Vec::new();
-    records.try_reserve_exact(limit).map_err(|_| sys::ENOMEM)?;
+    let mut records = memory::large_buffer(limit).ok_or(sys::ENOMEM)?;
     // The offset walks ahead while the lock is held and goes back if nothing is delivered.
     let start = open.offset();
     let failure = loop {

@@ -119,7 +119,7 @@ fn errors(r: &mut Results, cpu: usize) {
 }
 
 /// Heap bytes and frames free, and ASIDs free, once the last process is gone.
-fn resources() -> Result<(i64, i64, usize), String> {
+pub(super) fn resources() -> Result<(i64, i64, usize), String> {
     let (heap, frames) = free()?;
     let asids = spaces().len();
     Ok((heap, frames, asids))

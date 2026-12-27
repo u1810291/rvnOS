@@ -162,6 +162,31 @@ pub fn create(
     }))
 }
 
+/// [`create`] for the thread of a forked process: its FP/SIMD registers, FPSR, FPCR and
+/// TPIDR_EL0 are those the calling user thread has now. `None` also if the caller is a kernel
+/// thread.
+pub fn create_forked(
+    id: usize,
+    entry: fn(usize) -> !,
+    arg: usize,
+    aspace: Arc<AddressSpace>,
+) -> Option<Arc<Thread>> {
+    let thread = create(id, entry, arg, Some(aspace))?;
+    // Masked: the registers are the calling thread's throughout, and no switch comes between.
+    crate::irq::without_interrupts(|| {
+        // Only a user thread's registers are its own.
+        current()?.fp.as_ref()?;
+        // SAFETY: the new thread's block, which nothing else can reach before it is returned.
+        let state = unsafe { &mut **thread.fp.as_ref()?.get() };
+        // SAFETY: a valid, aligned state block of the layout `fp.s` expects. The kernel is
+        // soft-float, so the registers still hold what the calling program left in them.
+        unsafe { kcore_fp_save(state) };
+        state.tpidr = read_sysreg!("tpidr_el0");
+        Some(())
+    })?;
+    Some(thread)
+}
+
 pub fn current() -> Option<Arc<Thread>> {
     CURRENT[crate::cpu::id()].with(|c| c.clone())
 }

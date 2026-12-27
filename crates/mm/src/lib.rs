@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bitmap;
+pub mod fault;
 pub mod heap;
 pub mod paging;
 pub mod plan;
