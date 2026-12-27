@@ -229,15 +229,23 @@ impl Device {
 
     /// Installs the interrupt handler.
     pub fn register_irq(&self, handler: fn()) -> Result<(), DeviceError> {
+        self.register_handler(crate::interrupts::leak(handler))
+    }
+
+    /// Installs a handler that carries its own state (the device it serves).
+    pub fn register_handler(
+        &self,
+        handler: &'static dyn crate::interrupts::IrqHandler,
+    ) -> Result<(), DeviceError> {
         match &self.irq {
-            Irq::Node(node) => crate::interrupts::register_irq(*node, 0, handler)
+            Irq::Node(node) => crate::interrupts::register_irq_with(*node, 0, handler)
                 .map(|_| ())
                 .map_err(|e| match e {
                     ProbeError::Failed(why) => DeviceError::IrqSetup(why),
                     _ => DeviceError::IrqSetup("interrupt registration failed"),
                 }),
             Irq::Routed { parent, spec } => {
-                crate::interrupts::register_exclusive(*parent, spec.cells(), handler)?;
+                crate::interrupts::register_exclusive_with(*parent, spec.cells(), handler)?;
                 Ok(())
             }
         }
