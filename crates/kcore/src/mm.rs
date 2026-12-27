@@ -17,6 +17,7 @@
 use core::alloc::{GlobalAlloc, Layout};
 use core::arch::asm;
 use core::ptr;
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use mm::PAGE_SIZE;
 use mm::bitmap::{self, BitmapAllocator};
@@ -480,12 +481,55 @@ pub fn heap_stats() -> (u64, u64) {
     HEAP.with(|h| h.as_ref().map_or((0, 0), |h| (h.free_bytes(), h.size())))
 }
 
+/// Allocation-failure injection (test only, `docs/kernel/ALLOC-FAILURE.md`): the `N`th heap
+/// allocation made by the arming CPU after [`inject_arm`] returns null, as if the heap were
+/// exhausted. 0 = off. One relaxed load per allocation when off.
+static INJECT_AT: AtomicU64 = AtomicU64::new(0);
+/// Heap allocations the arming CPU has made since [`inject_arm`].
+static INJECT_COUNT: AtomicU64 = AtomicU64::new(0);
+static INJECT_CPU: AtomicUsize = AtomicUsize::new(0);
+static INJECT_FIRED: AtomicBool = AtomicBool::new(false);
+
+fn inject_hit(fail_at: u64) -> bool {
+    // Other CPUs' allocations are not counted: the sweep must be deterministic.
+    if crate::cpu::id() != INJECT_CPU.load(Ordering::Relaxed) {
+        return false;
+    }
+    if INJECT_COUNT.fetch_add(1, Ordering::Relaxed) + 1 != fail_at {
+        return false;
+    }
+    INJECT_FIRED.store(true, Ordering::Relaxed);
+    true
+}
+
+/// Starts counting this CPU's heap allocations and makes the `nth` (1-based) fail, once.
+/// `u64::MAX` only counts. Pair with [`inject_disarm`].
+pub fn inject_arm(nth: u64) {
+    INJECT_CPU.store(crate::cpu::id(), Ordering::Relaxed);
+    INJECT_COUNT.store(0, Ordering::Relaxed);
+    INJECT_FIRED.store(false, Ordering::Relaxed);
+    INJECT_AT.store(nth, Ordering::Release);
+}
+
+/// Stops injecting; returns the allocations counted and whether the injected failure happened.
+pub fn inject_disarm() -> (u64, bool) {
+    INJECT_AT.store(0, Ordering::Release);
+    (
+        INJECT_COUNT.load(Ordering::Relaxed),
+        INJECT_FIRED.load(Ordering::Relaxed),
+    )
+}
+
 struct KernelAllocator;
 
 // SAFETY: `Heap` returns disjoint, in-bounds, suitably aligned ranges of mapped RW memory
 // that nothing else owns, and frees only what it handed out (it rejects anything else).
 unsafe impl GlobalAlloc for KernelAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let fail_at = INJECT_AT.load(Ordering::Relaxed);
+        if fail_at != 0 && inject_hit(fail_at) {
+            return ptr::null_mut();
+        }
         HEAP.with(|h| {
             h.as_mut()
                 .and_then(|h| h.alloc(layout.size(), layout.align()))
