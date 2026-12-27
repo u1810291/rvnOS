@@ -17,6 +17,11 @@ const BENCH_SURVIVOR: u64 = 19;
 /// `FAULT_UNMAPPED` of user/init: loads from an unmapped address, so the kernel kills it.
 const FAULT_UNMAPPED: u64 = 1;
 
+/// Rounds of the scenarios that only this kernel runs (no Linux counterpart does the same work).
+const REBIND_OPS: u64 = 32;
+const DISPLAY_SMALL_OPS: u64 = 256;
+const DISPLAY_FULL_OPS: u64 = 16;
+
 /// Upper bound for one scenario, in ms: TCG on a shared runner is slow, a hang is not.
 const LIMIT_MS: u64 = 120_000;
 
@@ -151,6 +156,45 @@ fn block_scenarios() -> bool {
     ok
 }
 
+/// Removing the disk's driver and binding it again (D2.7). Runs after the other block scenarios,
+/// which then see the disk as it was bound at boot.
+fn rebind_scenario() -> bool {
+    use benchcore::blk;
+    if crate::block::capacity().is_none() {
+        return true; // block_scenarios has said so
+    }
+    let (ns, mut ok) = time_ops(REBIND_OPS, |_| {
+        crate::block::unbind().is_ok() && crate::block::rebind().is_ok()
+    });
+    // The disk must still work: its first sector, as made by tools/make-test-disk.py.
+    let mut sector = [0u8; blk::SECTOR];
+    ok &= crate::block::read(0, &mut sector).is_ok()
+        && (0..blk::SECTOR).all(|j| sector[j] == blk::disk_byte(0, j));
+    emit("blk_rebind", ns, REBIND_OPS, 0);
+    ok
+}
+
+/// Filling a rectangle and showing it: 8x8 pixels (the cost of a flush) and the whole screen
+/// (mostly pixels). Skipped, with a line saying so, when the machine has no display.
+fn display_scenarios() -> bool {
+    use crate::display::{Rect, fill, pixel, size};
+    let Some((w, h)) = size() else {
+        kprintln!("bench: no display, display scenarios skipped");
+        return true;
+    };
+    let mut ok = true;
+    for (name, rect, n) in [
+        ("display_small", Rect::new(0, 0, 8, 8), DISPLAY_SMALL_OPS),
+        ("display_full", Rect::new(0, 0, w, h), DISPLAY_FULL_OPS),
+    ] {
+        let (ns, good) = time_ops(n, |i| fill(rect, i as u32 + 1).is_ok());
+        // The last colour is in the framebuffer.
+        ok &= good && pixel(0, 0) == Some(n as u32);
+        emit(name, ns, n, u64::from(w) << 32 | u64::from(h));
+    }
+    ok
+}
+
 pub fn run() {
     kprintln!("bench: start");
     // The scenarios run on CPU 0 so that the two yielding processes share one CPU, as the
@@ -173,11 +217,14 @@ pub fn run() {
 
     let processes = process_scenarios();
     let blocks = block_scenarios();
+    // Last, so that they cannot disturb the scenarios compared with Linux.
+    let devices = rebind_scenario() & display_scenarios();
 
     let ok = solo == Some(Status::Exited(0))
         && yielded == (Some(Status::Exited(0)), Some(Status::Exited(0)))
         && processes
-        && blocks;
+        && blocks
+        && devices;
     kprintln!("bench: {}", if ok { "done" } else { "FAILED" });
 }
 
