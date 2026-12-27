@@ -1616,7 +1616,9 @@ fn block_tests(r: &mut Results, capacity: u64) {
     let partial = block::read(0, &mut back[..100]);
     r.check(
         "virtio-blk-refusals",
-        beyond.is_err() && partial.is_err(),
+        // Typed, not just failing: the driver refuses the range, the service refuses the length.
+        matches!(beyond, Err(block::BlockError::Driver(_)))
+            && partial == Err(block::BlockError::NotWholeSectors),
         format_args!("read past the end -> {beyond:?}; partial sector -> {partial:?}"),
     );
 }
