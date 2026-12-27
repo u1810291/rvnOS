@@ -83,6 +83,49 @@ unverified and not implemented:
 - Real performance claims need the same scenarios on the phone (stock kernel against this
   kernel, same cores and clock). That is not possible until the kernel boots there.
 
+## Comparing two versions of this kernel
+
+`scripts/bench-versions.sh [--runs N] [--hvf] BASE NEW` answers "did this change make it slower?". It
+builds both git revisions (committed code only) in a temporary worktree, boots them alternately on the
+same machine as above, and writes `target/bench-versions/report.md`.
+
+Three scenarios run on this kernel only and are shown only here, because Linux would do different work:
+
+| Scenario | What it measures |
+|---|---|
+| `blk_rebind` | removing the virtio-blk driver and binding it again, 32 times |
+| `display_small` | filling and showing 8x8 pixels: the cost of a flush |
+| `display_full` | filling and showing the whole screen (1280x800 in QEMU): mostly pixels |
+
+The last column: "clear" means that no samples overlap, "likely" that the middle halves do not, "within
+noise" that they do. With many rows, a "likely" can appear by chance. Before believing a small change,
+compare a version with itself, or with a commit that does not touch the code in question.
+
+Key presses are not measured: the time would include QEMU delivering the key.
+
+### D2.7 (removable virtio drivers), 2026-12-27
+
+`main` at `b965e68` against `feat/d2-virtio-driver` at `3ea91de`, 20 boots each, on the development Mac
+(M1, in normal use). The control compares `3ea91de` with the same drivers plus the new scenarios.
+
+| Scenario | Unit | HVF before | HVF after | Change | Control | TCG change | TCG control |
+|---|---|---:|---:|---:|---:|---:|---:|
+| virtio-blk read, 4 KiB | us | 167.5 | 167.1 | -0.2% | -0.2% | +0.8% | -0.9% |
+| virtio-blk read, 1 MiB | us | 1,167.0 | 1,156.0 | -0.9% | -0.6% | -5.5% (likely) | -2.0% |
+| virtio-blk write, 4 KiB | us | 59.2 | 60.0 | +1.4% | +2.2% | +0.2% | -0.0% |
+| virtio-blk flush | us | 374.3 | 373.5 | -0.2% | +1.1% | +3.8% | +0.1% |
+| context switch | ns | 462.6 | 464.0 | +0.3% | -1.9% | -1.4% | -1.2% |
+| null system call | ns | 91.8 | 92.1 | +0.4% (likely) | -0.1% | -7.3% | -6.2% |
+| boot to first user program | ms | 25.0 | 25.0 | +0.2% | -1.1% | +4.0% (likely) | -0.8% |
+
+- **No slowdown was found in disk requests.** Their changes are within the noise or are improvements.
+- **Boot under TCG is about 3 ms slower** (84.7 to 88.0 ms). On the Mac's own cores it is unchanged.
+  The cause is not measured.
+- The other rows (compute, sleep, clock, process start and fault) are within the noise on both.
+
+First values of the new scenarios (medians, HVF / TCG): `blk_rebind` 1,345 / 2,213 us, `display_small`
+65 / 83 us, `display_full` 537 / 2,285 us. There is no earlier version to compare them with.
+
 ## Sleep sweep (TMR-001)
 
 Why: the v1 benchmark `sleep_10ms` reported 19.7 ms for a 10 ms sleep (ratio 1.87 against

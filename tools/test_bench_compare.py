@@ -91,6 +91,45 @@ class BenchCompare(unittest.TestCase):
         self.assertEqual(bc.spread([], [1]), "n/a")
         self.assertEqual(bc.span([1000, 3000], 1000), "1.0-3.0")
 
+    def versions(self, base, new):
+        with tempfile.TemporaryDirectory() as d:
+            paths = {"base": [], "new": []}
+            for tag, texts in (("base", base), ("new", new)):
+                for i, text in enumerate(texts):
+                    paths[tag].append(os.path.join(d, f"{tag}-{i}.log"))
+                    with open(paths[tag][-1], "w") as f:
+                        f.write(text)
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                code = bc.main(["--base", *paths["base"], "--new", *paths["new"]])
+            return code, out.getvalue(), err.getvalue()
+
+    def test_versions_show_the_change_and_own_scenarios(self):
+        slower = OURS.replace("total_ns=2000000", "total_ns=2200000")
+        rebind = "BENCH blk_rebind total_ns=64000 iters=32 check=0\n"
+        code, out, _ = self.versions([OURS] * 10, [slower + rebind] * 10)
+        self.assertEqual(code, 0)
+        self.assertIn("| ns/call | 2,000.0 | 2,200.0 | +10.0% | 10/10 |", out)
+        # The base version lacks the scenario: shown, not an error.
+        self.assertIn("| us/cycle | n/a | 2.0 | n/a | 0/10 |", out)
+
+    def test_versions_that_did_different_work_fail(self):
+        code, out, err = self.versions([OURS], [OURS.replace("check=ab", "check=cd")])
+        self.assertEqual(code, 1)
+        self.assertIn("CHECKSUM MISMATCH", out)
+        self.assertIn("compute_int", err)
+
+    def test_verdict(self):
+        self.assertEqual(bc.verdict([1, 2], [5, 6]), "few runs (<10)")
+        self.assertEqual(bc.verdict(list(range(10)), list(range(20, 30))), "clear")
+        # One outlier makes the ranges overlap, but not the middle halves.
+        self.assertEqual(bc.verdict([1] * 9 + [50], [10] * 10), "likely")
+        self.assertEqual(bc.verdict(list(range(10)), list(range(1, 11))), "within noise")
+
+    def test_own_scenarios_stay_out_of_the_linux_table(self):
+        _, out, _ = run(OURS + "BENCH blk_rebind total_ns=1 iters=1 check=0\n", LINUX % "ab")
+        self.assertNotIn("bind it again", out)
+
     def test_missing_system_prints_na(self):
         code, out, _ = run(OURS, "no benchmark lines\n")
         self.assertEqual(code, 1)  # the compute checksum is absent on one side

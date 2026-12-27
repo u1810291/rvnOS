@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
-"""Compares the BENCH lines of this kernel's console logs with those of a Linux guest.
+"""Compares the BENCH lines of this kernel's console logs with those of a Linux guest, or of two
+versions of this kernel.
 
 usage: bench-compare.py --ours LOG [LOG...] --linux LOG [LOG...]
+       bench-compare.py --base LOG [LOG...] --new LOG [LOG...]
 
 Each log is one boot. A scenario's value is the median over every line of that name in all of
 that system's logs (the context-switch scenario prints two lines per boot). Lines look like
 `BENCH <name> total_ns=<n> iters=<n> check=<hex>` (crates/benchcore). Linux has no such line
 for its boot time, so it is read from the kernel log's `[ <seconds> ] Run /init as init
 process` line; this kernel's `boot_to_first_user` is the counterpart.
+
+With --base and --new both sides are this kernel, and the scenarios that only it runs are shown
+too. The change column is new / base - 1; a scenario one version lacks is n/a.
 
 Prints a Markdown table. The ratio column is ours / Linux (below 1.00 = this kernel took
 less time). Exits 1 if a compute scenario's checksum differs between the two systems, since
@@ -39,6 +44,12 @@ SCENARIOS = [
     ("blk_write_4k", "virtio-blk write, 4 KiB", 1000, "us/write", True),
     ("blk_flush", "virtio-blk flush after 256 writes", 1000, "us", True),
     ("boot", "boot to first user program", 1_000_000, "ms", False),
+]
+# Run by this kernel only: shown when two of its versions are compared, not against Linux.
+OURS_ONLY = [
+    ("blk_rebind", "remove the virtio-blk driver and bind it again", 1000, "us/cycle", True),
+    ("display_small", "fill and show 8x8 pixels", 1000, "us/fill", True),
+    ("display_full", "fill and show the whole screen", 1000, "us/fill", True),
 ]
 # Scenarios whose output must be identical on both systems (compute results, the data read or
 # written, the number of faults seen): otherwise the two did different work.
@@ -100,13 +111,61 @@ def spread(a, b):
     return "clear" if max(a) < min(b) or max(b) < min(a) else "overlap"
 
 
+def split(argv, first, second):
+    """The logs after each of two options, in either order."""
+    i, j = argv.index(first), argv.index(second)
+    return (argv[i + 1 : j] if i < j else argv[i + 1 :]), (argv[j + 1 : i] if j < i else argv[j + 1 :])
+
+
+def quartiles(xs, div):
+    """The middle half of a version's samples, in the table's unit."""
+    if len(xs) < 2:
+        return "n/a"
+    q = statistics.quantiles(xs, n=4, method="inclusive")
+    return f"{q[0] / div:,.1f}-{q[2] / div:,.1f}"
+
+
+def verdict(a, b):
+    """Whether two versions differ: by all samples, by the middle halves, or not visibly."""
+    if spread(a, b) != "overlap":
+        return spread(a, b)
+    qa = statistics.quantiles(a, n=4, method="inclusive")
+    qb = statistics.quantiles(b, n=4, method="inclusive")
+    return "likely" if qa[2] < qb[0] or qb[2] < qa[0] else "within noise"
+
+
+def versions(base_paths, new_paths):
+    base, base_chk = collect(base_paths, linux=False)
+    new, new_chk = collect(new_paths, linux=False)
+    bad = []
+    print("| Scenario | Unit | Base | New | Change | Samples | Base middle half | New middle half | Difference |")
+    print("|---|---|---:|---:|---:|---:|---:|---:|---|")
+    for name, label, div, unit, _ in SCENARIOS + OURS_ONLY:
+        a, b = base.get(name, []), new.get(name, [])
+        fa = f"{statistics.median(a) / div:,.1f}" if a else "n/a"
+        fb = f"{statistics.median(b) / div:,.1f}" if b else "n/a"
+        change = f"{(statistics.median(b) / statistics.median(a) - 1) * 100:+.1f}%" if a and b else "n/a"
+        note = ""
+        if a and b and base_chk.get(name) != new_chk.get(name):
+            note = " (CHECKSUM MISMATCH)"
+            bad.append(name)
+        print(
+            f"| {label}{note} | {unit} | {fa} | {fb} | {change} | {len(a)}/{len(b)} |"
+            f" {quartiles(a, div)} | {quartiles(b, div)} | {verdict(a, b)} |"
+        )
+    if bad:
+        print(f"\nChecksum mismatch in {', '.join(bad)}: the versions did different work.", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv):
+    if "--base" in argv and "--new" in argv:
+        return versions(*split(argv, "--base", "--new"))
     if "--ours" not in argv or "--linux" not in argv:
         print(__doc__, file=sys.stderr)
         return 2
-    i, j = argv.index("--ours"), argv.index("--linux")
-    ours_paths = argv[i + 1 : j] if i < j else argv[i + 1 :]
-    linux_paths = argv[j + 1 : i] if j < i else argv[j + 1 :]
+    ours_paths, linux_paths = split(argv, "--ours", "--linux")
     ours, ours_chk = collect(ours_paths, linux=False)
     linux, linux_chk = collect(linux_paths, linux=True)
 
