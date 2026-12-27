@@ -29,7 +29,79 @@ pub mod iters {
     pub const SIEVE: u64 = 200;
     /// Sleeps of `SLEEP_MS`.
     pub const SLEEP: u64 = 5;
+    /// Raw clock reads (a system call on both sides, not the Linux vDSO).
+    pub const CLOCK: u64 = 200_000;
+    /// Start a trivial process and wait for it.
+    pub const PROC: u64 = 100;
+    /// Start a process that faults, and reap it.
+    pub const PROC_FAULT: u64 = 100;
+    /// Integer hash rounds the survivor of the isolation scenario computes.
+    pub const ISOLATION_ROUNDS: u64 = 20_000_000;
+    /// Faulting processes started (one after the other) while the survivor computes.
+    pub const ISOLATION_FAULTERS: u64 = 20;
+    /// 4 KiB reads and writes.
+    pub const BLK_4K_OPS: u64 = 256;
+    /// 1 MiB reads, back to back from the start of the disk.
+    pub const BLK_1M_OPS: u64 = 16;
 }
+
+/// The block-device scenarios (virtio-blk): the same requests on both systems, on a disk made
+/// by `tools/make-test-disk.py` with `blk::DISK_SECTORS` sectors, where byte `j` of sector `i`
+/// is `disk_byte(i, j)`. Reads touch the first 16 MiB; writes go to the 1 MiB after it.
+pub mod blk {
+    pub const SECTOR: usize = 512;
+    /// Bytes per small request.
+    pub const OP_BYTES: usize = 4096;
+    /// Bytes per large request (one MiB).
+    pub const MIB_BYTES: usize = 1 << 20;
+    /// Sectors per MiB.
+    pub const MIB_SECTORS: u64 = (MIB_BYTES / SECTOR) as u64;
+    /// Sectors a read may touch (16 MiB).
+    pub const READ_SECTORS: u64 = 32 * MIB_SECTORS;
+    /// First sector the write scenario owns; it writes `BLK_4K_OPS` requests from here.
+    pub const WRITE_START: u64 = READ_SECTORS;
+    /// Size of the test disk: the read region plus 2 MiB for the writes.
+    pub const DISK_SECTORS: u64 = READ_SECTORS + 4 * MIB_SECTORS;
+
+    /// Byte `j` of sector `i` of the test disk (the formula of `tools/make-test-disk.py`).
+    pub const fn disk_byte(sector: u64, j: usize) -> u8 {
+        (sector.wrapping_mul(7).wrapping_add(j as u64) & 0xff) as u8
+    }
+
+    /// First sector of the `i`th small read: 4 KiB aligned, spread over the read region.
+    pub const fn read_sector(i: u64) -> u64 {
+        8 * ((i * 311) % (READ_SECTORS / 8))
+    }
+
+    /// First sector of the `i`th small write.
+    pub const fn write_sector(i: u64) -> u64 {
+        WRITE_START + 8 * i
+    }
+
+    /// The data of the `op`th small write.
+    pub fn fill_write_pattern(buf: &mut [u8], op: u64) {
+        for (j, b) in buf.iter_mut().enumerate() {
+            *b = (op
+                .wrapping_mul(13)
+                .wrapping_add(j as u64 * 3)
+                .wrapping_add(5)
+                & 0xff) as u8;
+        }
+    }
+}
+
+/// Folds `bytes` into a running 64-bit checksum (FNV-1a), so two systems that read the same
+/// data print the same value.
+pub fn fold(mut check: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        check ^= u64::from(b);
+        check = check.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    check
+}
+
+/// The starting value of [`fold`].
+pub const FOLD_START: u64 = 0xcbf2_9ce4_8422_2325;
 
 /// Length of each sleep in the sleep scenario.
 pub const SLEEP_MS: u64 = 10;
@@ -190,6 +262,53 @@ mod tests {
         assert_eq!(int_hash(1000), int_hash(1000));
         assert_ne!(int_hash(1000), int_hash(1001));
         assert_ne!(int_hash(0), 0);
+    }
+
+    #[test]
+    fn fold_is_order_sensitive_and_matches_fnv1a() {
+        // FNV-1a 64 of "a" (published test vector).
+        assert_eq!(fold(FOLD_START, b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_ne!(fold(FOLD_START, b"ab"), fold(FOLD_START, b"ba"));
+        assert_eq!(fold(fold(FOLD_START, b"a"), b"b"), fold(FOLD_START, b"ab"));
+    }
+
+    #[test]
+    fn disk_formula_matches_the_disk_tool() {
+        // tools/make-test-disk.py: byte j of sector i is (i * 7 + j) & 255.
+        assert_eq!(blk::disk_byte(0, 0), 0);
+        assert_eq!(blk::disk_byte(1, 0), 7);
+        assert_eq!(blk::disk_byte(1, 300), ((7 + 300) & 255) as u8);
+        assert_eq!(blk::disk_byte(100, 5), ((700 + 5) & 255) as u8);
+    }
+
+    #[test]
+    fn block_requests_stay_inside_their_regions() {
+        for i in 0..iters::BLK_4K_OPS {
+            let r = blk::read_sector(i);
+            assert_eq!(r % 8, 0);
+            assert!(r + 8 <= blk::READ_SECTORS);
+            let w = blk::write_sector(i);
+            assert!(w >= blk::WRITE_START && w + 8 <= blk::DISK_SECTORS);
+        }
+        assert!(iters::BLK_1M_OPS * blk::MIB_SECTORS <= blk::READ_SECTORS);
+        // The write requests do not overlap each other.
+        assert_eq!(
+            blk::write_sector(iters::BLK_4K_OPS - 1) + 8,
+            blk::WRITE_START + iters::BLK_4K_OPS * 8
+        );
+    }
+
+    #[test]
+    fn write_pattern_differs_per_op_and_from_the_disk() {
+        let (mut a, mut b) = ([0u8; 64], [0u8; 64]);
+        blk::fill_write_pattern(&mut a, 0);
+        blk::fill_write_pattern(&mut b, 1);
+        assert_ne!(a, b);
+        assert!(
+            a.iter()
+                .enumerate()
+                .any(|(j, &x)| x != blk::disk_byte(0, j))
+        );
     }
 
     #[test]

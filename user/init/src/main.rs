@@ -48,6 +48,12 @@ pub const SYS_SWEEP: u64 = 16;
 /// SCH-001 (docs/kernel/TEST-PLAN.md): spins re-verifying every register it can hold, with no
 /// system call, until killed; exits 1 if any register ever changed under preemption.
 pub const REGS_SPIN: u64 = 17;
+/// Does nothing and exits 0: the process the process-start benchmark starts and reaps.
+pub const BENCH_NOOP: u64 = 18;
+/// The survivor of the isolation benchmark: computes `ISOLATION_ROUNDS` integer-hash rounds
+/// while the kernel starts and kills faulting processes beside it, then prints one `BENCH
+/// isolation` line whose checksum must match the one from the Linux side.
+pub const BENCH_SURVIVOR: u64 = 19;
 /// Colour of the marker pixel at (3, 2) that `FB_HOLD` draws, checked by the kernel self-test.
 pub const FB_MARKER: u32 = 0x0012_3456;
 
@@ -147,6 +153,8 @@ fn main(mode: u64, aux: u64) -> i64 {
         BENCH_SOLO => bench_solo(),
         BENCH_YIELD => bench_yield(),
         BENCH_SLEEP => bench_sleep(aux),
+        BENCH_NOOP => 0,
+        BENCH_SURVIVOR => bench_survivor(),
         SYS_SWEEP => sys_sweep(pid),
         REGS_SPIN => regs_spin(pid),
         PAN => {
@@ -328,6 +336,13 @@ fn bench_solo() -> i64 {
         0
     });
     report("syscall_null", ns, iters::SYSCALL, 0);
+    let (ns, _) = timed(|| {
+        for _ in 0..iters::CLOCK {
+            core::hint::black_box(sys::clock_ticks());
+        }
+        0
+    });
+    report("syscall_clock", ns, iters::CLOCK, 0);
     let (ns, check) = timed(|| benchcore::int_hash(iters::INT_HASH));
     report("compute_int", ns, iters::INT_HASH, check);
     let (ns, check) = timed(|| benchcore::matmul(iters::MATMUL));
@@ -341,6 +356,12 @@ fn bench_solo() -> i64 {
         0
     });
     report("sleep_10ms", ns, iters::SLEEP, 0);
+    0
+}
+
+fn bench_survivor() -> i64 {
+    let (ns, check) = timed(|| benchcore::int_hash(benchcore::iters::ISOLATION_ROUNDS));
+    report("isolation", ns, 1, check);
     0
 }
 

@@ -62,6 +62,35 @@ class BenchCompare(unittest.TestCase):
         self.assertIn("CHECKSUM MISMATCH", out)
         self.assertIn("compute_int", err)
 
+    def test_new_rows_are_compared_and_checked(self):
+        ours = OURS + (
+            "BENCH blk_read_4k total_ns=2560000 iters=256 check=aa\n"
+            "BENCH proc_fault_reap total_ns=100000000 iters=100 check=64\n"
+        )
+        linux = LINUX % "ab" + (
+            "BENCH blk_read_4k total_ns=5120000 iters=256 check=%s\n"
+            "BENCH proc_fault_reap total_ns=200000000 iters=100 check=64\n"
+        )
+        code, out, _ = run(ours, linux % "aa")
+        self.assertEqual(code, 0)
+        self.assertIn("| us/read | 10.0 | 20.0 | 0.50 | 1/1 |", out)
+        self.assertIn("| us/process | 1,000.0 | 2,000.0 | 0.50 | 1/1 |", out)
+        # Different data read on the two systems: the numbers say nothing.
+        code, out, err = run(ours, linux % "bb")
+        self.assertEqual(code, 1)
+        self.assertIn("blk_read_4k", err)
+        # A different number of faults seen is also different work.
+        code, _, err = run(ours, (linux % "aa").replace("check=64", "check=63"))
+        self.assertEqual(code, 1)
+        self.assertIn("proc_fault_reap", err)
+
+    def test_spread_needs_enough_runs_and_separation(self):
+        self.assertEqual(bc.spread([1, 2], [5, 6]), "few runs (<10)")
+        self.assertEqual(bc.spread(list(range(10)), list(range(20, 30))), "clear")
+        self.assertEqual(bc.spread(list(range(10)), list(range(5, 15))), "overlap")
+        self.assertEqual(bc.spread([], [1]), "n/a")
+        self.assertEqual(bc.span([1000, 3000], 1000), "1.0-3.0")
+
     def test_missing_system_prints_na(self):
         code, out, _ = run(OURS, "no benchmark lines\n")
         self.assertEqual(code, 1)  # the compute checksum is absent on one side
