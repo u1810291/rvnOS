@@ -1,0 +1,59 @@
+# Driver framework and Linux-parity plan
+
+Status key: done, in progress, planned. Each step is one branch from `main`, with host tests,
+`cargo kclippy` and `scripts/test-qemu.sh` before commit. Nothing is pushed without approval.
+
+## D1: a documented driver contract and a template (in progress)
+
+- `DRIVER-GUIDE.md`: the rules, the two-piece structure, a step-by-step recipe, a checklist.
+- `crates/drivers/template`: a worked example (a made-up countdown timer) with host tests,
+  including a device-behaviour model (write-1-to-clear) in the mock.
+- `crates/drivers/template/tests/conventions.rs`: for every crate under `crates/drivers/`,
+  checks `#![forbid(unsafe_code)]`, workspace lints, no `kcore` dependency, at least one
+  test, and workspace membership. Runs in `cargo test` (CI host job).
+- Acceptance: all host tests pass; breaking a rule in any driver fails the check (verified
+  by removing `forbid(unsafe_code)` from `pl031` and seeing the test fail).
+- Does not change kernel behaviour, so no QEMU change is expected.
+
+## D2: kernel-side driver API (planned)
+
+- A `Driver` trait with per-instance state, `probe`, `remove`/`shutdown`, and an interrupt
+  handler that receives its instance (replaces `fn()` plus statics).
+- Device classes behind traits: block, character, network, input, display. Existing virtio
+  drivers move onto them.
+- Consumer APIs a Pixel driver needs: clock, reset, power domain, regulator, GPIO, pinctrl.
+  Each needs its own investigation of the device tree bindings first (not yet read).
+- Acceptance: the existing QEMU suite passes unchanged; a second device instance binds.
+
+## F1: VFS and a read-only filesystem (planned)
+
+Paths, files and directories over the virtio block disk. Needs D2's block class.
+
+## F2: `exec` and `fork` (planned)
+
+Load programs from the filesystem instead of the image. Then `fork`.
+
+## F3: threads, futexes, pipes, signals (planned)
+
+## F4: users, UIDs, permissions (planned; only useful once files exist)
+
+## F5: networking (planned)
+
+A virtio-net driver on the network class, then a TCP/IP stack. Prefer an existing `no_std`
+stack to writing one. Largest piece; last.
+
+## F6: Pixel hardware drivers (blocked)
+
+UFS, display and others. Blocked on the phone to wipe, a 1.8 V UART adapter and the R9
+licence decision.
+
+## Not planned
+
+Loadable modules (see INVESTIGATION.md), matching Linux's full syscall surface, and Linux
+driver compatibility.
+
+## Known performance debt (separate from this plan)
+
+The bisect of 2026-12-27 found the context switch about 24% slower than before F1 (25.3 to
+31.5 µs) with F1, F2 and F3 the visible steps. Nothing in D1 touches that path. Fixing it is a
+separate task.
