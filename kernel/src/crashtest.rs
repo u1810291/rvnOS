@@ -2,14 +2,14 @@
 //! docs/kernel/FATAL-FAULTS.md). Each kind ends in the fatal-fault path and, with `poweroff`
 //! on the command line, in a power-off the test harness can read. Never part of normal use.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use kcore::sync::SpinLock;
 
 use crate::sched;
 
 /// Raises the fault named by `kind` (`None` or `brk`: an unhandled breakpoint). Never returns.
-pub fn run(kind: Option<&str>) -> ! {
+pub fn run(kind: Option<&str>, soak_seconds: Option<&str>) -> ! {
     kprintln!("crashtest: {}", kind.unwrap_or("brk"));
     match kind {
         None | Some("brk") => kcore::cpu::unhandled_breakpoint(),
@@ -72,6 +72,8 @@ pub fn run(kind: Option<&str>) -> ! {
             deadlock_b_then_a();
             unreachable!("a deadlock cannot return")
         }
+        // Not a fault: load for the watchdog's false-positive soak (`soak=<seconds>`, default 60).
+        Some("soak") => soak(soak_seconds),
         Some(other) => panic!("crashtest: unknown kind \"{other}\""),
     }
     // The faulting instruction was not fatal (it must always be): make that visible.
@@ -113,4 +115,65 @@ fn deadlock_a_then_b() -> u64 {
 
 fn deadlock_b_then_a() {
     take_both(&LOCK_B, &LOCK_A);
+}
+
+static SOAK_STOP: AtomicBool = AtomicBool::new(false);
+static SOAK_ROUNDS: AtomicU64 = AtomicU64::new(0);
+static SOAK_LOCK: SpinLock = SpinLock::new();
+
+/// Busy-waits `us` microseconds on the counter.
+fn spin_us(us: u64) {
+    let counts = kcore::timer::frequency() / 1_000_000 * us;
+    let start = kcore::timer::counter();
+    while kcore::timer::counter().wrapping_sub(start) < counts {
+        core::hint::spin_loop();
+    }
+}
+
+/// One soak worker: a short critical section on a lock every CPU shares, a sleep, a stretch of
+/// non-yielding work the tick has to preempt, and now and then a line on the console.
+fn soak_worker(id: usize) {
+    let mut n = id;
+    while !SOAK_STOP.load(Ordering::Relaxed) {
+        SOAK_LOCK.with(|| spin_us(50));
+        sched::sleep_ms(1 + (n % 7) as u64);
+        spin_us(2_000);
+        n += 1;
+        if SOAK_ROUNDS
+            .fetch_add(1, Ordering::Relaxed)
+            .is_multiple_of(4000)
+        {
+            kprintln!(
+                "soak: round {} (worker {id})",
+                SOAK_ROUNDS.load(Ordering::Relaxed)
+            );
+        }
+    }
+}
+
+fn soak(seconds: Option<&str>) -> ! {
+    let seconds = seconds.and_then(|v| v.parse::<u64>().ok()).unwrap_or(60);
+    let cpus = crate::smp::cpus().len().max(1);
+    let mut started = 0;
+    for cpu in 0..cpus {
+        for w in 0..2 {
+            if sched::spawn(cpu, sched::PRIO_NORMAL, "soak", soak_worker, cpu * 2 + w).is_some() {
+                started += 1;
+            }
+        }
+    }
+    kprintln!("crashtest: soak for {seconds} s, {started} workers on {cpus} CPUs");
+    for _ in 0..seconds {
+        sched::sleep_ms(1000);
+    }
+    SOAK_STOP.store(true, Ordering::Relaxed);
+    sched::sleep_ms(200);
+    let (gaps, wait) = crate::watchdog::measured();
+    kprintln!(
+        "crashtest: soak done, {} rounds, watchdog limit {} ms, longest timer gap per CPU (us) {:?}, longest lock wait {wait} us",
+        SOAK_ROUNDS.load(Ordering::Relaxed),
+        crate::watchdog::limit_ms(),
+        &gaps[..cpus.min(gaps.len())]
+    );
+    crate::power::off()
 }

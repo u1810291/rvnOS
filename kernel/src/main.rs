@@ -165,7 +165,7 @@ fn boot(info: &'static BootInfo) -> ! {
         power::off();
     }
     if cmdline.has("crashtest") {
-        crashtest::run(cmdline.value("crashtest"));
+        crashtest::run(cmdline.value("crashtest"), cmdline.value("soak"));
     }
     if cmdline.has("poweroff") {
         power::off();
