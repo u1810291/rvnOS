@@ -57,8 +57,11 @@ that is intended already uses `wrapping_*` explicitly (for example the heap self
 
 A test hook, `kcore::mm::inject_arm(n)`, makes the Nth heap allocation of the arming CPU return null.
 `crashtest=allocfail allocfail=<N>` arms it around one process start-up (load an ELF, create the
-address space and thread, run to exit). That workload makes 19 or 20 heap allocations (the count
-varies by one between boots). Failing each of 1..19 in turn on the unmodified policy:
+address space and thread, run to exit). That workload makes 19 to 22 heap allocations: 19 or 20
+when this was written, 20 to 22 across boots once F2 to F4 were merged. The suite therefore takes N from
+a counting run and sweeps 1 to count+1; a run that finishes cleanly is accepted only if its own report
+says it made fewer than N allocations (so the failure could not have been injected). A hook that never
+fires reports at least N allocations and is still rejected. Failing each of 1..19 in turn on the unmodified policy:
 
 * all 19 ended in one `KERNEL PANIC` report with `memory allocation of N bytes failed` (raised from
   `library/alloc/src/alloc.rs`, Rust's default handler on this target, which calls our panic handler),

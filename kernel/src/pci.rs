@@ -33,8 +33,8 @@ pub enum PciError {
     NoInterruptRoute,
     IommuNotBound,
     UnexpectedHeader,
-    /// The driver's own bind failed (still a string: the virtio device layer is not typed yet).
-    Driver(&'static str),
+    /// The driver service's own bind failed.
+    Driver(crate::virtio::BindError),
 }
 
 impl core::fmt::Display for PciError {
@@ -48,7 +48,7 @@ impl core::fmt::Display for PciError {
             Self::NoInterruptRoute => f.write_str("no interrupt-map entry for its INTx pin"),
             Self::IommuNotBound => f.write_str("its IOMMU is not bound"),
             Self::UnexpectedHeader => f.write_str("unexpected header type"),
-            Self::Driver(why) => f.write_str(why),
+            Self::Driver(e) => f.write_str(e.as_str()),
         }
     }
 }

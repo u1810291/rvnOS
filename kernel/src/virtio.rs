@@ -124,21 +124,94 @@ fn window(bars: &[Option<&'static MmioRegion>; 6], r: Region) -> Option<MmioView
     (offset.checked_add(len)? <= mmio::Io::size(bar)).then(|| bar.view(offset, len))
 }
 
+/// Why a virtio device could not be set up (transport, interrupt or DMA domain). Contained: the
+/// device stays unbound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceError {
+    Transport(virtio::Error),
+    /// Behind an IOMMU but without VIRTIO_F_ACCESS_PLATFORM: it would take IOVAs for
+    /// physical addresses.
+    BypassesIommu,
+    Irq(crate::interrupts::IrqError),
+    /// The interrupt could not be registered through the device tree (devgraph's own message).
+    IrqSetup(&'static str),
+    Iommu(crate::iommu::IommuError),
+}
+
+impl DeviceError {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Transport(e) => e.as_str(),
+            Self::BypassesIommu => "device bypasses its IOMMU (no VIRTIO_F_ACCESS_PLATFORM)",
+            Self::Irq(e) => e.as_str(),
+            Self::IrqSetup(why) => why,
+            Self::Iommu(e) => e.as_str(),
+        }
+    }
+}
+
+impl core::fmt::Display for DeviceError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl From<virtio::Error> for DeviceError {
+    fn from(e: virtio::Error) -> Self {
+        Self::Transport(e)
+    }
+}
+
+impl From<crate::interrupts::IrqError> for DeviceError {
+    fn from(e: crate::interrupts::IrqError) -> Self {
+        Self::Irq(e)
+    }
+}
+
+impl From<crate::iommu::IommuError> for DeviceError {
+    fn from(e: crate::iommu::IommuError) -> Self {
+        Self::Iommu(e)
+    }
+}
+
+/// Why a driver service could not bind its virtio device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindError {
+    Block(crate::block::BlockError),
+    Display(crate::display::BindError),
+    Input(crate::input::BindError),
+}
+
+impl BindError {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Block(e) => e.as_str(),
+            Self::Display(e) => e.as_str(),
+            Self::Input(e) => e.as_str(),
+        }
+    }
+}
+
+impl core::fmt::Display for BindError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 impl Device {
     /// A fresh transport onto the device (dropping it resets the device).
-    pub fn transport(&'static self) -> Result<Transport, &'static str> {
+    pub fn transport(&'static self) -> Result<Transport, DeviceError> {
         let t = match &self.binding {
-            Binding::Mmio(regs) => {
-                Transport::Mmio(MmioTransport::new(*regs).map_err(|e| e.as_str())?)
+            Binding::Mmio(regs) => Transport::Mmio(MmioTransport::new(*regs)?),
+            Binding::Pci { layout, bars, .. } => {
+                Transport::Pci(PciTransport::new(self.device_id, layout, |r| {
+                    window(bars, r)
+                })?)
             }
-            Binding::Pci { layout, bars, .. } => Transport::Pci(
-                PciTransport::new(self.device_id, layout, |r| window(bars, r))
-                    .map_err(|e| e.as_str())?,
-            ),
         };
         if self.iommu.is_some() && t.device_features() & F_ACCESS_PLATFORM == 0 {
             // It would take IOVAs for physical addresses (QEMU: iommu_platform=on).
-            return Err("device bypasses its IOMMU (no VIRTIO_F_ACCESS_PLATFORM)");
+            return Err(DeviceError::BypassesIommu);
         }
         Ok(t)
     }
@@ -155,27 +228,28 @@ impl Device {
     }
 
     /// Installs the interrupt handler.
-    pub fn register_irq(&self, handler: fn()) -> Result<(), &'static str> {
+    pub fn register_irq(&self, handler: fn()) -> Result<(), DeviceError> {
         match &self.irq {
             Irq::Node(node) => crate::interrupts::register_irq(*node, 0, handler)
                 .map(|_| ())
                 .map_err(|e| match e {
-                    ProbeError::Failed(why) => why,
-                    _ => "interrupt registration failed",
+                    ProbeError::Failed(why) => DeviceError::IrqSetup(why),
+                    _ => DeviceError::IrqSetup("interrupt registration failed"),
                 }),
             Irq::Routed { parent, spec } => {
-                crate::interrupts::register_exclusive(*parent, spec.cells(), handler).map(|_| ())
+                crate::interrupts::register_exclusive(*parent, spec.cells(), handler)?;
+                Ok(())
             }
         }
     }
 
     /// DMA memory for a new binding: a fresh IOMMU domain when the device is behind one.
-    pub fn dma(&self) -> Result<dma::Allocator, &'static str> {
+    pub fn dma(&self) -> Result<dma::Allocator, DeviceError> {
         match self.iommu {
             None => Ok(dma::Allocator::Direct),
-            Some((phandle, sid)) => {
-                crate::iommu::attach(phandle, sid, self.label).map(dma::Allocator::Mapped)
-            }
+            Some((phandle, sid)) => Ok(dma::Allocator::Mapped(crate::iommu::attach(
+                phandle, sid, self.label,
+            )?)),
         }
     }
 
@@ -188,14 +262,21 @@ impl Device {
 }
 
 /// Binds `dev` to the service for its device type, if any. `Ok(false)`: no driver.
-pub fn bind(dev: Device) -> Result<bool, &'static str> {
-    let bind: fn(&'static Device) -> Result<(), &'static str> = match dev.device_id {
-        virtio_blk::DEVICE_ID => crate::block::bind,
-        virtio_gpu::DEVICE_ID => crate::display::bind,
-        virtio_input::DEVICE_ID => crate::input::bind,
-        _ => return Ok(false),
-    };
-    bind(Box::leak(Box::new(dev))).map(|()| true)
+pub fn bind(dev: Device) -> Result<bool, BindError> {
+    let id = dev.device_id;
+    if !matches!(
+        id,
+        virtio_blk::DEVICE_ID | virtio_gpu::DEVICE_ID | virtio_input::DEVICE_ID
+    ) {
+        return Ok(false);
+    }
+    let dev: &'static Device = Box::leak(Box::new(dev));
+    match id {
+        virtio_blk::DEVICE_ID => crate::block::bind(dev).map_err(BindError::Block)?,
+        virtio_gpu::DEVICE_ID => crate::display::bind(dev).map_err(BindError::Display)?,
+        _ => crate::input::bind(dev).map_err(BindError::Input)?,
+    }
+    Ok(true)
 }
 
 /// A `'static` label for messages (devices live for the whole boot).
@@ -247,5 +328,7 @@ pub fn probe(p: &Probe) -> Result<(), ProbeError> {
         irq: Irq::Node(p.node),
         iommu: None,
     };
-    bind(dev).map(|_| ()).map_err(ProbeError::Failed)
+    bind(dev)
+        .map(|_| ())
+        .map_err(|e| ProbeError::Failed(e.as_str()))
 }

@@ -58,9 +58,39 @@ impl From<virtio_gpu::Error> for DisplayError {
     }
 }
 
-pub fn bind(dev: &'static Device) -> Result<(), &'static str> {
+/// Why the display service could not bind its device. Contained: the device stays unbound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindError {
+    AlreadyBound,
+    Device(crate::virtio::DeviceError),
+    Gpu(virtio_gpu::Error),
+}
+
+impl BindError {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::AlreadyBound => "only one display is supported",
+            Self::Device(e) => e.as_str(),
+            Self::Gpu(e) => e.as_str(),
+        }
+    }
+}
+
+impl core::fmt::Display for BindError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl From<crate::virtio::DeviceError> for BindError {
+    fn from(e: crate::virtio::DeviceError) -> Self {
+        Self::Device(e)
+    }
+}
+
+pub fn bind(dev: &'static Device) -> Result<(), BindError> {
     if DEV.get().is_some() {
-        return Err("only one display is supported");
+        return Err(BindError::AlreadyBound);
     }
     DEV.set(dev);
     dev.register_irq(on_irq)?;
@@ -70,7 +100,8 @@ pub fn bind(dev: &'static Device) -> Result<(), &'static str> {
     let mut wait = || WAITER.step(deadline);
     let gpu = dev
         .transport()
-        .and_then(|t| Gpu::new(t, &dma, &mut wait).map_err(|e| e.as_str()));
+        .map_err(BindError::from)
+        .and_then(|t| Gpu::new(t, &dma, &mut wait).map_err(BindError::Gpu));
     let mut gpu = match gpu {
         Ok(gpu) => gpu,
         Err(e) => {
@@ -85,7 +116,7 @@ pub fn bind(dev: &'static Device) -> Result<(), &'static str> {
     gpu.fill_rect(Rect::new(0, 0, w, h), SPLASH_BACKGROUND);
     gpu.fill_rect(Rect::new(w / 3, h / 2 - h / 48, w / 3, h / 24), SPLASH_BAR);
     gpu.flush(Rect::new(0, 0, w, h), &mut wait)
-        .map_err(|e| e.as_str())?;
+        .map_err(BindError::Gpu)?;
     crate::timeline::mark("first-frame");
     kprintln!(
         "  display    : {} {}x{}, first frame {} us after kernel entry (M3){}",

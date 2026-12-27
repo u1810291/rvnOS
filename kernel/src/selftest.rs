@@ -1456,7 +1456,10 @@ fn iommu_tests(r: &mut Results) {
     // A buffer mapped in the disk's own domain: the device reads into it directly.
     let own = crate::block::allocator().alloc(SECTOR_SIZE);
     let (result, back) = match own {
-        Some(buf) => crate::block::read_into(3, buf),
+        Some(buf) => {
+            let (result, back) = crate::block::read_into(3, buf);
+            (result.map_err(|e| e.as_str()), back)
+        }
         None => (Err("out of memory"), None),
     };
     let mut data = [0u8; SECTOR_SIZE];
@@ -1613,7 +1616,9 @@ fn block_tests(r: &mut Results, capacity: u64) {
     let partial = block::read(0, &mut back[..100]);
     r.check(
         "virtio-blk-refusals",
-        beyond.is_err() && partial.is_err(),
+        // Typed, not just failing: the driver refuses the range, the service refuses the length.
+        matches!(beyond, Err(block::BlockError::Driver(_)))
+            && partial == Err(block::BlockError::NotWholeSectors),
         format_args!("read past the end -> {beyond:?}; partial sector -> {partial:?}"),
     );
 }
