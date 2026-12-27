@@ -68,6 +68,40 @@ This describes the model that exists today (D1, and D2 up to the `Driver` trait,
 - [ ] A QEMU self-test if the device exists in QEMU, including `unbind` and `bind`
 - [ ] `docs/` updated if the device adds a new rule or limit
 
+## Pitfalls
+
+Each of these came up while building D2.
+
+Interrupts and teardown:
+
+- Taking a handler off its line is not enough: it may still be running on another CPU.
+  `Line::release` waits for it, so call it before stopping the device.
+- A handler cannot release its own line (`IrqError::InHandler`): it would wait for itself.
+- Do not sleep, flush or allocate in a handler. Wake a thread, as the power key does
+  (`power::request`).
+- Do not call a driver or drop its last reference inside `IrqCell::with`: interrupts are masked.
+  Take the value out, then drop it outside.
+- Treat a repeated button edge as contact bounce before giving it a meaning of its own.
+
+Disks and shared resources:
+
+- To shut a disk down, take the driver out first and flush second. The other order lets a write
+  land after the flush.
+- "The first disk" is not stable. Probe order differs between virtio-mmio and PCI, and a rebound
+  disk moves to the end of the registry. Identify a disk by its content.
+- Interrupt lines are not shared. QEMU `virt` routes PCI INTx to four lines by slot, so a function
+  whose line is taken stays unbound.
+- `BootCell::set` panics once secondary CPUs run. State that `bind` can set again belongs in the
+  instance or in an `IrqCell`.
+
+Tests:
+
+- `scripts/qemu.sh` boots the image that is already built. Run `scripts/build.sh release` first and
+  check that your new `TEST` line is in the log.
+- Some harness runs break devices on purpose. Compare the device graph before and after your test;
+  do not require it to be healthy.
+- An alarm set for the current second is missed if the second ends first. Retry it.
+
 ## Limits today
 
 Drivers listed as `fixed` in `DRIVERS` predate the trait: one instance (except disks) and no
