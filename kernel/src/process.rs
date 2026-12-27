@@ -434,6 +434,16 @@ fn fb_map(va: u64) -> i64 {
     i64::from(fb.stride())
 }
 
+/// The errno a display failure becomes at the syscall boundary. Exhaustive on purpose: a new
+/// variant must be given an errno here, it cannot fall through to a default.
+fn display_errno(e: crate::display::DisplayError) -> i64 {
+    use crate::display::DisplayError;
+    match e {
+        DisplayError::NoDisplay => sys::ENODEV,
+        DisplayError::Gpu(_) => sys::EIO,
+    }
+}
+
 fn fb_flush(xy: u64, size: u64) -> i64 {
     if current_pid() != framebuffer_owner() {
         return sys::EBUSY;
@@ -449,7 +459,7 @@ fn fb_flush(xy: u64, size: u64) -> i64 {
             crate::input::frame_presented();
             0
         }
-        Err(_) => sys::EIO,
+        Err(e) => display_errno(e),
     }
 }
 
@@ -471,7 +481,7 @@ fn fill_rect(xy: u64, size: u64, color: u64) -> i64 {
             crate::input::frame_presented();
             0
         }
-        Err(_) => sys::EIO,
+        Err(e) => display_errno(e),
     }
 }
 

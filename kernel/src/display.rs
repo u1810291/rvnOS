@@ -33,6 +33,31 @@ static WAITER: Waiter = Waiter::new();
 /// `width << 32 | height`; 0 = no display.
 static SIZE: AtomicU64 = AtomicU64::new(0);
 
+/// Why [`fill`] or [`flush`] failed. Recoverable: the syscall layer maps it to an errno
+/// (`process.rs::display_errno`), nothing else decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayError {
+    /// No display is bound.
+    NoDisplay,
+    /// The GPU did not complete the command.
+    Gpu(virtio_gpu::Error),
+}
+
+impl core::fmt::Display for DisplayError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::NoDisplay => f.write_str("no display"),
+            Self::Gpu(e) => f.write_str(e.as_str()),
+        }
+    }
+}
+
+impl From<virtio_gpu::Error> for DisplayError {
+    fn from(e: virtio_gpu::Error) -> Self {
+        Self::Gpu(e)
+    }
+}
+
 pub fn bind(dev: &'static Device) -> Result<(), &'static str> {
     if DEV.get().is_some() {
         return Err("only one display is supported");
@@ -92,13 +117,12 @@ pub fn size() -> Option<(u32, u32)> {
 }
 
 /// Fills `rect` (clipped to the screen) with `color` and shows it.
-pub fn fill(rect: Rect, color: u32) -> Result<(), &'static str> {
-    let mut gpu = GPU.lock().ok_or("no display")?;
+pub fn fill(rect: Rect, color: u32) -> Result<(), DisplayError> {
+    let mut gpu = GPU.lock().ok_or(DisplayError::NoDisplay)?;
     gpu.fill_rect(rect, color);
     WAITER.arm();
     let deadline = deadline_ms(TIMEOUT_MS);
-    gpu.flush(rect, &mut || WAITER.step(deadline))
-        .map_err(|e| e.as_str())
+    Ok(gpu.flush(rect, &mut || WAITER.step(deadline))?)
 }
 
 /// Where the framebuffer lives, for mapping into a process.
@@ -127,12 +151,11 @@ pub fn framebuffer() -> Option<Framebuffer> {
 }
 
 /// Shows `rect` (clipped) of the framebuffer, which a process has drawn into directly.
-pub fn flush(rect: Rect) -> Result<(), &'static str> {
-    let mut gpu = GPU.lock().ok_or("no display")?;
+pub fn flush(rect: Rect) -> Result<(), DisplayError> {
+    let mut gpu = GPU.lock().ok_or(DisplayError::NoDisplay)?;
     WAITER.arm();
     let deadline = deadline_ms(TIMEOUT_MS);
-    gpu.flush(rect, &mut || WAITER.step(deadline))
-        .map_err(|e| e.as_str())
+    Ok(gpu.flush(rect, &mut || WAITER.step(deadline))?)
 }
 
 /// The framebuffer pixel at `(x, y)`.
