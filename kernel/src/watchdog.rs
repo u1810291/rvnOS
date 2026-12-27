@@ -1,4 +1,4 @@
-//! Soft watchdog (F4, docs/kernel/WATCHDOG.md): turns a silent hang into a diagnosed stop.
+//! Soft watchdog (F4, docs/design/soft-watchdog.md): turns a silent hang into a diagnosed stop.
 //!
 //! Two detectors, one limit:
 //! * **Heartbeat.** Every timer interrupt stores the counter in its CPU's slot. Each CPU's tick

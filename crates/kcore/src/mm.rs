@@ -574,7 +574,7 @@ pub fn heap_stats() -> (u64, u64) {
     HEAP.with(|h| h.as_ref().map_or((0, 0), |h| (h.free_bytes(), h.size())))
 }
 
-/// Allocation-failure injection (test only, `docs/kernel/ALLOC-FAILURE.md`): the `N`th heap
+/// Allocation-failure injection (test only, `docs/design/overflow-and-allocation-failure.md`): the `N`th heap
 /// allocation made by the arming CPU after [`inject_arm`] returns null, as if the heap were
 /// exhausted. 0 = off. One relaxed load per allocation when off.
 static INJECT_AT: AtomicU64 = AtomicU64::new(0);

@@ -2,10 +2,10 @@
 # Packages the kernel for Pixel 6 Pro (raven) as boot.img + vendor_boot.img, header v4.
 # This is the payload for experiment E3 (does ABL start a non-Linux arm64 Image; at which EL).
 #
-# Run on the host 2026-12-26: both images build and unpack (see docs/kernel/PIXEL-FIRST-BOOT.md).
+# Run on the host 2026-12-26: both images build and unpack (see docs/guides/pixel-first-boot.md).
 # It downloads AOSP mkbootimg (Apache-2.0, pinned commit below) and executes it with python3;
 # review before running. It only BUILDS images and never talks to a device.
-# The procedure to try them is in docs/kernel/ROADMAP.md (V3/E3) and uses `fastboot stage` +
+# The procedure to try them is in docs/plans/kernel-and-pixel-roadmap.md (V3/E3) and uses `fastboot stage` +
 # `fastboot boot` (RAM boot, no flash writes). UNTESTED ON HARDWARE: ABL's acceptance is E3.
 #
 # Format facts:

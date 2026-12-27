@@ -1,11 +1,12 @@
 # Rust mobile OS: kernel
 
 An independent Rust kernel for AArch64. It is developed in QEMU and targets the Pixel 6 Pro
-(Google Tensor GS101, "raven"). Research that drives the design is in `docs/reports/` (Track 1:
+(Google Tensor GS101, "raven"). Research that drives the design is in `docs/research/reports/` (Track 1:
 platform survey; Track 2: boot chain, hardware inventory, driver plan).
 
-- Architecture: [`docs/kernel/ARCHITECTURE.md`](docs/kernel/ARCHITECTURE.md)
-- Milestones, acceptance criteria, QEMU → Pixel plan: [`docs/kernel/ROADMAP.md`](docs/kernel/ROADMAP.md)
+- All documents, by category: [`docs/README.md`](docs/README.md)
+- Architecture: [`docs/design/kernel-architecture.md`](docs/design/kernel-architecture.md)
+- Milestones, acceptance criteria, QEMU → Pixel plan: [`docs/plans/kernel-and-pixel-roadmap.md`](docs/plans/kernel-and-pixel-roadmap.md)
 
 ## Layout
 

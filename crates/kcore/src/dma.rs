@@ -4,7 +4,7 @@
 //! the buffer exists. Drivers keep their buffers for as long as the device may access them;
 //! devices are never unbound yet, so in practice that is forever. When IOMMUs are programmed
 //! (K8), the bus address becomes an IOMMU mapping kept in a core-owned table and torn down
-//! on unbind (ARCHITECTURE.md §4), instead of the physical address used here.
+//! on unbind (docs/design/kernel-architecture.md §4), instead of the physical address used here.
 //!
 //! Only `dma-coherent` devices may use these buffers: nothing here cleans or invalidates
 //! caches.

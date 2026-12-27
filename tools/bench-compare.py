@@ -13,7 +13,7 @@ Prints a Markdown table. The ratio column is ours / Linux (below 1.00 = this ker
 less time). Exits 1 if a compute scenario's checksum differs between the two systems, since
 then the two did different work and the numbers say nothing.
 
-What the numbers mean and do not mean: docs/kernel/BENCHMARKS.md.
+What the numbers mean and do not mean: docs/testing/benchmarks.md.
 """
 import re
 import statistics

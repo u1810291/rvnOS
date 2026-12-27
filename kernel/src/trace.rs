@@ -1,4 +1,4 @@
-//! Per-CPU ring of recent kernel events, for the panic report (F1, docs/kernel/FATAL-FAULTS.md).
+//! Per-CPU ring of recent kernel events, for the panic report (F1, docs/design/fatal-faults.md).
 //!
 //! Recording must not make a timing or locking problem worse, so an event is three relaxed
 //! stores into a fixed array: no lock, no allocation, no formatting. Each CPU writes only its

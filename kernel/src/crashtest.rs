@@ -1,5 +1,5 @@
 //! Fault injection for the panic report (`crashtest=<kind>` on the command line; see
-//! docs/kernel/FATAL-FAULTS.md). Each kind ends in the fatal-fault path and, with `poweroff`
+//! docs/design/fatal-faults.md). Each kind ends in the fatal-fault path and, with `poweroff`
 //! on the command line, in a power-off the test harness can read. Never part of normal use.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};

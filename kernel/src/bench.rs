@@ -2,7 +2,7 @@
 //!
 //! Every result is one `BENCH <name> total_ns=<n> iters=<n> check=<hex>` line on the console
 //! (format: crates/benchcore), which tools/bench-compare.py reads next to the same lines from
-//! the Linux comparison program. Method and caveats: docs/kernel/BENCHMARKS.md.
+//! the Linux comparison program. Method and caveats: docs/testing/benchmarks.md.
 
 use core::fmt::Write;
 
@@ -181,7 +181,7 @@ pub fn run() {
     kprintln!("bench: {}", if ok { "done" } else { "FAILED" });
 }
 
-/// `benchsleep=N`: the sleep sweep of TMR-001 (docs/kernel/TEST-PLAN.md) with `N` samples per
+/// `benchsleep=N`: the sleep sweep of TMR-001 (docs/testing/test-plan.md) with `N` samples per
 /// case (at most 120), as raw `BENCH2 sleep_sweep` lines for tools/sleep-analyze.py.
 pub fn run_sleep(samples: u64) {
     let samples = samples.clamp(1, benchcore::SLEEP_SWEEP_MAX_SAMPLES as u64);

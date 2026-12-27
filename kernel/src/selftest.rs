@@ -303,7 +303,7 @@ fn heap_test(r: &mut Results) {
 
 /// REL-003 for the one system call that allocates (`read_input`): the first, second, ... last
 /// heap allocation of the call fails in turn. Each must end in `ENOMEM` with the queued events
-/// still queued, and the heap must end where it began (docs/kernel/ALLOC-FAILURE.md).
+/// still queued, and the heap must end where it began (docs/design/overflow-and-allocation-failure.md).
 fn alloc_failure_tests(r: &mut Results) {
     use crate::process::{sys, take_input};
     const EVENTS: usize = 8;
@@ -668,7 +668,7 @@ fn on_all_cpus(f: fn() -> u64, timeout_ms: u64) -> Option<u64> {
 }
 
 /// The soft watchdog (F4): armed, and every online CPU's heartbeat advances. Prints what the run
-/// measured, which is what the limit is chosen from (docs/kernel/WATCHDOG.md).
+/// measured, which is what the limit is chosen from (docs/design/soft-watchdog.md).
 fn watchdog_tests(r: &mut Results) {
     let n = crate::smp::cpus().len().clamp(1, kcore::smp::MAX_CPUS);
     if crate::watchdog::is_armed() {
@@ -700,7 +700,7 @@ fn watchdog_tests(r: &mut Results) {
     );
 }
 
-/// R8 (docs/kernel/ERRORS.md): recoverable failures come back as typed errors, the caller sees
+/// R8 (docs/design/typed-errors.md): recoverable failures come back as typed errors, the caller sees
 /// which one, and a failed attempt gives back everything it took.
 fn error_tests(r: &mut Results) {
     use alloc::string::ToString;

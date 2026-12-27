@@ -1,8 +1,9 @@
 # CLAUDE.md
 
 Independent Rust kernel for AArch64, developed in QEMU, targeting the Pixel 6 Pro (Google
-Tensor GS101). Start with `README.md`, `docs/kernel/ARCHITECTURE.md` and `docs/kernel/ROADMAP.md`;
-research behind the design is in `docs/reports/` (Track 1, Track 2).
+Tensor GS101). Start with `README.md`, `docs/design/kernel-architecture.md` and `docs/plans/kernel-and-pixel-roadmap.md`;
+research behind the design is in `docs/research/reports/` (Track 1, Track 2). `docs/README.md` lists
+every document and which folder a new one belongs in.
 
 ## Project rules
 

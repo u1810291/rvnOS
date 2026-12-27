@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# TMR-001 (docs/kernel/TEST-PLAN.md): the sleep-latency sweep, analysed against the tick model.
+# TMR-001 (docs/testing/test-plan.md): the sleep-latency sweep, analysed against the tick model.
 # Usage: scripts/bench-sleep.sh [--samples N] [--icount] [--hvf] [--no-build]
 #   --samples N  samples per (length, variant) case, 1-120 (default 100)
 #   --icount     QEMU deterministic instruction-counted time: host timing cannot move a sample,
