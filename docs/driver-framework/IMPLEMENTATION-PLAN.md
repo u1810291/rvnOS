@@ -23,9 +23,16 @@ Status key: done, in progress, planned. Each step is one branch from `main`, wit
   virtio-mmio, PCI and PCI behind the SMMU (`TEST virtio-blk-multi`).
 - Limit: shared interrupt lines are refused, so a PCI disk whose INTx line is already taken
   stays unbound (QEMU `virt` routes four lines, by slot).
-- Still to do: a `Driver` trait with per-instance state, `probe`, `remove`/`shutdown`
-  (`interrupts::release` takes a handler off but leaves the line enabled in the controller;
-  `remove` needs a quiesce step first).
+- Done: D2.4 the `Driver` trait (`kernel/src/devices.rs`): `probe` returns an instance that
+  holds all of the device's state, `remove` stops it. `devices::unbind` / `bind` (shell:
+  `unbind PATH`, `bind PATH`) use the device graph to refuse removing a supplier in use or
+  binding before a supplier. `interrupts::release` disables an SPI and waits for a running
+  handler; `OwnedMmio` gives the register claim back. PL031, PL061 and `gpio-keys` use it
+  (`TEST driver-rebind`, `driver-suppliers`, `irq-release`).
+- Still to do: move the other drivers in `DRIVERS` (marked `fixed`) onto the trait. PCI
+  functions are not graph nodes, so the virtio devices behind PCI need that first.
+- Still to do: `shutdown`. The one useful case today is flushing disks, which sleeps, while the
+  power key powers off from interrupt context: power-off has to move to a thread first.
 - Device classes behind traits: block, character, network, input, display. Existing virtio
   drivers move onto them.
 - Consumer APIs a Pixel driver needs: clock, reset, power domain, regulator, GPIO, pinctrl.

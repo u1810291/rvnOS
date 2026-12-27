@@ -40,11 +40,18 @@ pub fn run(fdt: &Fdt) -> ! {
     }
 }
 
+fn report(result: Result<(), crate::devices::LifecycleError>) {
+    match result {
+        Ok(()) => kprintln!("ok"),
+        Err(e) => kprintln!("refused: {e}"),
+    }
+}
+
 fn execute(command: &str, fdt: &Fdt) {
     match command.trim() {
         "" => {}
         "help" => kprintln!(
-            "commands: uptime, cpus, threads, ps, timeline, mem, devices, dt, date, selftest, poweroff, reboot"
+            "commands: uptime, cpus, threads, ps, timeline, mem, devices, bind PATH, unbind PATH, dt, date, selftest, poweroff, reboot"
         ),
         "cpus" => {
             for (cpu, d) in crate::smp::cpus().iter().enumerate() {
@@ -113,6 +120,10 @@ fn execute(command: &str, fdt: &Fdt) {
         }
         "poweroff" => crate::power::off(),
         "reboot" => crate::power::reset(),
-        other => kprintln!("unknown command: {other}"),
+        other => match other.split_once(' ') {
+            Some(("unbind", path)) => report(crate::devices::unbind(path.trim())),
+            Some(("bind", path)) => report(crate::devices::bind(path.trim())),
+            _ => kprintln!("unknown command: {other}"),
+        },
     }
 }

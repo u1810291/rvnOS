@@ -113,6 +113,7 @@ pub fn run(fdt: &Fdt, info: Option<&BootInfo>, slow: bool) -> bool {
     watchdog_tests(&mut r);
     user_tests(&mut r);
     device_tests(&mut r);
+    driver_lifecycle_tests(&mut r);
 
     kprintln!("selftest: {}/{} passed", r.passed, r.total);
     r.passed == r.total
@@ -402,6 +403,161 @@ fn rtc_tests(r: &mut Results, slow: bool) {
         fired && (900_000..=3_500_000).contains(&waited),
         format_args!("alarm for {target:?} fired {fired} after {waited} us (expected 1-2 s)"),
     );
+}
+
+/// Runs for a while, so that a release can arrive in the middle.
+struct SlowIrq {
+    started: AtomicU32,
+    finished: AtomicU32,
+}
+
+const SLOW_SGI: u32 = 6;
+static SLOW: kcore::sync::IrqCell<Option<alloc::sync::Arc<SlowIrq>>> =
+    kcore::sync::IrqCell::new(None);
+
+impl crate::interrupts::IrqHandler for SlowIrq {
+    fn handle(&self) {
+        self.started.store(1, Ordering::Release);
+        let end = kcore::timer::counter() + kcore::timer::frequency() / 20;
+        while kcore::timer::counter() < end {
+            core::hint::spin_loop();
+        }
+        self.finished.store(1, Ordering::Release);
+    }
+}
+
+/// Registers the slow handler on this CPU and interrupts it.
+fn slow_irq_thread(_: usize) {
+    use crate::interrupts;
+    if let Some(handler) = SLOW.with(|s| s.clone()) {
+        let ok = interrupts::register_shared(SLOW_SGI, gic_v3::Trigger::Edge, handler).is_ok();
+        if ok {
+            interrupts::send_sgi(SLOW_SGI, kcore::cpu::affinity());
+        }
+    }
+}
+
+/// `release` returns only once a handler running on another CPU has finished and its reference
+/// is gone: that is what makes it safe to tear the device down next.
+fn irq_release_test(r: &mut Results) {
+    let me = kcore::cpu::id();
+    let Some(other) = (0..kcore::smp::MAX_CPUS).find(|&c| c != me && kcore::smp::is_online(c))
+    else {
+        r.skip("irq-release", "one CPU");
+        return;
+    };
+    let handler = alloc::sync::Arc::new(SlowIrq {
+        started: AtomicU32::new(0),
+        finished: AtomicU32::new(0),
+    });
+    SLOW.with(|s| *s = Some(handler.clone()));
+    let spawned = sched::spawn(other, PRIO_NORMAL, "slow-irq", slow_irq_thread, 0).is_some();
+    let started = spawned && wait_until(1000, || handler.started.load(Ordering::Acquire) == 1);
+    let running = handler.finished.load(Ordering::Acquire) == 0;
+    let released = crate::interrupts::release(SLOW_SGI);
+    let finished = handler.finished.load(Ordering::Acquire) == 1;
+    drop(SLOW.with(|s| s.take()));
+    let left = alloc::sync::Arc::strong_count(&handler);
+    r.check(
+        "irq-release",
+        started && running && released.is_ok() && finished && left == 1,
+        format_args!(
+            "handler running on CPU {other} (started {started}, unfinished {running}) when CPU {me} released its line: {released:?}, finished on return {finished}, {left} reference(s) left"
+        ),
+    );
+}
+
+/// The `Driver` lifecycle (D2.4) on real devices: a removed device gives up its registers, its
+/// interrupt line and its service, and comes back working; the graph keeps suppliers bound
+/// while they are in use.
+fn driver_lifecycle_tests(r: &mut Results) {
+    use crate::devices::{self, LifecycleError};
+    use devgraph::{RebindError, RemoveError};
+    const CYCLES: usize = 4;
+
+    let rtc = devices::path_of("pl031-rtc").filter(|_| crate::rtc::now().is_some());
+    let Some(rtc) = rtc else {
+        r.skip("driver-rebind", "no RTC bound");
+        r.skip("driver-suppliers", "no RTC bound");
+        return;
+    };
+    let before = crate::rtc::now();
+    let mut result = Ok(());
+    let (mut hidden, mut alarms) = (0, 0);
+    let mut heap = [0; CYCLES];
+    for free in &mut heap {
+        result = result.and_then(|()| devices::unbind(&rtc));
+        hidden += usize::from(crate::rtc::now().is_none());
+        result = result.and_then(|()| devices::bind(&rtc));
+        alarms += usize::from(alarm_arrives());
+        *free = kcore::mm::heap_stats().0;
+    }
+    let twice = devices::bind(&rtc);
+    let after = crate::rtc::now();
+    // The first cycle may still grow a collection; from then on nothing may be lost.
+    let leaked = heap[0] as i64 - heap[CYCLES - 1] as i64;
+    r.check(
+        "driver-rebind",
+        result.is_ok()
+            && hidden == CYCLES
+            && alarms == CYCLES
+            && twice == Err(LifecycleError::Rebind(RebindError::AlreadyBound))
+            && after >= before
+            && leaked == 0,
+        format_args!(
+            "{rtc}: {CYCLES} unbind/bind cycles {result:?}, clock gone {hidden} times, alarm interrupt after {alarms} rebinds, second bind {twice:?}, heap lost {leaked} bytes"
+        ),
+    );
+
+    let (Some(gpio), Some(keys)) = (
+        devices::path_of("pl061-gpio"),
+        devices::path_of("gpio-keys"),
+    ) else {
+        r.skip("driver-suppliers", "no GPIO keys");
+        return;
+    };
+    let at_start = devices::summary();
+    let in_use = devices::unbind(&gpio);
+    if in_use == Err(LifecycleError::Remove(RemoveError::NotBound)) {
+        r.skip("driver-suppliers", "the GPIO controller is not bound");
+        return;
+    }
+    let removed = devices::unbind(&keys).and_then(|()| devices::unbind(&gpio));
+    let again = devices::unbind(&gpio);
+    let early = devices::bind(&keys);
+    let bound = devices::bind(&gpio).and_then(|()| devices::bind(&keys));
+    let fixed = devices::path_of("gic-v3").map(|p| devices::unbind(&p));
+    let unknown = devices::unbind("/no-such-node");
+    // As before, whatever else is wrong with the machine.
+    let restored = devices::summary() == at_start;
+    r.check(
+        "driver-suppliers",
+        matches!(
+            in_use,
+            Err(LifecycleError::Remove(RemoveError::InUse { .. }))
+        ) && removed.is_ok()
+            && again == Err(LifecycleError::Remove(RemoveError::NotBound))
+            && matches!(
+                early,
+                Err(LifecycleError::Rebind(RebindError::SupplierNotReady { .. }))
+            )
+            && bound.is_ok()
+            && fixed == Some(Err(LifecycleError::Fixed))
+            && unknown == Err(LifecycleError::NoDevice)
+            && restored,
+        format_args!(
+            "{gpio} while {keys} is bound: {in_use:?}; both removed {removed:?}, again {again:?}; keys first {early:?}; both bound {bound:?}; GIC {fixed:?}; unknown {unknown:?}; graph as before {restored}"
+        ),
+    );
+}
+
+/// Whether an alarm for the current second interrupts. The second may end between reading the
+/// clock and setting the match, which then never happens: try again.
+fn alarm_arrives() -> bool {
+    let before = crate::rtc::alarms();
+    (0..5).any(|_| {
+        crate::rtc::alarm_in(0).is_some() && wait_until(100, || crate::rtc::alarms() > before)
+    })
 }
 
 /// Checks run on each CPU in its own context; returns a bitmask of failures.
@@ -1452,6 +1608,7 @@ fn device_tests(r: &mut Results) {
     }
     iommu_tests(r);
     irq_context_test(r);
+    irq_release_test(r);
 }
 
 /// One handler instance: its own counter and its own tag, so two instances of the same type
@@ -1501,6 +1658,7 @@ fn irq_context_test(r: &mut Results) {
     let counted = wait_until(1000, || interrupts::unhandled_count() > unhandled);
     let after = a.hits.load(SeqCst);
     let freed = interrupts::release(B);
+    let again = interrupts::release(B);
     if !same_cpu {
         r.skip(
             "irq-context",
@@ -1515,12 +1673,13 @@ fn irq_context_test(r: &mut Results) {
             && taken == Err(IrqError::InUse)
             && arrived
             && (hits_a, hits_b) == (3, 1)
-            && released
+            && released.is_ok()
             && counted
             && after == 3
-            && freed,
+            && freed.is_ok()
+            && again == Err(IrqError::NotRegistered),
         format_args!(
-            "register {reg_a:?}/{reg_b:?}; a taken line {taken:?}; instance A heard {hits_a} of 3, instance B {hits_b} of 1; released {released}; after release A still {after}, interrupt counted unhandled {counted}"
+            "register {reg_a:?}/{reg_b:?}; a taken line {taken:?}; instance A heard {hits_a} of 3, instance B {hits_b} of 1; released {released:?}, twice {again:?}; after release A still {after}, interrupt counted unhandled {counted}"
         ),
     );
 }

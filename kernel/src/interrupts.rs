@@ -5,7 +5,8 @@
 //! CPU, so every SGI/PPI registered on the boot CPU is recorded in `LOCAL` and enabled again
 //! by each secondary in [`init_secondary`].
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use alloc::sync::Arc;
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use devgraph::ProbeError;
 use fdt::Node;
@@ -64,7 +65,7 @@ const MAX_INTID: usize = gic_v3::FIRST_SPECIAL_INTID as usize;
 /// (the device, its wait queue) and registers one per device, instead of keeping that state in
 /// statics that allow one device only. `handle` runs in interrupt context: acknowledge the
 /// device, wake a waiter, return; no blocking and no heap allocation.
-pub trait IrqHandler: Sync {
+pub trait IrqHandler: Send + Sync {
     fn handle(&self);
 }
 
@@ -81,8 +82,22 @@ pub fn leak(handler: fn()) -> &'static dyn IrqHandler {
     alloc::boxed::Box::leak(alloc::boxed::Box::new(FnHandler(handler)))
 }
 
-type HandlerTable = [Option<&'static dyn IrqHandler>; MAX_INTID];
-static HANDLERS: IrqCell<HandlerTable> = IrqCell::new([None; MAX_INTID]);
+/// What the table holds. The kernel's own lines (tick, IPIs) and drivers that stay for the
+/// whole boot use `Static`, which costs dispatch no reference counting; `Shared` belongs to a
+/// driver that can be removed.
+#[derive(Clone)]
+enum Handler {
+    Static(&'static dyn IrqHandler),
+    Shared(Arc<dyn IrqHandler>),
+}
+
+type HandlerTable = [Option<Handler>; MAX_INTID];
+static HANDLERS: IrqCell<HandlerTable> = IrqCell::new([const { None }; MAX_INTID]);
+/// The INTID whose `Shared` handler each CPU is running. Set under the `HANDLERS` lock and
+/// cleared after the CPU's reference is gone, so once [`release`] has emptied the slot and no
+/// CPU shows the INTID, no reference is left in interrupt context.
+const IDLE: u32 = u32::MAX;
+static RUNNING: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(IDLE) }; MAX_CPUS];
 static UNHANDLED: IrqCell<u64> = IrqCell::new(0);
 
 fn gic_error(e: gic_v3::Error) -> ProbeError {
@@ -162,6 +177,10 @@ pub enum IrqError {
     /// The line already has a handler (sharing is not supported).
     InUse,
     OutOfRange,
+    /// Nothing to release on this line.
+    NotRegistered,
+    /// A handler cannot release its own line: it would wait for itself.
+    InHandler,
     Gic(gic_v3::Error),
 }
 
@@ -176,6 +195,8 @@ impl IrqError {
             Self::BadSpecifier => "unsupported interrupt specifier",
             Self::InUse => "interrupt line already in use (sharing not supported)",
             Self::OutOfRange => "INTID out of range",
+            Self::NotRegistered => "no handler on this interrupt line",
+            Self::InHandler => "interrupt line released from its own handler",
             Self::Gic(e) => e.as_str(),
         }
     }
@@ -226,6 +247,34 @@ pub fn register_irq_with(
     index: usize,
     handler: &'static dyn IrqHandler,
 ) -> Result<u32, ProbeError> {
+    let line = resolve(node, index)?;
+    register_handler(line.intid, line.trigger, handler)
+        .map_err(|e| ProbeError::Failed(e.as_str()))?;
+    Ok(line.intid)
+}
+
+/// An interrupt line a device is wired to.
+#[derive(Debug, Clone, Copy)]
+pub struct Line {
+    intid: u32,
+    trigger: Trigger,
+}
+
+impl Line {
+    /// Installs the handler of a driver that can be removed. The line must be free.
+    pub fn attach(self, handler: Arc<dyn IrqHandler>) -> Result<(), ProbeError> {
+        register_shared(self.intid, self.trigger, handler)
+            .map_err(|e| ProbeError::Failed(e.as_str()))
+    }
+
+    /// See [`release`].
+    pub fn release(self) -> Result<(), IrqError> {
+        release(self.intid)
+    }
+}
+
+/// Decodes interrupt `index` of `node` without installing anything.
+pub fn resolve(node: Node<'static>, index: usize) -> Result<Line, ProbeError> {
     let gic = GIC
         .get()
         .ok_or(ProbeError::Failed("interrupt controller not ready"))?;
@@ -238,8 +287,7 @@ pub fn register_irq_with(
         .ok_or(ProbeError::Failed("interrupt specifier missing"))?;
     let (intid, trigger) = gic_v3::decode_specifier(spec.cells())
         .ok_or(ProbeError::Failed("unsupported interrupt specifier"))?;
-    register_handler(intid, trigger, handler).map_err(|e| ProbeError::Failed(e.as_str()))?;
-    Ok(intid)
+    Ok(Line { intid, trigger })
 }
 
 /// Decodes `spec`, a specifier for the interrupt controller `parent` (a routed PCI INTx
@@ -265,7 +313,7 @@ pub fn register_exclusive_with(
 /// Installs `handler` for `intid` and enables it: SGIs/PPIs on this CPU (and, through
 /// `LOCAL`, on every secondary started later), SPIs routed to this CPU.
 pub fn register(intid: u32, trigger: Trigger, handler: fn()) -> Result<(), IrqError> {
-    install(intid, trigger, leak(handler), false)
+    install(intid, trigger, Handler::Static(leak(handler)), false)
 }
 
 /// Installs a stateful handler for `intid` and enables it. Refuses a line that already has a
@@ -275,20 +323,53 @@ pub fn register_handler(
     trigger: Trigger,
     handler: &'static dyn IrqHandler,
 ) -> Result<(), IrqError> {
-    install(intid, trigger, handler, true)
+    install(intid, trigger, Handler::Static(handler), true)
 }
 
-/// Takes the handler off `intid`; an interrupt that still arrives is counted as unhandled. The
-/// line stays enabled in the controller (disabling needs a quiesce step this kernel has not
-/// needed yet). Returns whether there was a handler.
-pub fn release(intid: u32) -> bool {
-    HANDLERS.with(|h| h.get_mut(intid as usize).and_then(Option::take).is_some())
+/// As [`register_handler`] for a handler that [`release`] frees.
+pub fn register_shared(
+    intid: u32,
+    trigger: Trigger,
+    handler: Arc<dyn IrqHandler>,
+) -> Result<(), IrqError> {
+    install(intid, trigger, Handler::Shared(handler), true)
+}
+
+/// Takes the handler off `intid`. On return the handler is not running on any CPU and will not
+/// run again, so its driver can be torn down. An SPI is disabled in the distributor first; on
+/// an error nothing has changed. SGIs and PPIs are banked per CPU and stay enabled: one that
+/// still arrives is counted as unhandled.
+///
+/// Waits for a handler running on another CPU, so do not hold a lock that handler takes.
+pub fn release(intid: u32) -> Result<(), IrqError> {
+    let gic = GIC.get().ok_or(IrqError::NotInitialised)?;
+    let slot = intid as usize;
+    if slot >= MAX_INTID {
+        return Err(IrqError::OutOfRange);
+    }
+    // A thread never sees its own CPU here: dispatch clears the mark before it can switch.
+    if kcore::irq::without_interrupts(|| RUNNING[kcore::cpu::id()].load(Ordering::Relaxed) == intid)
+    {
+        return Err(IrqError::InHandler);
+    }
+    if HANDLERS.with(|h| h[slot].is_none()) {
+        return Err(IrqError::NotRegistered);
+    }
+    if intid >= 32 {
+        DIST_LOCK.with(|| gic.dist.disable_spi(intid))?;
+    }
+    let handler = HANDLERS.with(|h| h[slot].take());
+    while RUNNING.iter().any(|r| r.load(Ordering::Acquire) == intid) {
+        core::hint::spin_loop();
+    }
+    drop(handler); // possibly the last reference: here, not in interrupt context
+    Ok(())
 }
 
 fn install(
     intid: u32,
     trigger: Trigger,
-    handler: &'static dyn IrqHandler,
+    handler: Handler,
     exclusive: bool,
 ) -> Result<(), IrqError> {
     let gic = GIC.get().ok_or(IrqError::NotInitialised)?;
@@ -306,9 +387,18 @@ fn install(
     if !taken {
         return Err(IrqError::InUse);
     }
+    let result = enable(gic, intid, trigger);
+    if result.is_err() {
+        // Do not keep a handler (and the device it owns) on a line that never came up.
+        drop(HANDLERS.with(|h| h[slot].take()));
+    }
+    result
+}
+
+fn enable(gic: &Gic, intid: u32, trigger: Trigger) -> Result<(), IrqError> {
     let result = if intid < 32 {
         let redist = local_frame(gic).ok_or(IrqError::NoRedistributorForCpu)?;
-        LOCAL.with(|l| l[slot] = Some(trigger));
+        LOCAL.with(|l| l[intid as usize] = Some(trigger));
         if intid < 16 {
             redist.enable_sgi(intid)
         } else {
@@ -341,8 +431,20 @@ fn dispatch(_frame: &mut TrapFrame) {
         }
         crate::trace::event(crate::trace::Event::Irq, u64::from(intid), 0);
         // Copy the handler out so it may itself use HANDLERS (e.g. register another IRQ).
-        match HANDLERS.with(|h| h[intid as usize]) {
-            Some(handler) => handler.handle(),
+        let handler = HANDLERS.with(|h| {
+            let handler = h[intid as usize].clone();
+            if matches!(handler, Some(Handler::Shared(_))) {
+                RUNNING[kcore::cpu::id()].store(intid, Ordering::Relaxed);
+            }
+            handler
+        });
+        match handler {
+            Some(Handler::Static(handler)) => handler.handle(),
+            Some(Handler::Shared(handler)) => {
+                handler.handle();
+                drop(handler);
+                RUNNING[kcore::cpu::id()].store(IDLE, Ordering::Release);
+            }
             None => UNHANDLED.with(|n| *n += 1),
         }
         cpu.end_of_interrupt(intid);
