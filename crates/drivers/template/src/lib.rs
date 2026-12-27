@@ -5,7 +5,7 @@
 //! specification, or code at a pinned revision) for every register, bit and timing, and mark
 //! facts it could not verify as unverified (project rule: every hardware fact needs a source).
 //!
-//! The shape every driver crate follows (docs/driver-framework/DRIVER-GUIDE.md):
+//! The shape every driver crate follows (docs/guides/writing-a-driver.md):
 //! * `#![forbid(unsafe_code)]`: the crate reaches hardware only through [`mmio::Io`];
 //! * the driver is generic over `Io`, so host tests run it against `MockIo`;
 //! * `new` verifies the device identity before touching anything else, and returns an error

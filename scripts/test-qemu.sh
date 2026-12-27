@@ -273,7 +273,7 @@ else
   echo "crashtest: FAIL ($log, exit $status)" | tee -a "$summary"; fail=1
 fi
 
-# F3 (docs/kernel/KERNEL-STACK-GUARDS.md): a kernel thread that overflows its stack must end in a
+# F3 (docs/design/kernel-stack-guards.md): a kernel thread that overflows its stack must end in a
 # classified report from the guard page, on its own emergency stack, not corrupt a neighbour.
 log="$OUT/stackcrash.log"; status=0
 scripts/qemu.sh --smp 2 --append "stackcrash poweroff" --timeout 40 </dev/null >"$log" 2>&1 || status=$?
@@ -287,7 +287,7 @@ log="$OUT/kstack-linear.log"; status=0
 scripts/qemu.sh --smp 4 --append "selftest poweroff kstack=linear" --timeout 150 </dev/null >"$log" 2>&1 || status=$?
 check "kstack=linear rollback (-smp 4)" '[[ $status -eq 0 ]] && grep -q "SELFTEST: PASS" "$log" && grep -q "kstack-guard: PASS.*kstack=linear" "$log"'
 
-# Fatal-fault policy (F1, docs/kernel/FATAL-FAULTS.md, test REL-001): each kind of fatal fault, on
+# Fatal-fault policy (F1, docs/design/fatal-faults.md, test REL-001): each kind of fatal fault, on
 # four CPUs, produces exactly one complete report, stops the other CPUs (except the one that hangs
 # on purpose in peer-hang), and powers off.
 fatal_case() { # kind, then fixed strings the report must contain
@@ -313,7 +313,7 @@ fatal_case tick "panic inside the tick handler" " irq "
 fatal_case secondary "where   : cpu1" "cpu0: stopped"
 fatal_case peer-hang "cpu0: reporting" "cpu1: NOT STOPPED"
 
-# Soft watchdog (F4, docs/kernel/WATCHDOG.md, test REL-002): both induced hangs end in one complete
+# Soft watchdog (F4, docs/design/soft-watchdog.md, test REL-002): both induced hangs end in one complete
 # report, and the stall it reports is no shorter than the limit and at most three ticks longer.
 watchdog_case() { # name, qemu cpus, watchdog argument, crash kind, limit in ms, then required strings
   local name="$1" cpus="$2" arg="$3" kind="$4" limit="$5"; shift 5
@@ -345,7 +345,7 @@ else
 fi
 
 # False positives: four CPUs under lock contention, sleeps and non-yielding work for 20 s with the
-# default limit. The 1-hour run of REL-002 is documented in WATCHDOG.md.
+# default limit. The 1-hour run of REL-002 is documented in docs/design/soft-watchdog.md.
 log="$OUT/watchdog-soak.log"; status=0
 scripts/qemu.sh --smp 4 --append "crashtest=soak soak=20 poweroff" --timeout 90 </dev/null >"$log" 2>&1 || status=$?
 if [[ $status -eq 0 ]] && grep -q "crashtest: soak done" "$log" && ! grep -q "KERNEL PANIC" "$log"; then
@@ -354,7 +354,7 @@ else
   echo "watchdog soak: FAIL ($log, exit $status)" | tee -a "$summary"; fail=1
 fi
 
-# Overflow checks (F5, docs/kernel/ALLOC-FAILURE.md, risk R10): integer overflow in the release
+# Overflow checks (F5, docs/design/overflow-and-allocation-failure.md, risk R10): integer overflow in the release
 # kernel is a panic with the full report, not a silent wrap.
 fatal_case overflow "attempt to add with overflow"
 
@@ -417,7 +417,7 @@ else
   echo "fatal-fault policy legacy: FAIL ($log, exit $status)" | tee -a "$summary"; fail=1
 fi
 
-# TMR-001 (docs/kernel/TEST-PLAN.md): the sleep sweep under QEMU's deterministic, instruction-counted
+# TMR-001 (docs/testing/test-plan.md): the sleep sweep under QEMU's deterministic, instruction-counted
 # time, where host timing cannot move a sample. Every sleep must last at least the requested time,
 # and no later than 1 ms after it (the deadline model of tools/sleep-analyze.py).
 log="$OUT/sleep-sweep.log"; status=0

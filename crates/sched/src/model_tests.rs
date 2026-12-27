@@ -1,4 +1,4 @@
-//! SCH-003 (docs/kernel/TEST-PLAN.md): random sequences of scheduler operations, with the
+//! SCH-003 (docs/testing/test-plan.md): random sequences of scheduler operations, with the
 //! invariants of the policy checked after every step and a shrinker that cuts a failing
 //! sequence down to a minimal one.
 //!

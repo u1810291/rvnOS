@@ -2,13 +2,13 @@
 # Runs the benchmark scenarios on this kernel and, if given a Linux kernel image, on Linux, in
 # identical QEMU machines (same CPU model, one CPU, same memory, the same virtio-blk disk on
 # virtio-pci without an IOMMU), and prints the comparison. The default of 10 runs is the least the
-# roadmap (docs/kernel/RESEARCH-ROADMAP.md, section 6) accepts for reporting a spread.
+# roadmap (docs/plans/reliability-and-energy-roadmap.md, section 6) accepts for reporting a spread.
 # Usage: scripts/bench-qemu.sh [--runs N] [--linux-image PATH] [--hvf] [--no-build]
 #   --linux-image  arm64 Linux `Image` (or a bootable image such as Alpine's vmlinuz-virt);
 #                  without it only this kernel runs.
 #   --hvf          run guests on the host's cores (Apple Silicon); default is TCG.
 # Output: target/bench/ours-N.log, linux-N.log, report.md. Nothing here touches a phone.
-# What the numbers mean: docs/kernel/BENCHMARKS.md.
+# What the numbers mean: docs/testing/benchmarks.md.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 RUNS=10; LINUX_IMAGE=""; ACCEL=(); BUILD=1

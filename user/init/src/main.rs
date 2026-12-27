@@ -41,11 +41,11 @@ pub const BENCH_YIELD: u64 = 14;
 /// and with a random pause before each call (every phase of the tick). `aux` packs the samples
 /// per case (bits 0-15) and the tick period in microseconds (bits 16-47).
 pub const BENCH_SLEEP: u64 = 15;
-/// SYS-001 (docs/kernel/TEST-PLAN.md): calls every defined syscall with hostile arguments and
+/// SYS-001 (docs/testing/test-plan.md): calls every defined syscall with hostile arguments and
 /// every other number, checking results against the documented set and that no register but x0
 /// changes. Prints one summary line and the first failures; exit code 0 = no failure.
 pub const SYS_SWEEP: u64 = 16;
-/// SCH-001 (docs/kernel/TEST-PLAN.md): spins re-verifying every register it can hold, with no
+/// SCH-001 (docs/testing/test-plan.md): spins re-verifying every register it can hold, with no
 /// system call, until killed; exits 1 if any register ever changed under preemption.
 pub const REGS_SPIN: u64 = 17;
 /// Does nothing and exits 0: the process the process-start benchmark starts and reaps.

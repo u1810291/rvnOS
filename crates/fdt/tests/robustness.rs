@@ -105,7 +105,7 @@ fn corrupted_inputs_do_not_panic() {
     }
 }
 
-// ---- FUZZ-001 (docs/kernel/TEST-PLAN.md): structure-aware mutation, hang watchdog ----
+// ---- FUZZ-001 (docs/testing/test-plan.md): structure-aware mutation, hang watchdog ----
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};

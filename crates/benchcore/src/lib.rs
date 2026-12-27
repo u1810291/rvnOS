@@ -7,7 +7,7 @@
 //! sleep) live in each platform's own program because they call the platform's own interface.
 //!
 //! Timings from these scenarios are only meaningful as a ratio between two systems measured
-//! the same way on the same machine (see docs/kernel/BENCHMARKS.md).
+//! the same way on the same machine (see docs/testing/benchmarks.md).
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -105,7 +105,7 @@ pub const FOLD_START: u64 = 0xcbf2_9ce4_8422_2325;
 
 /// Length of each sleep in the sleep scenario.
 pub const SLEEP_MS: u64 = 10;
-/// TMR-001 (docs/kernel/TEST-PLAN.md): the sleep lengths of the sweep, in ms. They straddle the
+/// TMR-001 (docs/testing/test-plan.md): the sleep lengths of the sweep, in ms. They straddle the
 /// tick period on both sides, include zero, exact multiples and values just past a multiple.
 pub const SLEEP_SWEEP_MS: [u64; 14] = [0, 1, 2, 5, 9, 10, 11, 15, 19, 20, 21, 50, 99, 100];
 /// Most samples per case the sweep prints on one line (a line holds about 8 bytes per sample).

@@ -1,4 +1,4 @@
-//! The block device class (D2.1 in docs/driver-framework/IMPLEMENTATION-PLAN.md).
+//! The block device class (D2.1 in docs/plans/driver-and-linux-parity-plan.md).
 //!
 //! A disk driver implements [`BlockDevice`]; a filesystem or any other consumer finds disks
 //! in a [`Registry`] and uses only the trait, so it works with any disk (virtio, UFS later)

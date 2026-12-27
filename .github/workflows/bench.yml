@@ -7,7 +7,7 @@
 #
 # Timings from a shared runner emulating AArch64 (TCG) are only meaningful as the ratio between
 # the two systems measured the same way; they say nothing about the Pixel. See
-# docs/kernel/BENCHMARKS.md.
+# docs/testing/benchmarks.md.
 name: Benchmark vs Linux
 
 on:
@@ -183,7 +183,7 @@ jobs:
             echo "Linux build: $([[ "$REUSED" == "true" ]] && echo "stored release asset" || echo "built in this run")."
             echo "Ratio below 1.00 means this kernel took less time. This is a relative comparison on a"
             echo "shared emulated machine: it does not predict Pixel performance, and this kernel does"
-            echo "far less than Linux. See docs/kernel/BENCHMARKS.md."
+            echo "far less than Linux. See docs/testing/benchmarks.md."
             echo
             cat target/bench/report.md 2>/dev/null || echo "(no report: a run failed)"
           } >> "$GITHUB_STEP_SUMMARY"

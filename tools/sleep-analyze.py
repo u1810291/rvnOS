@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Analyses the TMR-001 sleep sweep (docs/kernel/TEST-PLAN.md) printed by `benchsleep=N`.
+"""Analyses the TMR-001 sleep sweep (docs/testing/test-plan.md) printed by `benchsleep=N`.
 
 usage: sleep-analyze.py [--delta-ms X] [--strict-model] LOG [LOG...]
 

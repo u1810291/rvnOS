@@ -182,7 +182,7 @@ fn truncated_and_corrupted_input_never_panics() {
     }
 }
 
-// ---- FUZZ-001 (docs/kernel/TEST-PLAN.md): structure-aware mutation with a safety oracle ----
+// ---- FUZZ-001 (docs/testing/test-plan.md): structure-aware mutation with a safety oracle ----
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -1,4 +1,4 @@
-//! Checks the rules every driver crate must follow (docs/driver-framework/DRIVER-GUIDE.md), for
+//! Checks the rules every driver crate must follow (docs/guides/writing-a-driver.md), for
 //! every crate under `crates/drivers/`, so a new driver cannot silently skip them.
 
 use std::fs;

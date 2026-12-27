@@ -1,4 +1,4 @@
-//! Fatal-fault policy: what the kernel does when it must stop (F1, docs/kernel/FATAL-FAULTS.md).
+//! Fatal-fault policy: what the kernel does when it must stop (F1, docs/design/fatal-faults.md).
 //!
 //! A panic is never recovered from. The first CPU to panic wins; it stops the other CPUs (a
 //! stop IPI, a bounded wait for acknowledgements), breaks the console lock a stopped CPU may
