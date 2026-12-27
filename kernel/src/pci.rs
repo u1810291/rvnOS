@@ -19,6 +19,40 @@ use virtio::pci::Layout;
 use crate::devices::Probe;
 use crate::virtio::{Binding, Device, Irq};
 
+/// Why one PCI function could not be bound. Contained: the function stays unbound, the rest of
+/// the bus is still configured (the probe prints it and goes on).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PciError {
+    NotCoherent,
+    /// Its virtio capabilities could not be read.
+    Layout(virtio::Error),
+    /// A virtio structure lives in I/O space.
+    IoBar,
+    WindowFull,
+    BarClaimRefused,
+    NoInterruptRoute,
+    IommuNotBound,
+    UnexpectedHeader,
+    /// The driver's own bind failed (still a string: the virtio device layer is not typed yet).
+    Driver(&'static str),
+}
+
+impl core::fmt::Display for PciError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::NotCoherent => f.write_str("DMA not coherent (cache maintenance not supported)"),
+            Self::Layout(e) => f.write_str(e.as_str()),
+            Self::IoBar => f.write_str("virtio structures in I/O space"),
+            Self::WindowFull => f.write_str("memory window full"),
+            Self::BarClaimRefused => f.write_str("BAR claim refused"),
+            Self::NoInterruptRoute => f.write_str("no interrupt-map entry for its INTx pin"),
+            Self::IommuNotBound => f.write_str("its IOMMU is not bound"),
+            Self::UnexpectedHeader => f.write_str("unexpected header type"),
+            Self::Driver(why) => f.write_str(why),
+        }
+    }
+}
+
 pub fn probe(p: &Probe) -> Result<(), ProbeError> {
     let hb = HostBridge::from_node(p.node).map_err(|e| ProbeError::Failed(e.as_str()))?;
     let mut window = hb
@@ -57,7 +91,7 @@ pub fn probe(p: &Probe) -> Result<(), ProbeError> {
                     }
                 })
             }
-            Ok(_) => Err("unexpected header type"),
+            Ok(_) => Err(PciError::UnexpectedHeader),
             Err(_) if func.header_type() != pci::HEADER_TYPE_NORMAL => {
                 Ok("bridge (not configured)")
             }
@@ -83,11 +117,11 @@ fn bind_virtio(
     addr: Address,
     func: Function<mmio::MmioView<'static>>,
     device_id: u32,
-) -> Result<bool, &'static str> {
+) -> Result<bool, PciError> {
     if hb.node.property("dma-coherent").is_none() {
-        return Err("DMA not coherent (cache maintenance not supported)");
+        return Err(PciError::NotCoherent);
     }
-    let layout = Layout::read(&func).map_err(|e| e.as_str())?;
+    let layout = Layout::read(&func).map_err(PciError::Layout)?;
     let used = |bar: u8| {
         [
             Some(layout.common),
@@ -106,21 +140,19 @@ fn bind_virtio(
             continue;
         }
         if bar.kind == pci::BarKind::Io {
-            return Err("virtio structures in I/O space");
+            return Err(PciError::IoBar);
         }
-        let (pci_addr, cpu_addr) = window.alloc(bar.size).ok_or("memory window full")?;
+        let (pci_addr, cpu_addr) = window.alloc(bar.size).ok_or(PciError::WindowFull)?;
         func.set_bar(&bar, pci_addr);
-        let region = claim_mmio(cpu_addr, bar.size).map_err(|_| "BAR claim refused")?;
+        let region = claim_mmio(cpu_addr, bar.size).map_err(|_| PciError::BarClaimRefused)?;
         bars[usize::from(bar.index)] = Some(Box::leak(Box::new(region)));
     }
     let pin = func.interrupt_pin();
-    let (parent, spec) = hb
-        .intx(addr, pin)
-        .ok_or("no interrupt-map entry for its INTx pin")?;
+    let (parent, spec) = hb.intx(addr, pin).ok_or(PciError::NoInterruptRoute)?;
     let iommu = hb.stream(addr);
     if let Some((phandle, sid)) = iommu {
         if !crate::iommu::is_bound(phandle) {
-            return Err("its IOMMU is not bound");
+            return Err(PciError::IommuNotBound);
         }
         crate::iommu::note_stream(sid);
     }
@@ -133,5 +165,5 @@ fn bind_virtio(
         irq: Irq::Routed { parent, spec },
         iommu,
     };
-    crate::virtio::bind(dev)
+    crate::virtio::bind(dev).map_err(PciError::Driver)
 }
