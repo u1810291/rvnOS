@@ -1,9 +1,0 @@
-[package]
-name = "irqtable"
-description = "Interrupt handler table: handlers carry their own device instance instead of reaching for statics"
-version.workspace = true
-edition.workspace = true
-publish.workspace = true
-
-[lints]
-workspace = true

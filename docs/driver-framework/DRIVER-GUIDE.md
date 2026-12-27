@@ -51,5 +51,5 @@ trait with `probe`/`remove`) will change the recipe below.
 
 One instance per driver (state is a static), except disks: `kernel/src/block.rs` is the model for
 per-instance state (D2.3); interrupt handlers may carry their device
-(`irqtable::IrqHandler`, D2.2) but are never unregistered; no
+(`interrupts::IrqHandler`, D2.2); no
 remove, suspend or resume; no clock, reset or regulator consumer API. See INVESTIGATION.md.

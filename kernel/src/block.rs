@@ -113,7 +113,7 @@ pub fn bind(dev: &'static Device) -> Result<(), BlockError> {
         read_only: AtomicBool::new(false),
         class_id: IrqCell::new(None),
     }));
-    dev.register_irq(move || disk.on_irq())?;
+    dev.register_handler(disk)?;
     disk.attach()?;
     if PRIMARY.get().is_none() {
         PRIMARY.set(disk);
@@ -160,11 +160,6 @@ impl Disk {
         let id = crate::disks::register(Arc::new(Handle(self)));
         self.class_id.with(|c| *c = Some(id));
         Ok(())
-    }
-
-    fn on_irq(&self) {
-        self.dev.ack_interrupt();
-        self.waiter.wake();
     }
 
     /// Takes the disk out of service: resets the device, frees (and unmaps) its buffers, and
@@ -275,6 +270,14 @@ impl Disk {
         self.waiter.arm();
         disk.start_flush()?;
         self.finish(&mut disk).map(|_| ())
+    }
+}
+
+/// Each disk is its own interrupt handler.
+impl crate::interrupts::IrqHandler for Disk {
+    fn handle(&self) {
+        self.dev.ack_interrupt();
+        self.waiter.wake();
     }
 }
 

@@ -15,9 +15,6 @@ use kcore::smp::MAX_CPUS;
 use kcore::sync::{BootCell, IrqCell, SpinLock};
 use mmio::{MmioRegion, MmioView};
 
-use alloc::boxed::Box;
-use irqtable::IrqHandler;
-
 use crate::devices::Probe;
 
 /// Adapter from the driver's trait to kcore's system-register accessors.
@@ -62,8 +59,30 @@ static FRAMES: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(usize::MAX) }
 static LOCAL: IrqCell<[Option<Trigger>; 32]> = IrqCell::new([None; 32]);
 
 const MAX_INTID: usize = gic_v3::FIRST_SPECIAL_INTID as usize;
-/// Handlers carry their own device instance (a `fn()` or a closure), see `irqtable`.
-static HANDLERS: IrqCell<irqtable::Table<MAX_INTID>> = IrqCell::new(irqtable::Table::new());
+
+/// Handles one interrupt line. The handler is a value: a driver puts its per-device state in it
+/// (the device, its wait queue) and registers one per device, instead of keeping that state in
+/// statics that allow one device only. `handle` runs in interrupt context: acknowledge the
+/// device, wake a waiter, return; no blocking and no heap allocation.
+pub trait IrqHandler: Sync {
+    fn handle(&self);
+}
+
+/// Adapter for the plain-function handlers that need no state.
+struct FnHandler(fn());
+
+impl IrqHandler for FnHandler {
+    fn handle(&self) {
+        (self.0)();
+    }
+}
+
+pub fn leak(handler: fn()) -> &'static dyn IrqHandler {
+    alloc::boxed::Box::leak(alloc::boxed::Box::new(FnHandler(handler)))
+}
+
+type HandlerTable = [Option<&'static dyn IrqHandler>; MAX_INTID];
+static HANDLERS: IrqCell<HandlerTable> = IrqCell::new([None; MAX_INTID]);
 static UNHANDLED: IrqCell<u64> = IrqCell::new(0);
 
 fn gic_error(e: gic_v3::Error) -> ProbeError {
@@ -197,10 +216,15 @@ pub fn init_secondary() -> Result<(), IrqError> {
 }
 
 /// Decodes interrupt `index` of `node` and installs `handler` for it. Returns the INTID.
-pub fn register_irq(
+pub fn register_irq(node: Node<'static>, index: usize, handler: fn()) -> Result<u32, ProbeError> {
+    register_irq_with(node, index, leak(handler))
+}
+
+/// As [`register_irq`] for a handler that carries its device's state. The line must be free.
+pub fn register_irq_with(
     node: Node<'static>,
     index: usize,
-    handler: impl IrqHandler + 'static,
+    handler: &'static dyn IrqHandler,
 ) -> Result<u32, ProbeError> {
     let gic = GIC
         .get()
@@ -214,45 +238,74 @@ pub fn register_irq(
         .ok_or(ProbeError::Failed("interrupt specifier missing"))?;
     let (intid, trigger) = gic_v3::decode_specifier(spec.cells())
         .ok_or(ProbeError::Failed("unsupported interrupt specifier"))?;
-    register(intid, trigger, handler).map_err(|e| ProbeError::Failed(e.as_str()))?;
+    register_handler(intid, trigger, handler).map_err(|e| ProbeError::Failed(e.as_str()))?;
     Ok(intid)
 }
 
 /// Decodes `spec`, a specifier for the interrupt controller `parent` (a routed PCI INTx
 /// pin), and installs `handler` for it. Refuses a line that already has a handler: shared
 /// lines are not supported. Returns the INTID.
-pub fn register_exclusive(
+pub fn register_exclusive_with(
     parent: Node<'static>,
     spec: &[u32],
-    handler: impl IrqHandler + 'static,
+    handler: &'static dyn IrqHandler,
 ) -> Result<u32, IrqError> {
     let gic = GIC.get().ok_or(IrqError::NotReady)?;
     if parent.prop_u32("phandle") != Some(gic.phandle) || spec.len() != gic.cells {
         return Err(IrqError::WrongParent);
     }
     let (intid, trigger) = gic_v3::decode_specifier(spec).ok_or(IrqError::BadSpecifier)?;
-    if HANDLERS.with(|h| h.is_set(intid as usize)) {
+    if HANDLERS.with(|h| h.get(intid as usize).is_some_and(|h| h.is_some())) {
         return Err(IrqError::InUse);
     }
-    register(intid, trigger, handler)?;
+    register_handler(intid, trigger, handler)?;
     Ok(intid)
 }
 
 /// Installs `handler` for `intid` and enables it: SGIs/PPIs on this CPU (and, through
 /// `LOCAL`, on every secondary started later), SPIs routed to this CPU.
-pub fn register(
+pub fn register(intid: u32, trigger: Trigger, handler: fn()) -> Result<(), IrqError> {
+    install(intid, trigger, leak(handler), false)
+}
+
+/// Installs a stateful handler for `intid` and enables it. Refuses a line that already has a
+/// handler ([`IrqError::InUse`]): lines are not shared.
+pub fn register_handler(
     intid: u32,
     trigger: Trigger,
-    handler: impl IrqHandler + 'static,
+    handler: &'static dyn IrqHandler,
+) -> Result<(), IrqError> {
+    install(intid, trigger, handler, true)
+}
+
+/// Takes the handler off `intid`; an interrupt that still arrives is counted as unhandled. The
+/// line stays enabled in the controller (disabling needs a quiesce step this kernel has not
+/// needed yet). Returns whether there was a handler.
+pub fn release(intid: u32) -> bool {
+    HANDLERS.with(|h| h.get_mut(intid as usize).and_then(Option::take).is_some())
+}
+
+fn install(
+    intid: u32,
+    trigger: Trigger,
+    handler: &'static dyn IrqHandler,
+    exclusive: bool,
 ) -> Result<(), IrqError> {
     let gic = GIC.get().ok_or(IrqError::NotInitialised)?;
     let slot = intid as usize;
     if slot >= MAX_INTID {
         return Err(IrqError::OutOfRange);
     }
-    // A registered handler lives as long as its line can fire; there is no unregister yet.
-    let handler: irqtable::Handler = Box::leak(Box::new(handler));
-    HANDLERS.with(|h| h.install(slot, handler).map_err(|_| IrqError::OutOfRange))?;
+    let taken = HANDLERS.with(|h| {
+        if exclusive && h[slot].is_some() {
+            return false;
+        }
+        h[slot] = Some(handler);
+        true
+    });
+    if !taken {
+        return Err(IrqError::InUse);
+    }
     let result = if intid < 32 {
         let redist = local_frame(gic).ok_or(IrqError::NoRedistributorForCpu)?;
         LOCAL.with(|l| l[slot] = Some(trigger));
@@ -288,7 +341,7 @@ fn dispatch(_frame: &mut TrapFrame) {
         }
         crate::trace::event(crate::trace::Event::Irq, u64::from(intid), 0);
         // Copy the handler out so it may itself use HANDLERS (e.g. register another IRQ).
-        match HANDLERS.with(|h| h.get(intid as usize)) {
+        match HANDLERS.with(|h| h[intid as usize]) {
             Some(handler) => handler.handle(),
             None => UNHANDLED.with(|n| *n += 1),
         }

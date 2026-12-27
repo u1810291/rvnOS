@@ -18,14 +18,14 @@ Status key: done, in progress, planned. Each step is one branch from `main`, wit
 ## D2: kernel-side driver API (in progress)
 
 - Done: D2.1 block class and registry (`crates/blockdev`); D2.2 interrupt handlers that carry
-  their device instance (`crates/irqtable`; the disk driver uses it); D2.3 one `Disk` instance per virtio block
+  their device instance (`interrupts::IrqHandler`, `register_handler`, `release`; `TEST irq-context`); D2.3 one `Disk` instance per virtio block
   device (`kernel/src/block.rs`), so any number of disks bind. The suite runs two disks on
   virtio-mmio, PCI and PCI behind the SMMU (`TEST virtio-blk-multi`).
 - Limit: shared interrupt lines are refused, so a PCI disk whose INTx line is already taken
   stays unbound (QEMU `virt` routes four lines, by slot).
 - Still to do: a `Driver` trait with per-instance state, `probe`, `remove`/`shutdown`
-  (D2.2 covers the interrupt handler only; `unregister` of a handler is not built, so handlers
-  are leaked for the life of the boot).
+  (`interrupts::release` takes a handler off but leaves the line enabled in the controller;
+  `remove` needs a quiesce step first).
 - Device classes behind traits: block, character, network, input, display. Existing virtio
   drivers move onto them.
 - Consumer APIs a Pixel driver needs: clock, reset, power domain, regulator, GPIO, pinctrl.
