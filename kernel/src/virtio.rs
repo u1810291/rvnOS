@@ -164,7 +164,9 @@ impl Device {
                     _ => "interrupt registration failed",
                 }),
             Irq::Routed { parent, spec } => {
-                crate::interrupts::register_exclusive(*parent, spec.cells(), handler).map(|_| ())
+                crate::interrupts::register_exclusive(*parent, spec.cells(), handler)
+                    .map(|_| ())
+                    .map_err(|e| e.as_str())
             }
         }
     }

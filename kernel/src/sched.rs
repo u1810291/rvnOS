@@ -47,7 +47,8 @@ pub fn is_running() -> bool {
 /// On the boot CPU, after the heap and interrupt controller are up and before secondaries
 /// start: adopts the boot context as thread "boot" and creates CPU 0's idle thread.
 pub fn init() -> Result<(), &'static str> {
-    crate::interrupts::register(IPI_RESCHED, Trigger::Edge, on_resched_ipi)?;
+    crate::interrupts::register(IPI_RESCHED, Trigger::Edge, on_resched_ipi)
+        .map_err(|e| e.as_str())?;
     let boot = SCHED.with(|s| {
         let mut sched = Scheduler::new(MAX_CPUS, SLICE_TICKS);
         let tid = sched

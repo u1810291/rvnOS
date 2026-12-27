@@ -124,12 +124,59 @@ pub fn is_ready() -> bool {
     GIC.get().is_some()
 }
 
+/// Why an interrupt could not be registered or a secondary CPU's interface could not start.
+/// Contained for a device (it stays unbound), fatal for a CPU's own interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IrqError {
+    /// The controller driver is not up yet.
+    NotInitialised,
+    NotReady,
+    NoRedistributor,
+    /// This CPU's redistributor frame was not found.
+    NoRedistributorForCpu,
+    /// The interrupt parent is not the GIC.
+    WrongParent,
+    BadSpecifier,
+    /// The line already has a handler (sharing is not supported).
+    InUse,
+    OutOfRange,
+    Gic(gic_v3::Error),
+}
+
+impl IrqError {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NotInitialised => "interrupt controller not initialised",
+            Self::NotReady => "interrupt controller not ready",
+            Self::NoRedistributor => "no redistributor frame",
+            Self::NoRedistributorForCpu => "no redistributor frame for this CPU",
+            Self::WrongParent => "interrupt parent is not the GIC",
+            Self::BadSpecifier => "unsupported interrupt specifier",
+            Self::InUse => "interrupt line already in use (sharing not supported)",
+            Self::OutOfRange => "INTID out of range",
+            Self::Gic(e) => e.as_str(),
+        }
+    }
+}
+
+impl core::fmt::Display for IrqError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl From<gic_v3::Error> for IrqError {
+    fn from(e: gic_v3::Error) -> Self {
+        Self::Gic(e)
+    }
+}
+
 /// On a secondary CPU: bring up its redistributor and CPU interface and enable every SGI/PPI
 /// the boot CPU registered.
-pub fn init_secondary() -> Result<(), &'static str> {
-    let gic = GIC.get().ok_or("interrupt controller not initialised")?;
-    init_this_cpu(gic).map_err(|e| e.as_str())?;
-    let redist = local_frame(gic).ok_or("no redistributor frame")?;
+pub fn init_secondary() -> Result<(), IrqError> {
+    let gic = GIC.get().ok_or(IrqError::NotInitialised)?;
+    init_this_cpu(gic)?;
+    let redist = local_frame(gic).ok_or(IrqError::NoRedistributor)?;
     let local = LOCAL.with(|l| *l);
     for (intid, trigger) in local
         .iter()
@@ -141,7 +188,7 @@ pub fn init_secondary() -> Result<(), &'static str> {
         } else {
             redist.enable_ppi(intid, trigger)
         };
-        r.map_err(|e| e.as_str())?;
+        r?;
     }
     Ok(())
 }
@@ -160,7 +207,7 @@ pub fn register_irq(node: Node<'static>, index: usize, handler: fn()) -> Result<
         .ok_or(ProbeError::Failed("interrupt specifier missing"))?;
     let (intid, trigger) = gic_v3::decode_specifier(spec.cells())
         .ok_or(ProbeError::Failed("unsupported interrupt specifier"))?;
-    register(intid, trigger, handler).map_err(ProbeError::Failed)?;
+    register(intid, trigger, handler).map_err(|e| ProbeError::Failed(e.as_str()))?;
     Ok(intid)
 }
 
@@ -171,15 +218,14 @@ pub fn register_exclusive(
     parent: Node<'static>,
     spec: &[u32],
     handler: fn(),
-) -> Result<u32, &'static str> {
-    let gic = GIC.get().ok_or("interrupt controller not ready")?;
+) -> Result<u32, IrqError> {
+    let gic = GIC.get().ok_or(IrqError::NotReady)?;
     if parent.prop_u32("phandle") != Some(gic.phandle) || spec.len() != gic.cells {
-        return Err("interrupt parent is not the GIC");
+        return Err(IrqError::WrongParent);
     }
-    let (intid, trigger) =
-        gic_v3::decode_specifier(spec).ok_or("unsupported interrupt specifier")?;
+    let (intid, trigger) = gic_v3::decode_specifier(spec).ok_or(IrqError::BadSpecifier)?;
     if HANDLERS.with(|h| h.get(intid as usize).is_some_and(|h| h.is_some())) {
-        return Err("interrupt line already in use (sharing not supported)");
+        return Err(IrqError::InUse);
     }
     register(intid, trigger, handler)?;
     Ok(intid)
@@ -187,15 +233,15 @@ pub fn register_exclusive(
 
 /// Installs `handler` for `intid` and enables it: SGIs/PPIs on this CPU (and, through
 /// `LOCAL`, on every secondary started later), SPIs routed to this CPU.
-pub fn register(intid: u32, trigger: Trigger, handler: fn()) -> Result<(), &'static str> {
-    let gic = GIC.get().ok_or("interrupt controller not initialised")?;
+pub fn register(intid: u32, trigger: Trigger, handler: fn()) -> Result<(), IrqError> {
+    let gic = GIC.get().ok_or(IrqError::NotInitialised)?;
     let slot = intid as usize;
     if slot >= MAX_INTID {
-        return Err("INTID out of range");
+        return Err(IrqError::OutOfRange);
     }
     HANDLERS.with(|h| h[slot] = Some(handler));
     let result = if intid < 32 {
-        let redist = local_frame(gic).ok_or("no redistributor frame for this CPU")?;
+        let redist = local_frame(gic).ok_or(IrqError::NoRedistributorForCpu)?;
         LOCAL.with(|l| l[slot] = Some(trigger));
         if intid < 16 {
             redist.enable_sgi(intid)
@@ -206,7 +252,7 @@ pub fn register(intid: u32, trigger: Trigger, handler: fn()) -> Result<(), &'sta
         let route = gic_v3::irouter_value(kcore::cpu::affinity());
         DIST_LOCK.with(|| gic.dist.enable_spi(intid, trigger, route))
     };
-    result.map_err(|e| e.as_str())
+    Ok(result?)
 }
 
 /// Sends SGI `intid` to the CPU with packed affinity `affinity`.
