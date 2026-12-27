@@ -1,6 +1,6 @@
 # Writing a driver
 
-This describes the model that exists today (D1, plus D2.1 and D2.2). The rest of D2 (a `Driver`
+This describes the model that exists today (D1, plus D2.1 to D2.3). The rest of D2 (a `Driver`
 trait with `probe`/`remove`) will change the recipe below.
 
 ## Rules
@@ -49,6 +49,7 @@ trait with `probe`/`remove`) will change the recipe below.
 
 ## Limits today
 
-One instance per driver (state is a static); interrupt handlers may carry their device
+One instance per driver (state is a static), except disks: `kernel/src/block.rs` is the model for
+per-instance state (D2.3); interrupt handlers may carry their device
 (`irqtable::IrqHandler`, D2.2) but are never unregistered; no
 remove, suspend or resume; no clock, reset or regulator consumer API. See INVESTIGATION.md.

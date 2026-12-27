@@ -109,8 +109,12 @@ mod tests {
 
     #[test]
     fn handler_runs_against_its_own_instance() {
-        let a = leak(Counter { hits: AtomicU32::new(0) });
-        let b = leak(Counter { hits: AtomicU32::new(0) });
+        let a = leak(Counter {
+            hits: AtomicU32::new(0),
+        });
+        let b = leak(Counter {
+            hits: AtomicU32::new(0),
+        });
         let mut t = Table::<8>::new();
         t.install(2, a).unwrap();
         t.install(5, b).unwrap();
@@ -143,8 +147,12 @@ mod tests {
 
     #[test]
     fn exclusive_install_refuses_a_taken_line() {
-        let a = leak(Counter { hits: AtomicU32::new(0) });
-        let b = leak(Counter { hits: AtomicU32::new(0) });
+        let a = leak(Counter {
+            hits: AtomicU32::new(0),
+        });
+        let b = leak(Counter {
+            hits: AtomicU32::new(0),
+        });
         let mut t = Table::<4>::new();
         t.install_exclusive(1, a).unwrap();
         assert_eq!(t.install_exclusive(1, b), Err(Error::InUse));
@@ -155,7 +163,9 @@ mod tests {
 
     #[test]
     fn out_of_range_is_an_error_not_a_panic() {
-        let a = leak(Counter { hits: AtomicU32::new(0) });
+        let a = leak(Counter {
+            hits: AtomicU32::new(0),
+        });
         let mut t = Table::<4>::new();
         assert_eq!(t.install(4, a), Err(Error::OutOfRange));
         assert_eq!(t.install_exclusive(99, a), Err(Error::OutOfRange));
@@ -165,7 +175,9 @@ mod tests {
 
     #[test]
     fn remove_frees_the_line() {
-        let a = leak(Counter { hits: AtomicU32::new(0) });
+        let a = leak(Counter {
+            hits: AtomicU32::new(0),
+        });
         let mut t = Table::<4>::new();
         t.install(0, a).unwrap();
         assert!(t.remove(0).is_some());

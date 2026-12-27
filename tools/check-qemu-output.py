@@ -4,6 +4,8 @@
   disk IMAGE                 the kernel's virtio-blk-write test left its tag in the last
                              sector (kernel/src/selftest.rs DISK_WRITE_TAG), rest of the
                              sector (j mod 256) ^ 0xa5
+  disk-id IMAGE              the virtio-blk-multi test left this disk's identity (tag and size
+                             in sectors) in the second-to-last sector (DISK_ID_TAG)
   screen PPM X,Y=RRGGBB ...  pixels of a QEMU `screendump` (binary PPM, P6)
 """
 import sys
@@ -18,6 +20,13 @@ def disk(path):
     want[: len(TAG)] = TAG
     if last != bytes(want):
         sys.exit(f"{path}: last sector does not hold the self-test write")
+
+
+def disk_id(path):
+    data = open(path, "rb").read()
+    want = b"D2 disk identity" + (len(data) // 512).to_bytes(8, "little")
+    if data[-1024:-512] != want.ljust(512, b"\0"):
+        sys.exit(f"{path}: second-to-last sector does not hold this disk's identity")
 
 
 def screen(path, checks):
@@ -55,6 +64,8 @@ def screen(path, checks):
 
 if sys.argv[1] == "disk":
     disk(sys.argv[2])
+elif sys.argv[1] == "disk-id":
+    disk_id(sys.argv[2])
 elif sys.argv[1] == "screen":
     screen(sys.argv[2], sys.argv[3:])
 else:

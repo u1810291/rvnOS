@@ -135,6 +135,11 @@ impl Registry {
         self.devices.iter().next().map(|(i, d)| (*i, d.clone()))
     }
 
+    /// The devices present, in the order they were registered.
+    pub fn ids(&self) -> impl Iterator<Item = Id> + '_ {
+        self.devices.keys().copied()
+    }
+
     pub fn len(&self) -> usize {
         self.devices.len()
     }
@@ -190,6 +195,7 @@ mod tests {
         let c = r.register(Arc::new(RamDisk::new(2)));
         assert_ne!(c, a, "an id must not be reused");
         assert_eq!(r.first().unwrap().0, b);
+        assert_eq!(r.ids().collect::<Vec<_>>(), [b, c], "registration order");
     }
 
     #[test]
