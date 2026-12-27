@@ -36,6 +36,7 @@ mod cmdline;
 mod console;
 mod crashtest;
 mod devices;
+mod disks;
 mod display;
 mod dma;
 mod fatal;
