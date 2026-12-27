@@ -34,6 +34,8 @@ displaydev.workspace = true
 inputdev.workspace = true
 virtio-gpu.workspace = true
 virtio-input.workspace = true
+vfs.workspace = true
+ext2.workspace = true
 benchcore = { path = "../crates/benchcore" }
 
 [lints]

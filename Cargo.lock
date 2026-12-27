@@ -40,6 +40,14 @@ name = "elf"
 version = "0.1.0"
 
 [[package]]
+name = "ext2"
+version = "0.1.0"
+dependencies = [
+ "blockdev",
+ "vfs",
+]
+
+[[package]]
 name = "fdt"
 version = "0.1.0"
 
@@ -75,6 +83,7 @@ dependencies = [
  "devgraph",
  "displaydev",
  "elf",
+ "ext2",
  "fdt",
  "gic-v3",
  "hal",
@@ -89,6 +98,7 @@ dependencies = [
  "samsung-uart",
  "sched",
  "smmu-v3",
+ "vfs",
  "virtio",
  "virtio-blk",
  "virtio-gpu",
@@ -156,6 +166,10 @@ version = "0.1.0"
 dependencies = [
  "mmio",
 ]
+
+[[package]]
+name = "vfs"
+version = "0.1.0"
 
 [[package]]
 name = "virtio"

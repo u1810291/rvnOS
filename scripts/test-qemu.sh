@@ -156,6 +156,33 @@ for config in "mmio --devices" "pci-direct --pci --no-iommu" "pci-smmu --pci"; d
     '[[ $status -eq 0 ]] && grep -q "SELFTEST: PASS" "$log" && grep -q "TEST virtio-blk-multi: PASS" "$log" && python3 tools/check-qemu-output.py disk-id "$OUT/disk.img" && python3 tools/check-qemu-output.py disk-id "$OUT/disk2.img"'
 done
 
+# Files from disk (P1): a copy of an ext2 image as the root filesystem, on every transport. The
+# self-test writes to every disk, so these tests have their own boot argument, and the image
+# must be unchanged afterwards.
+fs_image=crates/fs/ext2/tests/images/ext2-1k.img
+fs_rows() { # reads $log
+  local test
+  for test in fs-read fs-errors fs-concurrent fs-close-on-exit fs-unbind; do
+    grep -q "TEST $test: PASS" "$log" || return 1
+  done
+}
+for config in "mmio --devices" "pci-direct --pci --no-iommu" "pci-smmu --pci"; do
+  read -r name args <<<"$config"
+  log="$OUT/fs-$name.log"; status=0
+  cp "$fs_image" "$OUT/ext2.img"
+  # shellcheck disable=SC2086
+  scripts/qemu.sh --smp 4 $args --disk "$OUT/ext2.img" --append "root=0 fstest poweroff" --timeout 60 </dev/null >"$log" 2>&1 || status=$?
+  check "files from disk ($name)" \
+    '[[ $status -eq 0 ]] && grep -q "boot: root filesystem ext2 on disk 0" "$log" && grep -q "FSTEST: PASS" "$log" && ! grep -q "KERNEL PANIC" "$log" && fs_rows && cmp -s "$fs_image" "$OUT/ext2.img"'
+done
+
+# A root= disk that is not ext2 is reported, and boot goes on.
+log="$OUT/fs-not-ext2.log"; status=0
+python3 tools/make-test-disk.py "$OUT/disk.img"
+scripts/qemu.sh --smp 4 --devices --disk "$OUT/disk.img" --append "root=0 poweroff" --timeout 60 </dev/null >"$log" 2>&1 || status=$?
+check "root= naming a disk without ext2 is reported" \
+  '[[ $status -eq 0 ]] && grep -q "boot: no root filesystem: disk 0: not an ext2 filesystem" "$log" && grep -q "power: PSCI SYSTEM_OFF" "$log" && ! grep -q "KERNEL PANIC" "$log"'
+
 # Two displays (D2.7): a second virtio GPU, on virtio-mmio and on PCI behind the SMMU (there
 # it takes the slot after the keyboard, whose INTx line no other driven function uses).
 for config in "mmio --devices virtio-gpu-device" "pci-smmu --pci virtio-gpu-pci,disable-legacy=on,romfile=,iommu_platform=on"; do
@@ -303,6 +330,30 @@ for config in "mmio --devices virtio-keyboard-device" "pci-smmu --pci virtio-key
   check "keys through a rebound input device ($name)" \
     '[[ $status -eq 0 ]] && ! grep -q -e "KERNEL PANIC" -e "^refused:" "$log" && awk "/^ok/ {ok++} /key 30 pressed/ {a = a ok} /key 48 pressed/ {b = b ok} END {exit !(a == \"1\" && b == \"3\")}" "$log"'
 done
+
+# The shell reads the root filesystem: ls and cat typed on the console.
+log="$OUT/fs-shell.log"; status=0
+fifo="$(mktemp -u "${TMPDIR:-/tmp}/qemu-console.XXXXXX")"
+mkfifo "$fifo"
+exec 3<>"$fifo" # the shell's input, held open
+cp "$fs_image" "$OUT/ext2.img"
+# No --timeout: qemu.sh would run QEMU in the background, without this input.
+scripts/qemu.sh --smp 4 --devices --disk "$OUT/ext2.img" --append "root=0" <"$fifo" >"$log" 2>&1 &
+qpid=$!
+if log_has "shell: type" 1; then
+  printf 'ls /\r' >&3
+  log_has " pattern.bin" 1 || true
+  printf 'cat /hello.txt\r' >&3
+  log_has "Hello from ext2!" 1 || true
+  printf 'poweroff\r' >&3
+fi
+for _ in $(seq 1 100); do kill -0 "$qpid" 2>/dev/null || break; sleep 0.1; done
+kill -KILL "$qpid" 2>/dev/null || true
+wait "$qpid" || status=$?
+exec 3>&-
+rm -f "$fifo"
+check "shell ls and cat on the root filesystem" \
+  '[[ $status -eq 0 ]] && grep -Eq "^d +[0-9]+ dir" "$log" && grep -Eq "^- +17 hello.txt" "$log" && grep -Eq "^- +100000 pattern.bin" "$log" && grep -Eq "^l +9 link" "$log" && grep -q "^Hello from ext2!" "$log" && cmp -s "$fs_image" "$OUT/ext2.img"'
 
 # SPI interrupt path end to end: PL031 alarm (SPI) -> GIC distributor -> handler; the same
 # slow run does the 1,000,000-round lost-wake-up test (K5 acceptance).

@@ -41,6 +41,9 @@ mod display;
 mod displays;
 mod dma;
 mod fatal;
+mod files;
+mod fs;
+mod fstest;
 mod gpio;
 mod input;
 mod inputs;
@@ -102,6 +105,7 @@ fn boot(info: &'static BootInfo) -> ! {
     power::init(
         &fdt,
         cmdline.has("selftest")
+            || cmdline.has("fstest")
             || cmdline.has("poweroff")
             || cmdline.has("bench")
             || cmdline.has("benchsleep"),
@@ -156,10 +160,18 @@ fn boot(info: &'static BootInfo) -> ! {
         timeline::since_entry_us("ready")
     );
 
+    // Disk reads sleep, so mounting needs the scheduler.
+    if sched::is_running() {
+        fs::mount_root(cmdline.value("root"));
+    }
     if cmdline.has("selftest") {
         let ok = selftest::run(&fdt, Some(info), cmdline.has("selftest.slow"));
         timeline::print();
         kprintln!("SELFTEST: {}", if ok { "PASS" } else { "FAIL" });
+    }
+    if cmdline.has("fstest") {
+        let ok = fstest::run();
+        kprintln!("FSTEST: {}", if ok { "PASS" } else { "FAIL" });
     }
     if cmdline.has("bench") {
         bench::run();

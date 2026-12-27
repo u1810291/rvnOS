@@ -1,0 +1,9 @@
+[package]
+name = "vfs"
+description = "Files as the kernel sees them: inode and filesystem traits, path walk, open files and the descriptor table"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

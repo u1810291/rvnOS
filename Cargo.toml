@@ -13,6 +13,8 @@ members = [
     "crates/blockdev",
     "crates/displaydev",
     "crates/inputdev",
+    "crates/vfs",
+    "crates/fs/ext2",
     "crates/sched",
     "crates/elf",
     "crates/benchcore",
@@ -42,6 +44,8 @@ default-members = [
     "crates/blockdev",
     "crates/displaydev",
     "crates/inputdev",
+    "crates/vfs",
+    "crates/fs/ext2",
     "crates/sched",
     "crates/elf",
     "crates/drivers/pl011",
@@ -73,6 +77,8 @@ devgraph = { path = "crates/devgraph" }
 blockdev = { path = "crates/blockdev" }
 displaydev = { path = "crates/displaydev" }
 inputdev = { path = "crates/inputdev" }
+vfs = { path = "crates/vfs" }
+ext2 = { path = "crates/fs/ext2" }
 sched = { path = "crates/sched" }
 elf = { path = "crates/elf" }
 kcore = { path = "crates/kcore" }

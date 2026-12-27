@@ -20,9 +20,34 @@ pub mod sys {
     pub const FB_MAP: u64 = 8;
     pub const FB_FLUSH: u64 = 9;
     pub const CLOCK: u64 = 10;
+    pub const OPEN: u64 = 11;
+    pub const READ: u64 = 12;
+    pub const CLOSE: u64 = 13;
+    pub const LSEEK: u64 = 14;
+    pub const FSTAT: u64 = 15;
+    pub const GETDENTS: u64 = 16;
     pub const PAN_PROBE: u64 = 0x100;
 
+    pub const ENOENT: i64 = -2;
     pub const EIO: i64 = -5;
+    pub const EBADF: i64 = -9;
+    pub const ENOTDIR: i64 = -20;
+    pub const EISDIR: i64 = -21;
+    pub const EMFILE: i64 = -24;
+    pub const EROFS: i64 = -30;
+    pub const ENAMETOOLONG: i64 = -36;
+    pub const EOPNOTSUPP: i64 = -95;
+
+    /// `lseek`: where the offset counts from.
+    pub const SEEK_SET: u64 = 0;
+    pub const SEEK_CUR: u64 = 1;
+    pub const SEEK_END: u64 = 2;
+
+    /// `d_type` values of a directory record.
+    pub const DT_UNKNOWN: u8 = 0;
+    pub const DT_DIR: u8 = 4;
+    pub const DT_REG: u8 = 8;
+    pub const DT_LNK: u8 = 10;
     pub const EBUSY: i64 = -16;
     pub const ENOMEM: i64 = -12;
     pub const EFAULT: i64 = -14;
@@ -82,6 +107,112 @@ pub mod sys {
     /// 1 = the load faulted (PAN), 0 = it succeeded.
     pub fn pan_probe(addr: u64) -> i64 {
         syscall(PAN_PROBE, addr, 0, 0)
+    }
+
+    /// Opens `path` read-only; returns a descriptor or a negative error.
+    pub fn open(path: &str) -> i64 {
+        open_raw(path.as_ptr() as u64, path.len() as u64, 0)
+    }
+
+    /// `open` with an arbitrary address, length and flags.
+    pub fn open_raw(path: u64, len: u64, flags: u64) -> i64 {
+        syscall(OPEN, path, len, flags)
+    }
+
+    /// Returns the bytes read (0 at the end) or a negative error.
+    pub fn read(fd: u64, buf: &mut [u8]) -> i64 {
+        read_raw(fd, buf.as_mut_ptr() as u64, buf.len() as u64)
+    }
+
+    /// `read` with an arbitrary address: the kernel writes only where this process may.
+    pub fn read_raw(fd: u64, addr: u64, len: u64) -> i64 {
+        syscall(READ, fd, addr, len)
+    }
+
+    pub fn close(fd: u64) -> i64 {
+        syscall(CLOSE, fd, 0, 0)
+    }
+
+    /// Returns the new offset or a negative error.
+    pub fn lseek(fd: u64, offset: i64, whence: u64) -> i64 {
+        syscall(LSEEK, fd, offset as u64, whence)
+    }
+
+    /// What `fstat` reports.
+    #[derive(Debug, Clone, Copy, Default)]
+    pub struct Stat {
+        pub inode: u64,
+        pub size: u64,
+        pub mode: u32,
+        pub links: u32,
+    }
+
+    pub fn fstat(fd: u64) -> Result<Stat, i64> {
+        let mut raw = [0u8; 32];
+        let r = fstat_raw(fd, raw.as_mut_ptr() as u64);
+        if r < 0 {
+            return Err(r);
+        }
+        let word = |at: usize| u64::from_le_bytes(raw[at..at + 8].try_into().unwrap_or_default());
+        Ok(Stat {
+            inode: word(0),
+            size: word(8),
+            mode: word(16) as u32,
+            links: (word(16) >> 32) as u32,
+        })
+    }
+
+    pub fn fstat_raw(fd: u64, addr: u64) -> i64 {
+        syscall(FSTAT, fd, addr, 0)
+    }
+
+    /// One record of a directory.
+    #[derive(Debug, Clone, Copy)]
+    pub struct Dirent<'a> {
+        pub inode: u64,
+        /// The offset of the following entry.
+        pub next: i64,
+        /// One of the `DT_` values.
+        pub kind: u8,
+        pub name: &'a [u8],
+    }
+
+    /// The records one `getdents` call filled in. Ends at a record whose lengths do not hold.
+    pub struct Dirents<'a>(&'a [u8]);
+
+    impl<'a> Iterator for Dirents<'a> {
+        type Item = Dirent<'a>;
+
+        fn next(&mut self) -> Option<Dirent<'a>> {
+            let rest: &'a [u8] = self.0;
+            let length = usize::from(u16::from_le_bytes(rest.get(16..18)?.try_into().ok()?));
+            if length < 20 || !length.is_multiple_of(8) {
+                return None;
+            }
+            let record = rest.get(..length)?;
+            let name = record.get(19..)?;
+            let name = name.get(..name.iter().position(|&b| b == 0)?)?;
+            self.0 = rest.get(length..)?;
+            Some(Dirent {
+                inode: u64::from_le_bytes(record.get(..8)?.try_into().ok()?),
+                next: i64::from_le_bytes(record.get(8..16)?.try_into().ok()?),
+                kind: *record.get(18)?,
+                name,
+            })
+        }
+    }
+
+    /// The next entries of a directory, as many as fit in `buf`; none at the end.
+    pub fn getdents(fd: u64, buf: &mut [u8]) -> Result<Dirents<'_>, i64> {
+        let n = getdents_raw(fd, buf.as_mut_ptr() as u64, buf.len() as u64);
+        if n < 0 {
+            return Err(n);
+        }
+        Ok(Dirents(buf.get(..n as usize).unwrap_or(&[])))
+    }
+
+    pub fn getdents_raw(fd: u64, addr: u64, len: u64) -> i64 {
+        syscall(GETDENTS, fd, addr, len)
     }
 
     pub fn yield_now() {

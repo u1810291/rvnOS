@@ -92,7 +92,7 @@ Needed only by Pixel drivers. Not ready to approve in detail: the bindings have 
 - D3.2 onward: one API per step, tested on the host. QEMU `virt` has GPIO and a fixed clock only,
   so the rest cannot be tested on a machine until the phone is available.
 
-## P1: files from disk, read-only (size L)
+## P1: files from disk, read-only (size L, done)
 
 | Step | What | Where |
 |---|---|---|
@@ -100,6 +100,8 @@ Needed only by Pixel drivers. Not ready to approve in detail: the bindings have 
 | P1.2 | VFS: `FileSystem` and `Inode` traits, path lookup (`.`, `..`, length limits), one mount at `/`. No symbolic links at first. | `crates/vfs` (new) |
 | P1.3 | Mount the disk named by `root=` on the command line. The shell gets `ls` and `cat`. An unmountable disk is reported and boot continues. | `kernel/src/fs.rs` (new), `shell.rs` |
 | P1.4 | System calls `open`, `read`, `close`, `lseek`, `fstat`, `getdents`, and a descriptor table per process; 0 to 2 stay the console. | `process.rs`, `user/ulib` |
+
+Design: [`filesystem.md`](../design/filesystem.md).
 
 There is no block cache at first: measure, then decide. Writing files is a later step.
 

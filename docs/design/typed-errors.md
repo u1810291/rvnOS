@@ -27,6 +27,8 @@ causes apart without matching text.
 | `MemoryError` | `kernel/src/memory.rs` | `memory::{plan, init}` | bad image or DTB range, range capacity, no usable RAM, wraps `MmuError` |
 | `SpawnError` | `kernel/src/process.rs` | `process::spawn` | not an ELF, no address space, bad segment, segment outside user space, wraps `UserMapError`, no thread |
 | `displaydev::Error` | `crates/displaydev` | `displays::{fill, flush, claim}` | no display, framebuffer owned, the driver's own description (D2.8) |
+| `vfs::Error` | `crates/vfs` | `fs::{open, lookup}`, `File`, the file system calls | not found, not a directory, is a directory, name too long, I/O, corrupt, unsupported, no memory, bad descriptor, too many files, invalid, read-only (P1) |
+| `ext2::MountError` | `crates/fs/ext2` | `Ext2::mount`, reported by `fs::mount_root` (boot goes on) | not ext2, incompatible features, bad superblock, disk error, no memory (P1) |
 | `PciError` | `kernel/src/pci.rs` | `bind_virtio` | not coherent, capability layout, I/O BAR, window full, BAR claim refused, no interrupt route, IOMMU not bound, unexpected header, driver bind (carries `BindError`) |
 | `IommuError` | `kernel/src/iommu.rs` | `attach`, `attach_scratch`, `detach` | IOMMU not bound, no IOMMU, stream attached, out of ASIDs, no free stream, not attached, wraps `smmu_v3::Error` (F7) |
 | `IrqError` | `kernel/src/interrupts.rs` | `register`, `register_exclusive`, `init_secondary` | controller not up, no redistributor, wrong parent, bad specifier, line in use, INTID out of range, wraps `gic_v3::Error` (F7) |
@@ -46,7 +48,8 @@ search for read the same.
 
 A syscall returns an errno, never a typed error. The mapping is a function with an exhaustive
 `match`, so a new variant cannot compile until it is given an errno:
-`process.rs::display_errno` (`NoDisplay` is `ENODEV`, a GPU failure is `EIO`).
+`process.rs::display_errno` (`NoDisplay` is `ENODEV`, a GPU failure is `EIO`) and
+`files.rs::errno` for `vfs::Error` (the table is in [`filesystem.md`](filesystem.md)).
 
 One behaviour changed on purpose: `fb_flush` and `fill_rect` with no display bound used to return
 `EIO` for every failure; `NoDisplay` is now `ENODEV`, as `fill_rect` already returned when it checked

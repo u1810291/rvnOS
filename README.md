@@ -55,6 +55,7 @@ scripts/qemu.sh --devices      # + virtio disk, GPU and keyboard; in the QEMU mo
 scripts/qemu.sh --pci          # the same devices as PCI functions behind an SMMUv3 (--no-iommu: direct)
 scripts/qemu.sh --el2 --append "selftest"
 scripts/qemu.sh --hvf --smp 4 --append "selftest devgraph.verbose"   # real cores (Apple Silicon)
+scripts/qemu.sh --devices --disk my-ext2.img --append "root=0"   # then `ls /`, `cat PATH` (read-only)
 ```
 
 ### CI
