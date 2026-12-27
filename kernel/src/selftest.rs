@@ -106,6 +106,7 @@ pub fn run(fdt: &Fdt, info: Option<&BootInfo>, slow: bool) -> bool {
     heap_test(&mut r);
     smp_tests(&mut r);
     sched_tests(&mut r, slow);
+    idle_wakeup_test(&mut r);
     user_tests(&mut r);
     device_tests(&mut r);
 
@@ -610,6 +611,43 @@ fn wait_until(timeout_ms: u64, done: impl Fn() -> bool) -> bool {
 
 fn gone(tids: &[usize]) -> bool {
     tids.iter().all(|&t| sched::thread(t).is_none())
+}
+
+/// ENR-001: timer interrupts per CPU while the whole system is idle (the boot thread sleeps,
+/// so every CPU runs its idle thread). Reports the count; the pass limit is set by the mode.
+fn idle_wakeup_test(r: &mut Results) {
+    if !sched::is_running() || !crate::tick::running() {
+        r.skip("idle-wakeups", "scheduler or timer not running");
+        return;
+    }
+    const WINDOW_MS: u64 = 500;
+    let cpus = crate::smp::cpus().len().max(1);
+    let before: Vec<u64> = (0..cpus).map(crate::tick::fires_on).collect();
+    let t0 = kcore::timer::counter();
+    sched::sleep_ms(WINDOW_MS);
+    let elapsed = kcore::timer::counter() - t0;
+    let fires: Vec<u64> = (0..cpus)
+        .map(|c| crate::tick::fires_on(c) - before[c])
+        .collect();
+    let us = kcore::timer::ticks_to_us(elapsed, kcore::timer::frequency());
+    // Tickless: the only timer interrupt allowed is the boot thread's own sleep deadline (CPU 0),
+    // plus a little slack for a tick that was already armed when a CPU went idle. With
+    // `tick=periodic` the row only reports the baseline (about HZ per second per CPU).
+    const TICKLESS_LIMIT: u64 = 3;
+    let ok =
+        elapsed > 0 && (!crate::tick::tickless() || fires.iter().all(|&f| f <= TICKLESS_LIMIT));
+    r.check(
+        "idle-wakeups",
+        ok,
+        format_args!(
+            "timer interrupts per CPU in {us} us idle: {fires:?} ({})",
+            if crate::tick::tickless() {
+                "tickless"
+            } else {
+                "periodic"
+            }
+        ),
+    );
 }
 
 fn sched_tests(r: &mut Results, slow: bool) {

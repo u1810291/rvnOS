@@ -203,6 +203,15 @@ log="$OUT/nosmp.log"; status=0
 scripts/qemu.sh --smp 4 --append "selftest poweroff nosmp" --timeout 30 </dev/null >"$log" 2>&1 || status=$?
 check "nosmp on 4 CPUs" '[[ $status -eq 0 ]] && grep -q "SELFTEST: PASS" "$log" && ! grep -q "CPUs ready" "$log"'
 
+# Tickless idle (F2): idle CPUs take (almost) no timer interrupts; tick=periodic is the rollback
+# and must keep the old rate (the row then only reports the baseline).
+log="$OUT/tickless.log"; status=0
+scripts/qemu.sh --smp 4 --append "selftest poweroff" --timeout 60 </dev/null >"$log" 2>&1 || status=$?
+check "tickless idle (-smp 4)" '[[ $status -eq 0 ]] && grep -q "SELFTEST: PASS" "$log" && grep -q "idle-wakeups: PASS.*(tickless)" "$log"'
+log="$OUT/tickperiodic.log"; status=0
+scripts/qemu.sh --smp 4 --append "selftest poweroff tick=periodic" --timeout 60 </dev/null >"$log" 2>&1 || status=$?
+check "tick=periodic rollback (-smp 4)" '[[ $status -eq 0 ]] && grep -q "SELFTEST: PASS" "$log" && grep -q "idle-wakeups: PASS.*(periodic)" "$log"'
+
 # Failure path: an unhandled exception must be reported and must not hang.
 log="$OUT/crashtest.log"; status=0
 scripts/qemu.sh --append "crashtest poweroff" --timeout 30 </dev/null >"$log" 2>&1 || status=$?
