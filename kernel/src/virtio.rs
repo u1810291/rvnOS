@@ -6,7 +6,7 @@
 //!
 //! A driven device must be DMA-coherent (QEMU `virt` marks every virtio-mmio node
 //! `dma-coherent`, and its PCIe host bridge): the DMA buffers get no cache maintenance.
-//! Every disk and display is bound; only the first input device is.
+//! Every disk, display and input device is bound, each as an instance of its own.
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -344,7 +344,7 @@ pub fn bind(dev: Device) -> Result<Arc<dyn Driver>, BindError> {
     match dev.device_id {
         virtio_blk::DEVICE_ID => crate::block::probe(dev).map_err(BindError::Block),
         virtio_gpu::DEVICE_ID => crate::display::probe(dev).map_err(BindError::Display),
-        _ => crate::input::bind(dev).map_err(BindError::Input),
+        _ => crate::input::probe(dev).map_err(BindError::Input),
     }
 }
 

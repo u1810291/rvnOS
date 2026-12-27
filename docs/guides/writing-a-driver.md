@@ -1,7 +1,7 @@
 # Writing a driver
 
 This describes the model that exists today (D1, and D2 up to the
-removable virtio disk and display, D2.7 tasks A and B).
+removable virtio drivers, D2.7).
 
 ## Rules
 
@@ -97,6 +97,10 @@ Interrupts and teardown:
   under its lock.
 - A driver probed after boot waits in a thread. Call `Waiter::arm` before starting the device, or its
   interrupt wakes nobody and every command runs to its timeout.
+- Decide "is there a device?" and "wake me" under one lock. Checked apart, a reader can miss the
+  removal and sleep for good.
+- Attach the handler before starting the device, and drain the device once after installing the
+  driver: an edge-triggered line does not repeat an interrupt that found no driver.
 - Treat a repeated button edge as contact bounce before giving it a meaning of its own.
 
 Disks and shared resources:
@@ -120,7 +124,7 @@ Tests:
 
 ## Limits today
 
-Drivers listed as `fixed` in `DRIVERS` stay for the whole boot. The virtio input driver
-still has one instance and refuses removal (D2.7 task C). There is no suspend or resume hook, and no clock, reset or regulator consumer
+Drivers listed as `fixed` in `DRIVERS` stay for the whole boot: the interrupt
+controller, timer, SMMU and PCI host bridge. There is no suspend or resume hook, and no clock, reset or regulator consumer
 API. Interrupt lines are not shared. See
 [the plan](../plans/driver-and-linux-parity-plan.md).

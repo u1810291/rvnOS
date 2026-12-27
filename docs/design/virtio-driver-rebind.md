@@ -1,6 +1,6 @@
 # Removing and rebinding virtio drivers (D2.7)
 
-Status (2026-12-27): **tasks A (framework and disk) and B (display) implemented; input (C) not yet.**
+Status (2026-12-27): **implemented.** Tasks: A (framework and disk), B (display), C (input).
 Step D2.7 of
 [`driver-and-linux-parity-plan.md`](../plans/driver-and-linux-parity-plan.md).
 
@@ -71,10 +71,18 @@ Two rules this depends on:
 
 ## Input (task C)
 
-One instance per device, all feeding one event queue. When the last device goes, readers asleep in
-`read_input` are woken and get an error.
+One instance per device, all feeding one event queue.
 
-Until task C is done, input uses a leaked instance that refuses removal.
+- The number of devices is kept in the queue, under the same lock as the sleeping reader. A reader
+  checks for a device and registers itself in one step; otherwise the last device could go in between
+  and the reader would sleep for good.
+- When the last device goes, the sleeping reader is woken and gets "no device". Events already queued
+  are delivered first.
+- There is one reader slot. A second reader takes it and wakes the first, which returns with nothing.
+- The probe drains the device once after installing the driver. An interrupt that came earlier was
+  acknowledged with nothing to drain, and virtio-mmio lines are edge-triggered.
+
+A key held down while its keyboard is removed gets no release event.
 
 ## Tests
 
@@ -90,10 +98,16 @@ Until task C is done, input uses a leaked instance that refuses removal.
 | `display-unbind-mapped` (new) | refused while a process owns the framebuffer, allowed after it exits |
 | `virtio-gpu-multi` (new) | two displays; removing the first leaves the second active |
 | `map-shared-conflict` (new) | a mapping that collides leaves nothing behind |
-| Input (task C) | two devices bind; a sleeping reader wakes |
+| `input-rebind`, `-unbind-refused`, `-probe-undo` (new) | as for the disk; the event queue is not allocated again |
+| `input-unbind-reader`, `-two-readers` (new) | a sleeping reader is woken by the last removal, or by a second reader |
+| `input-reader-race` (new) | 256 removals while a reader enters `read`: none sleeps for good |
+| `virtio-input-multi` (new) | two keyboards: the service stays while either is bound |
+| keys through a rebound input device (new) | a real key press reaches `init` through a keyboard that was removed and bound again |
 
 All run on virtio-mmio, PCI, and PCI behind the SMMU (the PCI graph test on PCI only).
 
 Not tested: the 1 s deadline in `unbind`, a failed domain detach, a shutdown racing an
 unbind, a refused display removal while processes claim it, and in QEMU the TLB invalidation after a
-mapping fails part way (the page-table part has host tests).
+mapping fails part way (the page-table part has host tests). No test notices if the probe's drain is
+left out. `input-reader-race` depends on timing: with the bug put back it failed in 8 of 12 boots, so
+one pass is not proof.
