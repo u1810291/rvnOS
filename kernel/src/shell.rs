@@ -6,10 +6,14 @@ use alloc::vec::Vec;
 
 use fdt::Fdt;
 
+use crate::process::Pid;
+
 pub fn run(fdt: &Fdt) -> ! {
     kprintln!("shell: type 'help'");
     let mut line = [0u8; 64];
     let mut len = 0;
+    // The programs `run` started that are not yet reported.
+    let mut started = Vec::new();
     kprint!("> ");
     loop {
         if crate::sched::is_running() {
@@ -23,8 +27,10 @@ pub fn run(fdt: &Fdt) -> ! {
             match byte {
                 b'\r' | b'\n' => {
                     kprintln!();
-                    execute(core::str::from_utf8(&line[..len]).unwrap_or(""), fdt);
+                    let command = core::str::from_utf8(&line[..len]).unwrap_or("");
+                    execute(command, fdt, &mut started);
                     len = 0;
+                    report_finished(&mut started);
                     kprint!("> ");
                 }
                 0x08 | 0x7f if len > 0 => {
@@ -125,8 +131,20 @@ fn print_file(path: &str) -> Result<(), vfs::Error> {
     }
 }
 
+/// Says once how each of the shell's programs ended, and removes it.
+fn report_finished(started: &mut Vec<Pid>) {
+    started.retain(|&pid| match crate::process::reap(pid) {
+        Some(status) => {
+            kprintln!("pid {pid} exited: {status:?}");
+            false
+        }
+        None => crate::process::status(pid).is_some(),
+    });
+}
+
 /// `run PATH [ARGS...]`: starts the program and prints its pid. argv[0] is the path.
-fn run_program(words: &str) {
+fn run_program(words: &str, running: &mut Vec<Pid>) {
+    report_finished(running);
     let mut args = proc::ArgBlock::new();
     let mut words = words.split_ascii_whitespace();
     let Some(path) = words.next() else {
@@ -141,12 +159,18 @@ fn run_program(words: &str) {
             crate::process::spawn_path(path.as_bytes(), &args, crate::process::next_cpu())
         });
     match started {
-        Ok(pid) => kprintln!("started pid {pid}"),
+        Ok(pid) => {
+            kprintln!("started pid {pid}");
+            // Without memory to remember it, its entry just stays.
+            if running.try_reserve(1).is_ok() {
+                running.push(pid);
+            }
+        }
         Err(e) => kprintln!("run: {e}"),
     }
 }
 
-fn execute(command: &str, fdt: &Fdt) {
+fn execute(command: &str, fdt: &Fdt, started: &mut Vec<Pid>) {
     match command.trim() {
         "" => {}
         "help" => kprintln!(
@@ -225,7 +249,7 @@ fn execute(command: &str, fdt: &Fdt) {
             Some(("bind", path)) => report(crate::devices::bind(path.trim())),
             Some(("ls", path)) => ls(path.trim()),
             Some(("cat", path)) => cat(path.trim()),
-            Some(("run", words)) => run_program(words),
+            Some(("run", words)) => run_program(words, started),
             _ => kprintln!("unknown command: {other}"),
         },
     }

@@ -28,9 +28,12 @@ pub mod sys {
     pub const FSTAT: u64 = 15;
     pub const GETDENTS: u64 = 16;
     pub const SPAWN: u64 = 17;
+    pub const WAIT: u64 = 18;
     pub const PAN_PROBE: u64 = 0x100;
 
     pub const ENOENT: i64 = -2;
+    pub const EINTR: i64 = -4;
+    pub const ECHILD: i64 = -10;
     pub const EIO: i64 = -5;
     pub const E2BIG: i64 = -7;
     pub const ENOEXEC: i64 = -8;
@@ -239,6 +242,47 @@ pub mod sys {
     /// `spawn` with arbitrary addresses and lengths.
     pub fn spawn_raw(path: u64, len: u64, args: u64, args_len: u64) -> i64 {
         syscall4(SPAWN, path, len, args, args_len)
+    }
+
+    /// `wait`: any child.
+    pub const ANY: i64 = -1;
+
+    /// Sleeps until the child `pid` (or [`ANY`]) has finished and removes it: its pid and
+    /// status word (see [`exited`], [`killed`]).
+    pub fn wait(pid: i64) -> Result<(u64, u32), i64> {
+        let mut status = 0u32;
+        let r = wait_raw(pid as u64, core::ptr::from_mut(&mut status) as u64, 0);
+        if r < 0 {
+            Err(r)
+        } else {
+            Ok((r as u64, status))
+        }
+    }
+
+    /// [`wait`] without sleeping: `None` while no such child has finished.
+    pub fn try_wait(pid: i64) -> Result<Option<(u64, u32)>, i64> {
+        let mut status = 0u32;
+        let r = wait_raw(pid as u64, core::ptr::from_mut(&mut status) as u64, 1);
+        match r {
+            0 => Ok(None),
+            r if r < 0 => Err(r),
+            r => Ok(Some((r as u64, status))),
+        }
+    }
+
+    /// `wait` with arbitrary arguments; `status` is an address, 0 for none.
+    pub fn wait_raw(pid: u64, status: u64, flags: u64) -> i64 {
+        syscall(WAIT, pid, status, flags)
+    }
+
+    /// The exit code in a status word, `None` if the process was killed.
+    pub fn exited(status: u32) -> Option<u8> {
+        (status & 0x7f == 0).then_some((status >> 8) as u8)
+    }
+
+    /// Whether the kernel killed the process.
+    pub fn killed(status: u32) -> bool {
+        status & 0x7f == 9
     }
 
     pub fn yield_now() {

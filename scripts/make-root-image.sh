@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Makes the root filesystem image the kernel's tests boot with: the files of the ext2 test
 # images (tools/ext2-common.sh), the user programs as built now (/sbin/init, /bin/args,
-# /bin/spawner, /bin/tpidr) and programs that must be refused or are written by hand.
+# /bin/spawner, /bin/tpidr, /bin/waiter) and programs that must be refused or are written by hand.
 # Usage: scripts/make-root-image.sh OUT
 # Needs e2fsprogs (mke2fs, e2fsck); without it: exit status 3.
 set -euo pipefail
@@ -27,7 +27,7 @@ src="$work/src"
 ext2_content "$src"
 mkdir -p "$src/sbin" "$src/bin"
 cp "$built/init" "$src/sbin/init"
-for program in args spawner tpidr; do
+for program in args spawner tpidr waiter; do
     cp "$built/$program" "$src/bin/$program"
 done
 if [[ -x $strip ]]; then
@@ -56,6 +56,10 @@ def exits(status):
 files = {
     "code1": elf(exits(11)),
     "code2": elf(exits(22)),
+    # udf #0 (the all-zero word, permanently undefined): killed at once.
+    "crash": elf(struct.pack("<I", 0)),
+    # b . (A64 unconditional branch to itself): runs until killed.
+    "spin": elf(struct.pack("<I", 0x14000000)),
     # 32 MiB of memory from a few bytes of file.
     "big": elf(exits(0), memsz=32 << 20),
     # Writable and executable: never loaded.

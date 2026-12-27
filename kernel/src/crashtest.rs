@@ -194,7 +194,7 @@ fn spawn_workload() -> Result<bool, crate::process::SpawnError> {
     let cpus = crate::smp::cpus().len().max(1);
     let cpu = if cpus > 1 { 1 } else { 0 };
     let pid = crate::process::spawn("hello", crate::process::INIT_ELF, cpu, 0, 0)?;
-    Ok(crate::process::wait(pid, 5000) == Some(crate::process::Status::Exited(0)))
+    Ok(crate::process::wait_reap(pid, 5000) == Some(crate::process::Status::Exited(0)))
 }
 
 fn allocfail(arg: Option<&str>) -> ! {

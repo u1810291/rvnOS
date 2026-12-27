@@ -164,7 +164,8 @@ fs_image="$OUT/root.img"
 fs_rows() { # reads $log
   local test
   for test in fs-read fs-errors fs-concurrent fs-close-on-exit spawn-path spawn-errors \
-    spawn-from-user spawn-leak tpidr icache fs-unbind; do
+    spawn-from-user spawn-leak wait-status wait-sleep wait-errors wait-kill orphans spawn-storm \
+    wait-race tpidr icache fs-unbind; do
     grep -q "TEST $test: PASS" "$log" || return 1
   done
 }

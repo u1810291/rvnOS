@@ -266,6 +266,8 @@ routines use `LDTR`/`STTR`, which PAN does not affect.
   - files (read-only, [`filesystem.md`](filesystem.md)): `open`, `read`, `close`, `lseek`,
     `fstat`, `getdents`, with a descriptor table per process;
   - `spawn(path, len, args, args_len)`: starts a program from disk and returns its pid;
+  - `wait(pid, status, flags)`: takes the status of a finished child and removes it
+    ([`processes-from-disk.md`](processes-from-disk.md); the table is `crates/proctable`);
   - `read_input`: blocking, evdev-style events stamped in µs since kernel entry;
   - `display_info`;
   - `fb_map(va)`: maps the framebuffer read-write into the caller, which becomes the

@@ -1,8 +1,8 @@
 # Programs from disk: spawn, wait, exec, fork (P2)
 
 Status: design for plan step P2 in
-[`driver-and-linux-parity-plan.md`](../plans/driver-and-linux-parity-plan.md). P2.1 and P2.3
-implemented; `wait`, `exec` and `fork` are not. Files are read through the layer of
+[`driver-and-linux-parity-plan.md`](../plans/driver-and-linux-parity-plan.md). P2.1, P2.2 and P2.3
+implemented; `exec` and `fork` are not. Files are read through the layer of
 [`filesystem.md`](filesystem.md).
 
 ## What was wrong before (fixed)
@@ -54,6 +54,23 @@ After the last write the loader calls `AddressSpace::sync_instructions`.
   the input class. A kill wakes it: `EINTR`, then the process ends.
 - If the status address is bad, `EFAULT` and the child is not removed.
 - Status word: exit code (low 8 bits) << 8, or 9 for a killed process: the Linux layout.
+- `init` does not adopt orphans: they are removed as they end.
+
+As implemented (`crates/proctable`, `kernel/src/process.rs`):
+
+- The table holds at most 256 entries, running and finished together. `spawn` then gives `EAGAIN`,
+  checked before the file is read and again at insert.
+- An entry nobody can ask for is first marked dead (invisible to every lookup) and then taken out
+  one at a time, so ending a process allocates nothing.
+- The shell reaps the programs it started, before each prompt and at the next `run`, and says once
+  how each ended. Kernel tests and benchmarks reap what they spawn.
+- `spawn` is also refused (`ENOMEM`) while less than an eighth of the kernel heap is free, as some
+  of what a start allocates cannot be refused: the `Arc` of the thread (about 200 bytes) and of the
+  address space (about 100), the thread's FP state (544), nodes of the thread maps (a few hundred
+  bytes each) and the entry-point list (16 bytes, once per entry point).
+- The scheduler's table holds only threads that exist, sorted by id (ids are never reused). It used
+  to keep a slot for every thread ever made, which every timer tick walked. `Scheduler::reserve`
+  makes room fallibly, also in the run queue for every thread that could be woken into it.
 
 ## exec
 
@@ -100,13 +117,15 @@ that name a CPU keep doing so. Threads stay pinned to their CPU.
 | 19 | `exec(path, len, args, args_len)` | does not return on success |
 | 20 | `fork()` | pid in the parent, 0 in the child |
 
-Only 17 exists so far. Its path follows `open`'s rules and errnos (the path need not end in a
+17 and 18 exist so far. The path of `spawn` follows `open`'s rules and errnos (the path need not end in a
 NUL; `args` is not looked at when `args_len` is 0). Its own errnos: `ENOEXEC` (not a loadable
 program, a bad segment, or a file over 4 MiB), `E2BIG` (arguments), `EAGAIN` (no ASID or no
 thread), `ENOMEM`. The shell's `run PATH [ARGS...]` does the same as the call.
 
-Until P2.2 nothing removes a finished process's table entry, so a program that spawns without
-end grows the kernel heap until an allocation in the kernel fails.
+`wait`: `pid` is -1 (any child) or a child's pid; `flags` is 0 or 1; `status` is the address of a
+u32 (any alignment) or 0. `EINVAL` (other pid or flags), `ECHILD` (no such child, which includes
+every process that is not the caller's child), `EFAULT` (the child stays), `EINTR` (killed while
+asleep; the process then ends).
 
 ## init
 
@@ -119,7 +138,8 @@ says why first. The `boot: started init ...` line says which one runs.
 - Host: argument block parsing and the stack image; the parent and wait table as a pure structure
   (`crates/proctable`); copy-on-write decisions; page table permission changes in `crates/mm`.
 - QEMU, implemented (`fstest` rows `spawn-path`, `spawn-errors`, `spawn-from-user`,
-  `spawn-leak`, `tpidr`, `icache`, and boots with and without `/sbin/init`). `icache` cannot fail
+  `spawn-leak`, `wait-status`, `wait-sleep`, `wait-errors`, `wait-kill`, `orphans`, `spawn-storm`,
+  `wait-race`, `tpidr`, `icache`, and boots with and without `/sbin/init`). `icache` cannot fail
   under TCG, which models no instruction cache.
 - QEMU (`fstest` with a disk holding freshly built programs, made by `scripts/make-root-image.sh`): `init` from disk;
   spawn and wait with exit status; every error of each call; exec failure leaves the caller running;
@@ -130,6 +150,6 @@ says why first. The `boot: started init ...` line says which one runs.
 ## Tasks
 
 1. `kcore`: instruction-cache maintenance, `TPIDR_EL0`. Names, arguments, `spawn` from a path, `/sbin/init` (P2.1, P2.3). Done.
-2. Parents, `wait`, removal (P2.2).
+2. Parents, `wait`, removal (P2.2). Done.
 3. `exec` (P2.4).
 4. `fork` (P2.5).

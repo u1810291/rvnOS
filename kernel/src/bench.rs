@@ -50,7 +50,7 @@ fn since(start: u64) -> u64 {
 fn run_process(mode: u64) -> Option<Status> {
     process::spawn("bench-proc", process::INIT_ELF, 0, mode, 0)
         .ok()
-        .and_then(|p| process::wait(p, LIMIT_MS))
+        .and_then(|p| process::wait_reap(p, LIMIT_MS))
 }
 
 /// Process start, fault handling and isolation. Ours is driven from the kernel, with the
@@ -79,7 +79,7 @@ fn process_scenarios() -> bool {
     let faulted = (0..iters::ISOLATION_FAULTERS)
         .filter(|_| is_killed(run_process(FAULT_UNMAPPED)))
         .count() as u64;
-    let survived = survivor.and_then(|p| process::wait(p, LIMIT_MS));
+    let survived = survivor.and_then(|p| process::wait_reap(p, LIMIT_MS));
     ok &= faulted == iters::ISOLATION_FAULTERS && survived == Some(Status::Exited(0));
     ok
 }
@@ -202,12 +202,12 @@ pub fn run() {
     // Linux side does with `-smp 1`.
     let solo = process::spawn("bench-solo", process::INIT_ELF, 0, BENCH_SOLO, 0)
         .ok()
-        .and_then(|p| process::wait(p, LIMIT_MS));
+        .and_then(|p| process::wait_reap(p, LIMIT_MS));
     let a = process::spawn("bench-yield-a", process::INIT_ELF, 0, BENCH_YIELD, 0).ok();
     let b = process::spawn("bench-yield-b", process::INIT_ELF, 0, BENCH_YIELD, 0).ok();
     let yielded = (
-        a.and_then(|p| process::wait(p, LIMIT_MS)),
-        b.and_then(|p| process::wait(p, LIMIT_MS)),
+        a.and_then(|p| process::wait_reap(p, LIMIT_MS)),
+        b.and_then(|p| process::wait_reap(p, LIMIT_MS)),
     );
 
     // Boot costs, from the kernel's own timeline (microseconds after the first instruction).
@@ -252,7 +252,7 @@ pub fn run_sleep(samples: u64) {
     )
     .ok()
     // 14 cases x 2 variants x samples x about 30 ms, with generous headroom.
-    .and_then(|p| process::wait(p, 30_000 + samples * 4_000));
+    .and_then(|p| process::wait_reap(p, 30_000 + samples * 4_000));
     kprintln!(
         "bench: {}",
         if status == Some(Status::Exited(0)) {

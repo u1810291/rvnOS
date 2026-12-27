@@ -567,7 +567,7 @@ fn sys_sweep(pid: u64) -> i64 {
     // argument set, the special numbers (powers of two and their predecessors, the probe
     // number that must stay refused, the top of the range) with all of them.
     let small = [0, 1, u64::MAX, dots];
-    for nr in 18..=255u64 {
+    for nr in 19..=255u64 {
         for &a0 in &small {
             for &a1 in &small {
                 for &a2 in &small {
@@ -642,6 +642,17 @@ fn sys_sweep(pid: u64) -> i64 {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    // wait: this process has no children, so no pid is one of them.
+    for &a0 in &args {
+        for &a1 in &args {
+            for &a2 in &args {
+                s.call(sys::WAIT, [a0, a1, a2], |r| {
+                    matches!(r, sys::ECHILD | EINVAL)
+                });
             }
         }
     }

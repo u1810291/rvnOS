@@ -23,5 +23,11 @@ path = "src/bin/tpidr.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "waiter"
+path = "src/bin/waiter.rs"
+test = false
+bench = false
+
 [dependencies]
 ulib = { path = "../ulib" }

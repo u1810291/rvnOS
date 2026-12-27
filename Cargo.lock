@@ -96,6 +96,7 @@ dependencies = [
  "pl031",
  "pl061",
  "proc",
+ "proctable",
  "samsung-uart",
  "sched",
  "smmu-v3",
@@ -151,6 +152,10 @@ dependencies = [
 
 [[package]]
 name = "proc"
+version = "0.1.0"
+
+[[package]]
+name = "proctable"
 version = "0.1.0"
 
 [[package]]

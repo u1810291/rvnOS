@@ -9,6 +9,9 @@
 //! other register zero. It comes from bytes the kernel holds ([`spawn`]) or from a file
 //! ([`spawn_path`], the `spawn` call).
 //!
+//! A process is a child of the process that spawned it, or of the kernel. A parent takes its
+//! child's status with `wait`; the kernel's own callers with [`reap`] (`crates/proctable`).
+//!
 //! Files are read through `open`, `read` and the calls after them (`crate::files`); each
 //! process has its own descriptor table, emptied when it ends.
 //!
@@ -18,13 +21,14 @@
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use kcore::exception::{Esr, TrapFrame};
 use kcore::mm::{AddressSpace, USER_BASE, USER_TOP, UserMapError};
 use kcore::sync::IrqCell;
 use mm::paging::Attributes;
 use proc::{ArgBlock, ArgError, Name};
+use proctable::{InsertError, Table, Wait};
 use vfs::{Descriptors, PATH_MAX};
 
 use crate::fs::File;
@@ -45,6 +49,10 @@ const MAX_FILE: u64 = 4 << 20;
 const STACK_PAGES: usize = 16;
 /// Top of every user stack, with an unmapped guard region above it.
 const STACK_TOP: u64 = USER_TOP - 0x10_0000;
+/// No process is started once less than this fraction of the kernel heap is free: what a
+/// start takes without a way to be refused (thread, address space and map nodes, about 2 KiB)
+/// then fits, however many processes a program asks for.
+const HEAP_RESERVE_FRACTION: u64 = 8;
 
 pub mod sys {
     pub const EXIT: u64 = 0;
@@ -86,11 +94,18 @@ pub mod sys {
     /// spawn(path, len, args, args_len): starts the program at `path` as a new process and
     /// returns its pid. `args` is a block of NUL-terminated strings (`proc::ArgBlock`).
     pub const SPAWN: u64 = 17;
+    /// wait(pid, status, flags): the pid of a finished child, which is then removed. `pid` -1
+    /// is any child. `status` (0: not wanted) receives a u32: `(code & 0xff) << 8`, or 9 for a
+    /// killed process. `flags` 0 sleeps until a child finishes; [`WNOHANG`] returns 0 instead.
+    pub const WAIT: u64 = 18;
+    pub const WNOHANG: u64 = 1;
     /// pan_probe(addr): self-test only (refused unless the self-test enabled it). Makes the
     /// kernel read `addr` with an ordinary load; returns 1 if that faulted (PAN working), 0
     /// if it succeeded.
     pub const PAN_PROBE: u64 = 0x100;
     pub const ENOENT: i64 = -2;
+    pub const EINTR: i64 = -4;
+    pub const ECHILD: i64 = -10;
     pub const EIO: i64 = -5;
     pub const E2BIG: i64 = -7;
     pub const ENOEXEC: i64 = -8;
@@ -130,19 +145,21 @@ pub enum Status {
     },
 }
 
+/// What the kernel keeps for a process beside its place in the table.
 struct Process {
     name: Name,
     start: Start,
-    status: Status,
-    kill: bool,
     tid: Option<Tid>,
     bytes_written: u64,
     files: Descriptors<Arc<File>>,
 }
 
-static PROCS: IrqCell<BTreeMap<Pid, Process>> = IrqCell::new(BTreeMap::new());
+type Procs = Table<Process, Status, Tid>;
+
+/// Parents, statuses, waiters and kill flags: every change is one call under this lock. What a
+/// call removes is dropped after it.
+static PROCS: IrqCell<Procs> = IrqCell::new(Table::new());
 static BY_TID: IrqCell<BTreeMap<Tid, Pid>> = IrqCell::new(BTreeMap::new());
-static NEXT_PID: AtomicU64 = AtomicU64::new(1);
 
 /// Installs the syscall, user-fault and return-to-user handlers. Call before secondary CPUs
 /// start (the hooks are boot-time cells).
@@ -186,8 +203,11 @@ pub enum SpawnError {
     TooLarge,
     /// More arguments than allowed, or too long.
     BadArguments,
-    /// No heap for the file, the load plan or the arguments.
+    /// No heap for the file, the load plan or the arguments, or too little left for one more
+    /// process.
     NoMemory,
+    /// The process table is full.
+    TooManyProcesses,
 }
 
 impl SpawnError {
@@ -199,7 +219,7 @@ impl SpawnError {
             }
             Self::Map(UserMapError::OutOfMemory) | Self::NoMemory => sys::ENOMEM,
             Self::Map(_) => sys::ENOEXEC,
-            Self::NoAddressSpace | Self::NoThread => sys::EAGAIN,
+            Self::NoAddressSpace | Self::NoThread | Self::TooManyProcesses => sys::EAGAIN,
             Self::File(e) => crate::files::errno(e),
             Self::BadArguments => sys::E2BIG,
         }
@@ -219,6 +239,7 @@ impl core::fmt::Display for SpawnError {
             Self::TooLarge => f.write_str("program file too large"),
             Self::BadArguments => f.write_str("too many or too long arguments"),
             Self::NoMemory => f.write_str("out of memory"),
+            Self::TooManyProcesses => f.write_str("too many processes"),
         }
     }
 }
@@ -307,27 +328,40 @@ fn load(bytes: &[u8], args: &ArgBlock) -> Result<(Arc<AddressSpace>, Start), Spa
     ))
 }
 
-/// Gives a loaded program a process and a thread on `cpu`.
+/// Whether one more process may be started. Asked before anything is read or loaded; the
+/// table's limit is checked again at insert.
+fn admit() -> Result<(), SpawnError> {
+    if PROCS.with(|p| p.is_full()) {
+        return Err(SpawnError::TooManyProcesses);
+    }
+    let (free, total) = kcore::mm::heap_stats();
+    if free < total / HEAP_RESERVE_FRACTION {
+        return Err(SpawnError::NoMemory);
+    }
+    Ok(())
+}
+
+/// Gives a loaded program a process, a child of `parent` (`None`: of the kernel), and a thread
+/// on `cpu`.
 fn start(
+    parent: Option<Pid>,
     name: Name,
     (aspace, start): (Arc<AddressSpace>, Start),
     cpu: usize,
 ) -> Result<Pid, SpawnError> {
-    let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
-    PROCS.with(|p| {
-        p.insert(
-            pid,
-            Process {
-                name,
-                start,
-                status: Status::Running,
-                kill: false,
-                tid: None,
-                bytes_written: 0,
-                files: Descriptors::new(),
-            },
-        )
-    });
+    let process = Process {
+        name,
+        start,
+        tid: None,
+        bytes_written: 0,
+        files: Descriptors::new(),
+    };
+    let pid = PROCS
+        .with(|p| p.insert(parent, process))
+        .map_err(|(e, _)| match e {
+            InsertError::Full => SpawnError::TooManyProcesses,
+            InsertError::NoMemory => SpawnError::NoMemory,
+        })?;
     let tid = sched::spawn_with(
         cpu,
         sched::PRIO_NORMAL,
@@ -338,18 +372,24 @@ fn start(
     );
     match tid {
         Some(tid) => {
-            PROCS.with(|p| p.get_mut(&pid).map(|proc_| proc_.tid = Some(tid)));
+            // It may have ended already, and even have been removed.
+            PROCS.with(|p| {
+                if let Some(proc_) = p.get_mut(pid) {
+                    proc_.tid = Some(tid);
+                }
+            });
             Ok(pid)
         }
         None => {
-            PROCS.with(|p| p.remove(&pid));
+            drop(PROCS.with(|p| p.remove(pid)));
             Err(SpawnError::NoThread)
         }
     }
 }
 
-/// Starts `bytes` (an ELF program) as a new process on `cpu` with the arguments of the kernel's
-/// own callers: `name`, `mode` and `aux`, the numbers in decimal (user/init reads them).
+/// Starts `bytes` (an ELF program) as a new process of the kernel on `cpu` with the arguments of
+/// the kernel's own callers: `name`, `mode` and `aux`, the numbers in decimal (user/init reads
+/// them).
 pub fn spawn(
     name: impl Into<Name>,
     bytes: &[u8],
@@ -357,19 +397,31 @@ pub fn spawn(
     mode: u64,
     aux: u64,
 ) -> Result<Pid, SpawnError> {
+    admit()?;
     let name = name.into();
     let mut args = ArgBlock::new();
     args.push(name.as_str().as_bytes())?;
     args.push_decimal(mode)?;
     args.push_decimal(aux)?;
-    start(name, load(bytes, &args)?, cpu)
+    start(None, name, load(bytes, &args)?, cpu)
 }
 
-/// Starts the program at `path` as a new process on `cpu`. Reads the disk, so it sleeps.
+/// Starts the program at `path` as a new process of the kernel on `cpu`. Reads the disk, so it
+/// sleeps.
 pub fn spawn_path(path: &[u8], args: &ArgBlock, cpu: usize) -> Result<Pid, SpawnError> {
+    spawn_child(None, path, args, cpu)
+}
+
+fn spawn_child(
+    parent: Option<Pid>,
+    path: &[u8],
+    args: &ArgBlock,
+    cpu: usize,
+) -> Result<Pid, SpawnError> {
+    admit()?;
     // The file's buffer is freed at the end of this statement, before the process starts.
     let loaded = load(&read_program(path)?, args)?;
-    start(Name::of_path(path), loaded, cpu)
+    start(parent, Name::of_path(path), loaded, cpu)
 }
 
 /// The whole of the regular file at `path`.
@@ -415,7 +467,7 @@ pub fn next_cpu() -> usize {
 /// Kernel side of a process thread: registers itself, then drops to EL0.
 fn user_thread(pid: usize) {
     let pid = pid as Pid;
-    let Some(start) = PROCS.with(|p| p.get(&pid).map(|p| p.start)) else {
+    let Some(start) = PROCS.with(|p| p.get(pid).map(|p| p.start)) else {
         return;
     };
     if let Some(tid) = sched::current() {
@@ -425,7 +477,7 @@ fn user_thread(pid: usize) {
         crate::timeline::mark("first-user");
         kprintln!(
             "boot: first user process ({}) entering EL0 {} us after kernel entry (M2)",
-            PROCS.with(|p| p.get(&pid).map_or(Name::UNKNOWN, |p| p.name)),
+            PROCS.with(|p| p.get(pid).map_or(Name::UNKNOWN, |p| p.name)),
             crate::timeline::since_entry_us("first-user")
         );
     }
@@ -440,7 +492,7 @@ fn current_pid() -> Option<Pid> {
 /// The open file behind `fd` of the current process.
 pub(crate) fn file(fd: u32) -> Result<Arc<File>, vfs::Error> {
     let pid = current_pid().ok_or(vfs::Error::BadDescriptor)?;
-    PROCS.with(|p| p.get(&pid).ok_or(vfs::Error::BadDescriptor)?.files.get(fd))
+    PROCS.with(|p| p.get(pid).ok_or(vfs::Error::BadDescriptor)?.files.get(fd))
 }
 
 /// Gives the current process a descriptor for `file`.
@@ -449,7 +501,7 @@ pub(crate) fn add_file(file: &Arc<File>) -> Result<u32, vfs::Error> {
     // The table gets a clone: a refused one only drops a count under the lock, and the file
     // itself closes in the caller.
     PROCS.with(|p| {
-        p.get_mut(&pid)
+        p.get_mut(pid)
             .ok_or(vfs::Error::BadDescriptor)?
             .files
             .insert(file.clone())
@@ -460,7 +512,7 @@ pub(crate) fn add_file(file: &Arc<File>) -> Result<u32, vfs::Error> {
 pub(crate) fn remove_file(fd: u32) -> Result<Arc<File>, vfs::Error> {
     let pid = current_pid().ok_or(vfs::Error::BadDescriptor)?;
     PROCS.with(|p| {
-        p.get_mut(&pid)
+        p.get_mut(pid)
             .ok_or(vfs::Error::BadDescriptor)?
             .files
             .remove(fd)
@@ -479,16 +531,16 @@ fn finish(status: Status) -> ! {
         release_framebuffer(pid);
         // Open files close before the status says the process ended, outside the lock.
         let files = PROCS.with(|p| {
-            p.get_mut(&pid)
+            p.get_mut(pid)
                 .map(|proc_| core::mem::take(&mut proc_.files))
         });
         drop(files);
-        let name = PROCS.with(|p| {
-            p.get_mut(&pid).map(|proc_| {
-                proc_.status = status;
-                proc_.name
-            })
-        });
+        let (name, waiter) =
+            PROCS.with(|p| (p.get(pid).map(|proc_| proc_.name), p.finish(pid, status)));
+        // Its finished children, and itself if its parent is gone: dropped outside the lock.
+        while let Some(gone) = PROCS.with(|p| p.collect()) {
+            drop(gone);
+        }
         if let Some(tid) = sched::current() {
             BY_TID.with(|m| m.remove(&tid));
         }
@@ -500,6 +552,11 @@ fn finish(status: Status) -> ! {
                 "process {pid} ({}) killed: {reason} (ELR {elr:#x}, FAR {far:#x})",
                 name.unwrap_or(Name::UNKNOWN)
             );
+        }
+        // The parent sleeping in `wait`. Should it have left meanwhile, this is one spurious
+        // wake-up, which every sleeper re-checks for.
+        if let Some(waiter) = waiter {
+            sched::unpark(waiter);
         }
     }
     sched::exit()
@@ -539,6 +596,7 @@ fn syscall(frame: &mut TrapFrame) {
         sys::FSTAT => crate::files::fstat(a0, a1),
         sys::GETDENTS => crate::files::getdents(a0, a1, a2),
         sys::SPAWN => sys_spawn(a0, a1, a2, a3).unwrap_or_else(|errno| errno),
+        sys::WAIT => sys_wait(a0, a1, a2).unwrap_or_else(|errno| errno),
         sys::PAN_PROBE if PAN_PROBE_ENABLED.load(Ordering::Relaxed) => {
             i64::from(kcore::user::privileged_read_faults(a0))
         }
@@ -566,13 +624,68 @@ fn sys_spawn(path: u64, len: u64, args: u64, args_len: u64) -> Result<i64, i64> 
         kcore::user::copy_from_user(&mut block, args).map_err(|_| sys::EFAULT)?;
     }
     let args = ArgBlock::parse(block).map_err(|e| SpawnError::from(e).errno())?;
+    let parent = current_pid().ok_or(sys::EINVAL)?;
     // A system call runs with IRQs masked, and loading a large program takes long: the timer and
     // the devices of this CPU are served meanwhile, as when a kernel thread loads one. No lock
     // is held here. Masked again before the way back to EL0, which needs it.
     kcore::irq::enable();
-    let result = spawn_path(&name, &args, next_cpu());
+    let result = spawn_child(Some(parent), &name, &args, next_cpu());
     kcore::irq::disable();
     result.map(|pid| pid as i64).map_err(SpawnError::errno)
+}
+
+/// The `wait` call. It sleeps until a child it may take has finished or it is killed.
+fn sys_wait(pid: u64, status_ptr: u64, flags: u64) -> Result<i64, i64> {
+    if flags & !sys::WNOHANG != 0 {
+        return Err(sys::EINVAL);
+    }
+    let which = match pid as i64 {
+        -1 => None,
+        1.. => Some(pid),
+        _ => return Err(sys::EINVAL),
+    };
+    let me = current_pid().ok_or(sys::EINVAL)?;
+    let sleeper = if flags & sys::WNOHANG == 0 {
+        Some(sched::current().ok_or(sys::EINVAL)?)
+    } else {
+        None
+    };
+    loop {
+        // Looking and registering under one lock, so a child that finishes in between wakes
+        // us; `kill` sets its flag under the same lock. Every way out but the sleep leaves the
+        // waiter slot empty.
+        let found = PROCS.with(|p| {
+            if p.killed(me) {
+                p.clear_waiter(me);
+                return Err(sys::EINTR);
+            }
+            Ok(p.wait(me, which, sleeper))
+        })?;
+        match found {
+            Wait::NoChild => return Err(sys::ECHILD),
+            Wait::Running if sleeper.is_none() => return Ok(0),
+            Wait::Running => sched::park(),
+            Wait::Finished(child, status) => {
+                // Copied out first, with no lock held, so that a bad address leaves the child
+                // waitable. The two steps cannot race: only the parent removes its child, and
+                // a process has one thread, this one.
+                if status_ptr != 0 {
+                    kcore::user::copy_to_user(status_ptr, &status_word(status).to_le_bytes())
+                        .map_err(|_| sys::EFAULT)?;
+                }
+                drop(PROCS.with(|p| p.remove_child(me, child)));
+                return Ok(child as i64);
+            }
+        }
+    }
+}
+
+/// How `wait` reports an ending: the Linux layout.
+fn status_word(status: Status) -> u32 {
+    match status {
+        Status::Exited(code) => ((code & 0xff) as u32) << 8,
+        Status::Running | Status::Killed { .. } => 9,
+    }
 }
 
 /// write(fd, buf, len): fd 1 or 2 = console. Copies through the checked user-copy path.
@@ -593,8 +706,9 @@ fn write(fd: u64, buf: u64, len: u64) -> i64 {
     }
     if let Some(pid) = current_pid() {
         PROCS.with(|p| {
-            p.get_mut(&pid)
-                .map(|proc_| proc_.bytes_written += done as u64)
+            if let Some(proc_) = p.get_mut(pid) {
+                proc_.bytes_written += done as u64;
+            }
         });
     }
     done as i64
@@ -742,7 +856,7 @@ fn user_fault(frame: &mut TrapFrame) -> ! {
 }
 
 fn before_user_return(frame: &mut TrapFrame) {
-    let kill = current_pid().is_some_and(|pid| PROCS.with(|p| p.get(&pid).is_some_and(|p| p.kill)));
+    let kill = current_pid().is_some_and(|pid| PROCS.with(|p| p.killed(pid)));
     if kill {
         finish(Status::Killed {
             reason: "killed",
@@ -755,14 +869,7 @@ fn before_user_return(frame: &mut TrapFrame) {
 
 /// Asks process `pid` to die; it does so the next time it would return to EL0.
 pub fn kill(pid: Pid) -> bool {
-    let tid = PROCS.with(|p| {
-        p.get_mut(&pid)
-            .filter(|p| p.status == Status::Running)
-            .map(|p| {
-                p.kill = true;
-                p.tid
-            })
-    });
+    let tid = PROCS.with(|p| p.kill(pid).map(|p| p.tid));
     match tid {
         Some(tid) => {
             if let Some(tid) = tid {
@@ -775,14 +882,20 @@ pub fn kill(pid: Pid) -> bool {
 }
 
 pub fn status(pid: Pid) -> Option<Status> {
-    PROCS.with(|p| p.get(&pid).map(|p| p.status))
+    PROCS.with(|p| p.status(pid).map(|s| s.unwrap_or(Status::Running)))
 }
 
 pub fn bytes_written(pid: Pid) -> u64 {
-    PROCS.with(|p| p.get(&pid).map_or(0, |p| p.bytes_written))
+    PROCS.with(|p| p.get(pid).map_or(0, |p| p.bytes_written))
 }
 
-/// Waits up to `timeout_ms` for `pid` to end.
+/// Whether `pid` sleeps in the `wait` call, for tests.
+pub fn is_waiting(pid: Pid) -> bool {
+    PROCS.with(|p| p.waiter(pid).is_some())
+}
+
+/// Waits up to `timeout_ms` for `pid` to end. A process of the kernel then stays until
+/// [`reap`].
 pub fn wait(pid: Pid, timeout_ms: u64) -> Option<Status> {
     let freq = kcore::timer::frequency();
     let start = kcore::timer::counter();
@@ -796,11 +909,28 @@ pub fn wait(pid: Pid, timeout_ms: u64) -> Option<Status> {
     }
 }
 
+/// Removes a finished process of the kernel and returns how it ended.
+pub fn reap(pid: Pid) -> Option<Status> {
+    let (process, status) = PROCS.with(|p| p.reap(pid))?;
+    drop(process);
+    Some(status)
+}
+
+/// [`wait`], then [`reap`] if it ended.
+pub fn wait_reap(pid: Pid, timeout_ms: u64) -> Option<Status> {
+    let status = wait(pid, timeout_ms);
+    reap(pid);
+    status
+}
+
 /// `(pid, name, status, bytes written)` of every process.
 pub fn list() -> Vec<(Pid, Name, Status, u64)> {
     PROCS.with(|p| {
         p.iter()
-            .map(|(&pid, p)| (pid, p.name, p.status, p.bytes_written))
+            .map(|(pid, status, p)| {
+                let status = status.unwrap_or(Status::Running);
+                (pid, p.name, status, p.bytes_written)
+            })
             .collect()
     })
 }

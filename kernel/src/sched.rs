@@ -107,6 +107,8 @@ fn spawn_inner(
         // Create the context before the thread becomes runnable, under the scheduler lock,
         // so no CPU can pick it up half-built.
         let tid = s.next_tid();
+        // Refused rather than fatal when the heap cannot hold one more thread's entry.
+        s.reserve(cpu, priority).ok()?;
         let ctx = kcore::thread::create(tid, thread_main, tid, aspace)?;
         let added = s.add(cpu, priority, idle, false).ok()?;
         if added != tid {

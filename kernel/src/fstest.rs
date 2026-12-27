@@ -31,7 +31,7 @@ fn spawn(name: &'static str, cpu: usize, mode: u64, aux: u64) -> Option<Pid> {
 }
 
 fn run_user(name: &'static str, cpu: usize, mode: u64, aux: u64) -> Option<Status> {
-    spawn(name, cpu, mode, aux).and_then(|p| process::wait(p, 30_000))
+    spawn(name, cpu, mode, aux).and_then(|p| process::wait_reap(p, 30_000))
 }
 
 pub fn run() -> bool {
@@ -62,6 +62,7 @@ pub fn run() -> bool {
     spawn_errors(&mut r, other);
     spawn_from_user(&mut r, other);
     spawn_leak(&mut r, other);
+    wait_rows(&mut r, other);
     tpidr(&mut r, other);
     icache(&mut r, other);
     unbind(&mut r, other); // last: the mount is dead afterwards
@@ -75,8 +76,8 @@ fn concurrent(r: &mut Results, first: usize, second: usize) {
     let both = [a, b]
         .iter()
         .all(|p| p.and_then(process::status) == Some(Status::Running));
-    let sa = a.and_then(|p| process::wait(p, 30_000));
-    let sb = b.and_then(|p| process::wait(p, 30_000));
+    let sa = a.and_then(|p| process::wait_reap(p, 30_000));
+    let sb = b.and_then(|p| process::wait_reap(p, 30_000));
     r.check(
         "fs-concurrent",
         sa == Some(Status::Exited(0)) && sb == Some(Status::Exited(0)),
@@ -112,7 +113,7 @@ fn end_three(cpu: usize) -> Result<(), String> {
         return Err(format!("kill: {held} files open before it"));
     }
     process::kill(spinner);
-    let killed = process::wait(spinner, 5000);
+    let killed = process::wait_reap(spinner, 5000);
     if !matches!(
         killed,
         Some(Status::Killed {
@@ -138,12 +139,8 @@ fn free() -> Result<(i64, i64), String> {
     ))
 }
 
-/// Ended processes and their threads keep a table entry (until plan step P2.2). The entries are
-/// stored in bulk: the process table (a B-tree) allocates a node every few processes, the
-/// scheduler's table (a vector) doubles now and then, and most rounds allocate neither. So the
-/// cost of the tables is zero in at least one of the rounds, while anything a process leaked
-/// would be lost in every round: the smallest loss of a round must be exactly 0 bytes. Frames
-/// are compared over all rounds.
+/// No round loses heap or frames: ended processes and their threads leave nothing behind.
+/// Frames are compared over all rounds.
 fn close_on_exit(r: &mut Results, cpu: usize) {
     let outcome = (|| {
         end_three(cpu)?; // warm-up
@@ -161,9 +158,9 @@ fn close_on_exit(r: &mut Results, cpu: usize) {
     match outcome {
         Ok((lost, frames)) => r.check(
             "fs-close-on-exit",
-            lost.iter().min() == Some(&0) && frames == 0 && left == 0,
+            lost == [0; ROUNDS] && frames == 0 && left == 0,
             format_args!(
-                "{ROUNDS} rounds of 3 processes with 3 files open, ending by exit, fault and kill: heap bytes lost per round {lost:?} (table entries), frames lost {frames}, files left open {left}"
+                "{ROUNDS} rounds of 3 processes with 3 files open, ending by exit, fault and kill: heap bytes lost per round {lost:?}, frames lost {frames}, files left open {left}"
             ),
         ),
         Err(why) => r.check("fs-close-on-exit", false, format_args!("{why}")),
@@ -182,7 +179,7 @@ fn spawn_disk(cpu: usize, argv: &[&[u8]]) -> Result<Pid, process::SpawnError> {
 
 /// [`spawn_disk`] and waits for the program to end.
 fn run_disk(cpu: usize, argv: &[&[u8]]) -> Result<Option<Status>, process::SpawnError> {
-    spawn_disk(cpu, argv).map(|pid| process::wait(pid, 30_000))
+    spawn_disk(cpu, argv).map(|pid| process::wait_reap(pid, 30_000))
 }
 
 fn exited(status: &Result<Option<Status>, process::SpawnError>, code: i64) -> bool {
@@ -202,7 +199,7 @@ fn spawn_path_rows(r: &mut Results, cpu: usize) {
     let full = run_disk(cpu, &argv);
     let code = run_disk(cpu, &[b"/bin/args", b"exit", b"7"]);
     let none = process::spawn_path(b"/bin/args", &ArgBlock::new(), cpu)
-        .map(|pid| process::wait(pid, 30_000));
+        .map(|pid| process::wait_reap(pid, 30_000));
     r.check(
         "spawn-path",
         argv.len() == 64 && exited(&full, 0) && exited(&code, 7) && exited(&none, 0),
@@ -248,7 +245,7 @@ fn spawn_errors(r: &mut Results, cpu: usize) {
         .ok()
         .zip(after.as_ref().ok())
         .map(|(b, a)| b.1 - a.1);
-    // The process and thread tables keep the helper's entry: only frames are compared.
+    // The scheduler's table keeps the helper's slot: only frames are compared.
     r.check(
         "spawn-errors",
         exited(&errors, 0)
@@ -264,22 +261,24 @@ fn spawn_errors(r: &mut Results, cpu: usize) {
 }
 
 fn spawn_from_user(r: &mut Results, cpu: usize) {
-    let parent = run_disk(cpu, &[b"/bin/spawner", b"one"]);
-    let (mut child, mut name) = (None, None);
-    if let Ok(Some(Status::Exited(pid))) = parent
-        && let Ok(pid) = Pid::try_from(pid)
-    {
-        child = process::wait(pid, 30_000);
-        name = process::list()
-            .into_iter()
-            .find(|p| p.0 == pid)
-            .map(|p| p.1);
-    }
+    let parent = spawn_disk(cpu, &[b"/bin/spawner", b"one"]);
+    // The parent checks the child's pid and status itself; here, the name it got.
+    let named = parent.is_ok_and(|_| wait_until(5000, || pid_of("args").is_some()));
+    let status = parent.map(|p| process::wait_reap(p, 30_000));
     r.check(
         "spawn-from-user",
-        child == Some(Status::Exited(7)) && name == Some("args".into()),
-        format_args!("parent {parent:?} (its child's pid); child {name:?} {child:?}"),
+        named && exited(&status, 0),
+        format_args!("child named after its file {named}; parent, having waited for it {status:?}"),
     );
+}
+
+/// The pid of a process called `name`.
+fn pid_of(name: &str) -> Option<Pid> {
+    let name = proc::Name::from(name);
+    process::list()
+        .into_iter()
+        .find(|p| p.1 == name)
+        .map(|p| p.0)
 }
 
 /// One program that runs and every kind of spawn that fails.
@@ -321,13 +320,174 @@ fn spawn_leak(r: &mut Results, cpu: usize) {
     match outcome {
         Ok((lost, frames)) => r.check(
             "spawn-leak",
-            lost.iter().min() == Some(&0) && frames == 0 && left == 0,
+            lost == [0; ROUNDS] && frames == 0 && left == 0,
             format_args!(
-                "{ROUNDS} rounds of 1 program run and 6 refused: heap bytes lost per round {lost:?} (table entries), frames lost {frames}, files left open {left}"
+                "{ROUNDS} rounds of 1 program run and 6 refused: heap bytes lost per round {lost:?}, frames lost {frames}, files left open {left}"
             ),
         ),
         Err(why) => r.check("spawn-leak", false, format_args!("{why}")),
     }
+}
+
+/// Parents, `wait` and removal (user/progs/src/bin/waiter.rs). Every row also requires the
+/// process table to hold what it held before it.
+fn wait_rows(r: &mut Results, cpu: usize) {
+    for (name, mode) in [("wait-status", "status"), ("wait-sleep", "sleep")] {
+        let before = process::list().len();
+        // `status` also has a child that must be killed by the kernel, not by itself.
+        let status = run_disk(cpu, &[b"/bin/waiter", mode.as_bytes()]);
+        let killed = if mode == "status" {
+            run_killed(cpu)
+        } else {
+            Ok(())
+        };
+        let left = process::list().len();
+        r.check(
+            name,
+            exited(&status, 0) && killed.is_ok() && left == before,
+            format_args!("{status:?}; killed child {killed:?}; processes {before} -> {left}"),
+        );
+    }
+    let before = process::list().len();
+    let status = run_disk(cpu, &[b"/bin/waiter", b"errors"]);
+    let left = process::list().len();
+    r.check(
+        "wait-errors",
+        exited(&status, 0) && left == before,
+        format_args!("every refusal from user space {status:?}; processes {before} -> {left}"),
+    );
+    wait_kill(r, cpu);
+    orphans(r, cpu);
+    spawn_storm(r, cpu);
+    wait_race(r, cpu);
+}
+
+/// A parent told that its child was killed.
+fn run_killed(cpu: usize) -> Result<(), String> {
+    let parent = spawn_disk(cpu, &[b"/bin/waiter", b"killed"]).map_err(|e| format!("{e}"))?;
+    if !wait_until(5000, || {
+        pid_of("spin").is_some() && process::is_waiting(parent)
+    }) {
+        return Err(String::from("no waiting parent"));
+    }
+    let child = pid_of("spin").ok_or("no child")?;
+    process::kill(child);
+    match process::wait_reap(parent, 30_000) {
+        Some(Status::Exited(0)) => Ok(()),
+        other => Err(format!("parent: {other:?}")),
+    }
+}
+
+fn wait_kill(r: &mut Results, cpu: usize) {
+    let before = process::list().len();
+    let outcome = (|| {
+        let parent = spawn_disk(cpu, &[b"/bin/waiter", b"hang"]).map_err(|e| format!("{e}"))?;
+        if !wait_until(5000, || {
+            pid_of("spin").is_some() && process::is_waiting(parent)
+        }) {
+            return Err(String::from("no waiting parent"));
+        }
+        sched::sleep_ms(20); // from registered to asleep
+        let child = pid_of("spin").ok_or("no child")?;
+        process::kill(parent);
+        let status = process::wait_reap(parent, 5000);
+        if !matches!(
+            status,
+            Some(Status::Killed {
+                reason: "killed",
+                ..
+            })
+        ) {
+            return Err(format!("parent: {status:?}"));
+        }
+        // Its child runs on, an orphan, and goes as soon as it ends.
+        if process::status(child) != Some(Status::Running) {
+            return Err(format!("child: {:?}", process::status(child)));
+        }
+        process::kill(child);
+        if !wait_until(5000, || process::status(child).is_none()) {
+            return Err(format!("child stays: {:?}", process::status(child)));
+        }
+        Ok(())
+    })();
+    let left = process::list().len();
+    r.check(
+        "wait-kill",
+        outcome.is_ok() && left == before,
+        format_args!(
+            "a parent killed while asleep in wait, then its orphan: {outcome:?}; processes {before} -> {left}"
+        ),
+    );
+}
+
+fn orphans(r: &mut Results, cpu: usize) {
+    let before = process::list().len();
+    let parent = spawn_disk(cpu, &[b"/bin/waiter", b"orphans"]);
+    let status = parent.map(|p| process::wait(p, 30_000));
+    // The parent's own entry, and its two running children: the three finished ones went
+    // with it.
+    let at_exit = process::list().len();
+    if let Ok(p) = parent {
+        process::reap(p);
+    }
+    let gone = wait_until(5000, || process::list().len() == before);
+    r.check(
+        "orphans",
+        exited(&status, 0) && at_exit == before + 3 && gone,
+        format_args!(
+            "parent {status:?}; processes {before} before, {at_exit} at its exit (itself and 2 running), back to {before}: {gone}"
+        ),
+    );
+}
+
+/// A program that starts programs until it is refused, several times over.
+fn spawn_storm(r: &mut Results, cpu: usize) {
+    let round = || {
+        let before = process::list().len();
+        let status = run_disk(cpu, &[b"/bin/waiter", b"storm"]);
+        let left = process::list().len();
+        if !exited(&status, 0) || left != before {
+            return Err(format!("{status:?}; processes {before} -> {left}"));
+        }
+        Ok(())
+    };
+    let outcome = (|| {
+        round()?; // warm-up: the tables reach their size
+        let (mut heap, frames) = free()?;
+        let mut lost = [0i64; ROUNDS];
+        for l in &mut lost {
+            round()?;
+            let now = free()?.0;
+            *l = heap - now;
+            heap = now;
+        }
+        Ok::<_, String>((lost, frames - free()?.1))
+    })();
+    match outcome {
+        Ok((lost, frames)) => r.check(
+            "spawn-storm",
+            lost == [0; ROUNDS] && frames == 0,
+            format_args!(
+                "{ROUNDS} rounds of spawning until refused, then waiting for all: heap bytes lost per round {lost:?}, frames lost {frames}"
+            ),
+        ),
+        Err(why) => r.check("spawn-storm", false, format_args!("{why}")),
+    }
+}
+
+fn wait_race(r: &mut Results, cpu: usize) {
+    let before = process::list().len();
+    let parent = spawn_disk(cpu, &[b"/bin/waiter", b"race"]);
+    // A lost wake-up leaves the parent asleep for good: the deadline shows it.
+    let status = parent.map(|p| process::wait_reap(p, 60_000));
+    let left = process::list().len();
+    r.check(
+        "wait-race",
+        exited(&status, 0) && left == before,
+        format_args!(
+            "200 rounds of 4 children ending on any CPU as their parent enters wait: {status:?}; processes {before} -> {left}"
+        ),
+    );
 }
 
 /// Two processes on one CPU, each with its own TPIDR_EL0.
@@ -338,8 +498,8 @@ fn tpidr(r: &mut Results, cpu: usize) {
     let both = [a, b]
         .iter()
         .all(|p| p.is_ok_and(|p| process::status(p) == Some(Status::Running)));
-    let sa = a.map(|p| process::wait(p, 30_000));
-    let sb = b.map(|p| process::wait(p, 30_000));
+    let sa = a.map(|p| process::wait_reap(p, 30_000));
+    let sb = b.map(|p| process::wait_reap(p, 30_000));
     r.check(
         "tpidr",
         ready && both && exited(&sa, 0) && exited(&sb, 0),
@@ -395,7 +555,7 @@ fn unbind(r: &mut Results, cpu: usize) {
     let unbound = crate::block::unbind();
     let gone = read_start(&file);
     let open_gone = crate::fs::open(b"/pattern.bin").err();
-    let status = user.and_then(|p| process::wait(p, 10_000));
+    let status = user.and_then(|p| process::wait_reap(p, 10_000));
     let rebound = crate::block::rebind();
     let old = read_start(&file);
     let again = crate::fs::open(b"/pattern.bin").err();

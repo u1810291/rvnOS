@@ -1410,7 +1410,7 @@ const FB_MARKER: u32 = 0x0012_3456; // keep in sync with user/init
 
 fn run_user(name: &'static str, cpu: usize, mode: u64, aux: u64) -> Option<Status> {
     let pid = process::spawn(name, process::INIT_ELF, cpu, mode, aux).ok()?;
-    process::wait(pid, 5000)
+    process::wait_reap(pid, 5000)
 }
 
 fn user_tests(r: &mut Results) {
@@ -1426,6 +1426,7 @@ fn user_tests(r: &mut Results) {
     let pid = process::spawn("hello", process::INIT_ELF, other, HELLO, 0);
     let status = pid.ok().and_then(|p| process::wait(p, 5000));
     let written = pid.map_or(0, process::bytes_written);
+    pid.map(process::reap).ok();
     r.check(
         "user-hello",
         status == Some(Status::Exited(0)) && written > 0,
@@ -1438,8 +1439,8 @@ fn user_tests(r: &mut Results) {
     let a = process::spawn("iso-a", process::INIT_ELF, other, ISOLATION, 0).ok();
     let b = process::spawn("iso-b", process::INIT_ELF, other, ISOLATION, 0).ok();
     let (sa, sb) = (
-        a.and_then(|p| process::wait(p, 5000)),
-        b.and_then(|p| process::wait(p, 5000)),
+        a.and_then(|p| process::wait_reap(p, 5000)),
+        b.and_then(|p| process::wait_reap(p, 5000)),
     );
     r.check(
         "user-isolation",
@@ -1454,8 +1455,8 @@ fn user_tests(r: &mut Results) {
     let a = process::spawn("fp-a", process::INIT_ELF, other, FP_STATE, 0).ok();
     let b = process::spawn("fp-b", process::INIT_ELF, other, FP_STATE, 0).ok();
     let (sa, sb) = (
-        a.and_then(|p| process::wait(p, 5000)),
-        b.and_then(|p| process::wait(p, 5000)),
+        a.and_then(|p| process::wait_reap(p, 5000)),
+        b.and_then(|p| process::wait_reap(p, 5000)),
     );
     r.check(
         "user-fp-state",
@@ -1497,7 +1498,7 @@ fn user_tests(r: &mut Results) {
         }
         let owned = owner.is_some() && process::framebuffer_owner() == owner;
         let contender = run_user("contender", other, FB_CONTEND, 0);
-        let hold = owner.and_then(|p| process::wait(p, 5000));
+        let hold = owner.and_then(|p| process::wait_reap(p, 5000));
         let marker = crate::displays::pixel(3, 2);
         let freed = process::framebuffer_owner().is_none();
         let again = run_user("compositor2", other, FB_HOLD, 0);
@@ -1575,7 +1576,7 @@ fn user_tests(r: &mut Results) {
     sched::sleep_ms(50);
     let running = spinner.and_then(process::status) == Some(Status::Running);
     let killed = spinner.is_some_and(process::kill);
-    let s = spinner.and_then(|p| process::wait(p, 2000));
+    let s = spinner.and_then(|p| process::wait_reap(p, 2000));
     r.check(
         "user-preempt-kill",
         running
@@ -1590,7 +1591,7 @@ fn user_tests(r: &mut Results) {
         format_args!("spinning EL0 process ran 50 ms alongside others, then kill(): {s:?}"),
     );
 
-    let s = survivor.and_then(|p| process::wait(p, 5000));
+    let s = survivor.and_then(|p| process::wait_reap(p, 5000));
     r.check(
         "user-survivor",
         s == Some(Status::Exited(0)),
@@ -1606,6 +1607,9 @@ fn user_tests(r: &mut Results) {
         .map(|p| (p, process::wait(p, 120_000)));
     let (sweep_status, sweep_bytes) =
         sweep.map_or((None, 0), |(p, s)| (s, process::bytes_written(p)));
+    if let Some((p, _)) = sweep {
+        process::reap(p);
+    }
     let settled = wait_until(3000, || kcore::mm::frame_stats().0 == frames_pre_sweep);
     r.check(
         "user-syscall-sweep",
@@ -1633,7 +1637,10 @@ fn user_tests(r: &mut Results) {
     for p in &spinners {
         process::kill(*p);
     }
-    let ends: Vec<_> = spinners.iter().map(|p| process::wait(*p, 5000)).collect();
+    let ends: Vec<_> = spinners
+        .iter()
+        .map(|p| process::wait_reap(*p, 5000))
+        .collect();
     let killed = ends.iter().all(|s| {
         matches!(
             s,
@@ -3148,7 +3155,7 @@ fn display_unbind_mapped_test(r: &mut Results) {
         && wait_until(2000, || process::framebuffer_owner().is_some())
         && process::framebuffer_owner() == owner;
     let refused = crate::devices::unbind(path);
-    let hold = owner.and_then(|p| process::wait(p, 5000));
+    let hold = owner.and_then(|p| process::wait_reap(p, 5000));
     let marker = crate::displays::pixel(3, 2);
     let unbound = unbind_all(&crate::displays::paths());
     let size = crate::displays::size();

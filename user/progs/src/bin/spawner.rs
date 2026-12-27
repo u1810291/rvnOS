@@ -1,7 +1,7 @@
 //! Starts other programs with the `spawn` call, for the kernel's tests (kernel/src/fstest.rs).
 //! What is on the disk: scripts/make-root-image.sh.
 //!
-//! * `spawner one`: starts `args exit 7` and exits with its pid, or with the error.
+//! * `spawner one`: starts `args exit 7`, waits for it and exits with 0 if it ended so.
 //! * `spawner errors`: every refused call; the exit code names the failing check.
 //! * `spawner eagain`: run while the kernel holds every other ASID.
 //! * `spawner enomem`: run while the kernel holds most of the memory.
@@ -30,7 +30,7 @@ macro_rules! expect {
 
 fn main() -> i64 {
     match ulib::args().nth(1) {
-        Some(b"one") => sys::spawn("/bin/args", b"/bin/args\0exit\x007\0"),
+        Some(b"one") => one(),
         Some(b"errors") => errors(),
         Some(b"eagain") => {
             expect!(1, sys::spawn("/bin/args", b""), sys::EAGAIN);
@@ -42,6 +42,14 @@ fn main() -> i64 {
         }
         _ => 2,
     }
+}
+
+fn one() -> i64 {
+    // The child stays long enough for the kernel to see its name.
+    let child = sys::spawn("/bin/args", b"/bin/args\0exit\x007\x00500\0");
+    expect!(1, child > 0, true);
+    expect!(2, sys::wait(child), Ok((child as u64, 7 << 8)));
+    0
 }
 
 fn errors() -> i64 {

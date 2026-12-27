@@ -93,7 +93,9 @@ Boot argument `fstest` with `root=0` on a copy of an image made by `scripts/make
 (the files of the ext2 test images, the user programs and some that must be refused)
 (`kernel/src/fstest.rs`); it ends with `FSTEST: PASS` or `FAIL`. Rows: `fs-read`, `fs-errors`,
 `fs-concurrent`, `fs-close-on-exit`, `spawn-path`, `spawn-errors`, `spawn-from-user`,
-`spawn-leak`, `tpidr`, `icache` (cannot fail under TCG), `fs-unbind`. `scripts/test-qemu.sh` adds
+`spawn-leak`, `wait-status`, `wait-sleep`, `wait-errors`, `wait-kill`, `orphans`, `spawn-storm`,
+`wait-race`, `tpidr`, `icache` (cannot fail under TCG), `fs-unbind`. The rules of the process
+table are host tests in `crates/proctable`, with a fixed-seed model test. `scripts/test-qemu.sh` adds
 `files and programs from disk` on three transports and, on Apple Silicon, under HVF; `init` from
 `/sbin/init`; the embedded `init` on a disk without it; a `root=` disk that is not ext2; and
 `ls`/`cat` typed into the shell. Without `mke2fs` the cases that need the image print `SKIP`. See

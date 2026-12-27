@@ -1,4 +1,4 @@
-//! Prints its arguments. `args exit N` then exits with N; `args full ...` checks that the
+//! Prints its arguments. `args exit N [MS]` then sleeps MS milliseconds and exits with N; `args full ...` checks that the
 //! arguments are the kernel test's 64 (kernel/src/fstest.rs; keep in sync) and exits with 0,
 //! or with 1 + the index of the first that is wrong (65 if their number is).
 
@@ -18,7 +18,13 @@ fn main() -> i64 {
     }
     let mut args = ulib::args().skip(1);
     match args.next() {
-        Some(b"exit") => args.next().and_then(ulib::decimal).map_or(99, |n| n as i64),
+        Some(b"exit") => {
+            let code = args.next().and_then(ulib::decimal).map_or(99, |n| n as i64);
+            if let Some(ms) = args.next().and_then(ulib::decimal) {
+                ulib::sys::sleep_ms(ms);
+            }
+            code
+        }
         Some(b"full") => full(),
         _ => 0,
     }
