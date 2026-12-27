@@ -130,6 +130,13 @@ fn timer_test(r: &mut Results) {
     const TICKS: u64 = 20;
     let period = crate::tick::period();
     let freq = crate::tick::frequency();
+    // Start just after a tick. One that is overdue at the start would count at once and leave the
+    // next where it was due, so that the ticks take up to a period less than they should.
+    let before = crate::tick::ticks();
+    let late = kcore::timer::counter() + 5 * period + freq;
+    while crate::tick::ticks() == before && kcore::timer::counter() < late {
+        kcore::cpu::wait_for_interrupt();
+    }
     // Sample the tick count and the counter together: with preemption, a tick (or a whole
     // time slice) could otherwise fall between the two reads and skew the measurement.
     let (start_ticks, start) =
@@ -142,9 +149,9 @@ fn timer_test(r: &mut Results) {
         kcore::irq::without_interrupts(|| (crate::tick::ticks(), kcore::timer::counter()));
     let elapsed = end - start;
     let got = end_ticks - start_ticks;
-    // The first tick may land anywhere in the current period, so the floor is TICKS - 1. A tick
-    // that fired while interrupts were masked for the start sample is handled just after it and
-    // still counts, so allow a quarter period of interrupt latency below that floor.
+    // The tick before the start may have been handled late, by less than a period, and the next
+    // is due as if it had not: hence TICKS - 1, and a quarter period for the latency of one that
+    // fires during the start sample.
     let floor = (TICKS - 1) * period - period / 4;
     let ok = got >= TICKS && elapsed >= floor && elapsed <= 3 * TICKS * period;
     r.check(
@@ -925,6 +932,28 @@ fn smp_tests(r: &mut Results) {
         "smp-ipi",
         ok,
         format_args!("200 round trips per CPU; median ns per CPU {medians:?}, worst {worst} ns"),
+    );
+
+    // Each call finds the CPU at another point on its way to sleep after the last one: a call
+    // that arrives between its look at the mailbox and its WFI must still wake it.
+    const CALLS: u64 = 20_000;
+    let mut answered = Vec::new();
+    for cpu in 1..n {
+        let count = (0..CALLS)
+            .take_while(|i| {
+                let until = kcore::timer::counter() + i * 7 % 400;
+                while kcore::timer::counter() < until {
+                    core::hint::spin_loop();
+                }
+                crate::smp::call(cpu, || 0, 1000).is_some()
+            })
+            .count();
+        answered.push(count as u64);
+    }
+    r.check(
+        "smp-call",
+        answered.iter().all(|&a| a == CALLS),
+        format_args!("{CALLS} calls to each idle CPU; answered before the first loss {answered:?}"),
     );
 
     CONTENDED.with(|c| *c = 0);
