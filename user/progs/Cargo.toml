@@ -60,6 +60,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "large"
+path = "src/bin/large.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "touch"
 path = "src/bin/touch.rs"
 test = false

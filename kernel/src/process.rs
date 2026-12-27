@@ -7,7 +7,8 @@
 //!
 //! A program starts with `x0` = argc and `x1` = argv on its stack (`proc::stack_image`), every
 //! other register zero. It comes from bytes the kernel holds ([`spawn`]) or from a file
-//! ([`spawn_path`], the `spawn` call).
+//! ([`spawn_path`], the `spawn` call), which is read piece by piece: no kernel buffer depends on
+//! the file's size.
 //!
 //! `fork` makes a child that shares the caller's pages copy-on-write (`kcore::mm`), with its
 //! registers, FP state and open files, and a descriptor table of its own.
@@ -36,7 +37,7 @@ use kcore::sync::IrqCell;
 use mm::paging::Attributes;
 use proc::{ArgBlock, ArgError, Name};
 use proctable::{InsertError, Table, Wait};
-use vfs::{Descriptors, PATH_MAX};
+use vfs::{Descriptors, OpenFile, PATH_MAX};
 
 use crate::fs::File;
 use crate::memory;
@@ -52,8 +53,10 @@ pub const INIT_SESSION: u64 = 8;
 
 pub type Pid = u64;
 
-/// Largest program file.
-const MAX_FILE: u64 = 4 << 20;
+/// The one buffer a program's bytes and relocations go through on their way to its pages. It is
+/// also the size of the disk reads: loading `/bin/large` (6 MiB) under QEMU TCG took about
+/// 360 ms with 4 KiB, 106 ms with 16 KiB and 42 ms with 64 KiB (`spawn-large`).
+const LOAD_BUFFER: usize = 64 << 10;
 const STACK_PAGES: usize = 16;
 /// Top of every user stack, with an unmapped guard region above it.
 const STACK_TOP: u64 = USER_TOP - 0x10_0000;
@@ -226,14 +229,12 @@ pub enum SpawnError {
     NoThread,
     /// Reading the program file failed, or the path is not a regular file.
     File(vfs::Error),
-    /// The program file is larger than [`MAX_FILE`].
-    TooLarge,
     /// More arguments than allowed, or too long.
     BadArguments,
     /// The argument block does not end with a NUL.
     MalformedArguments,
-    /// No heap for the file, the load plan or the arguments, or too little left for one more
-    /// process.
+    /// No heap for the load buffer, the load plan or the arguments, or too little left for one
+    /// more process.
     NoMemory,
     /// The process table is full.
     TooManyProcesses,
@@ -243,9 +244,7 @@ impl SpawnError {
     /// The errno of the `spawn` call. Exhaustive on purpose: a new variant must be given one.
     fn errno(self) -> i64 {
         match self {
-            Self::NotElf | Self::BadSegment | Self::OutsideUserSpace | Self::TooLarge => {
-                sys::ENOEXEC
-            }
+            Self::NotElf | Self::BadSegment | Self::OutsideUserSpace => sys::ENOEXEC,
             Self::Map(UserMapError::OutOfMemory) | Self::NoMemory => sys::ENOMEM,
             Self::Map(UserMapError::NoAsid) => sys::EAGAIN,
             Self::Map(_) => sys::ENOEXEC,
@@ -267,7 +266,6 @@ impl core::fmt::Display for SpawnError {
             Self::Map(e) => core::fmt::Display::fmt(e, f),
             Self::NoThread => f.write_str("cannot create the process thread"),
             Self::File(e) => core::fmt::Display::fmt(e, f),
-            Self::TooLarge => f.write_str("program file too large"),
             Self::BadArguments => f.write_str("too many or too long arguments"),
             Self::MalformedArguments => f.write_str("arguments not NUL-terminated"),
             Self::NoMemory => f.write_str("out of memory"),
@@ -294,6 +292,41 @@ impl From<ArgError> for SpawnError {
     }
 }
 
+impl From<elf::Error> for SpawnError {
+    fn from(e: elf::Error) -> Self {
+        match e {
+            elf::Error::NoMemory => Self::NoMemory,
+            elf::Error::SegmentOutOfFile
+            | elf::Error::WritableAndExecutable
+            | elf::Error::SegmentsSharePage
+            | elf::Error::TooLarge
+            | elf::Error::TooManySegments
+            | elf::Error::DynamicTooLong
+            | elf::Error::RelocationOutOfImage
+            | elf::Error::RelocationReadOnly => Self::BadSegment,
+            _ => Self::NotElf,
+        }
+    }
+}
+
+impl<E> From<elf::LoadError<E>> for SpawnError
+where
+    SpawnError: From<E>,
+{
+    fn from(e: elf::LoadError<E>) -> Self {
+        match e {
+            elf::LoadError::Format(e) => e.into(),
+            elf::LoadError::Source(e) => e.into(),
+        }
+    }
+}
+
+impl From<vfs::Error> for SpawnError {
+    fn from(e: vfs::Error) -> Self {
+        Self::File(e)
+    }
+}
+
 fn attrs_for(seg: &elf::Segment) -> Attributes {
     if seg.executable {
         Attributes::USER_TEXT
@@ -304,20 +337,18 @@ fn attrs_for(seg: &elf::Segment) -> Attributes {
     }
 }
 
-/// Loads `bytes` and `args` into a new address space. On an error everything taken for it is
-/// freed.
-fn load(bytes: &[u8], args: &ArgBlock) -> Result<(Arc<AddressSpace>, Entry), SpawnError> {
-    let image = elf::parse(bytes).map_err(|e| match e {
-        elf::Error::NoMemory => SpawnError::NoMemory,
-        elf::Error::SegmentOutOfFile
-        | elf::Error::WritableAndExecutable
-        | elf::Error::SegmentsSharePage
-        | elf::Error::TooLarge
-        | elf::Error::TooManySegments
-        | elf::Error::RelocationOutOfImage
-        | elf::Error::RelocationReadOnly => SpawnError::BadSegment,
-        _ => SpawnError::NotElf,
-    })?;
+/// Loads the program in `source` and `args` into a new address space. On an error everything
+/// taken for it is freed.
+fn load<S: elf::Source>(
+    source: &mut S,
+    args: &ArgBlock,
+) -> Result<(Arc<AddressSpace>, Entry), SpawnError>
+where
+    SpawnError: From<S::Error>,
+{
+    let mut buffer = memory::large_buffer(LOAD_BUFFER).ok_or(SpawnError::NoMemory)?;
+    buffer.resize(LOAD_BUFFER, 0);
+    let image = elf::parse(source)?;
     // Position-independent images go at the bottom of user space; static ones must already
     // lie inside it.
     let base = if image.position_independent {
@@ -330,7 +361,7 @@ fn load(bytes: &[u8], args: &ArgBlock) -> Result<(Arc<AddressSpace>, Entry), Spa
     image
         .check_range(base, USER_BASE, stack_base - mm::PAGE_SIZE)
         .map_err(|_| SpawnError::OutsideUserSpace)?;
-    // Asked again: the file's buffer has been taken since the caller asked.
+    // Asked again: the load buffer and plan have been taken since the caller asked.
     heap_reserve()?;
     let aspace = AddressSpace::new().ok_or(SpawnError::NoAddressSpace)?;
     for seg in &image.segments {
@@ -340,9 +371,18 @@ fn load(bytes: &[u8], args: &ArgBlock) -> Result<(Arc<AddressSpace>, Entry), Spa
             ((hi - lo) / mm::PAGE_SIZE) as usize,
             attrs_for(seg),
         )?;
-        aspace.write(base + seg.vaddr, image.file_bytes(bytes, seg))?;
+        // The rest of the pages stays zero. `parse` has checked that the file holds these.
+        let mut done = 0;
+        while done < seg.filesz {
+            let n = (seg.filesz - done).min(buffer.len() as u64);
+            let chunk = buffer.get_mut(..n as usize).unwrap_or_default();
+            source.read_at(seg.offset + done, chunk)?;
+            aspace.write(base + seg.vaddr + done, chunk)?;
+            done += n;
+        }
     }
-    for r in image.relocations(bytes) {
+    for r in image.relocations(source, &mut buffer) {
+        let r = r?;
         aspace.write(base + r.offset, &r.value(base).to_le_bytes())?;
     }
     aspace.sync_instructions();
@@ -446,7 +486,8 @@ pub fn spawn(
     args.push(name.as_str().as_bytes())?;
     args.push_decimal(mode)?;
     args.push_decimal(aux)?;
-    let (aspace, entry) = load(bytes, &args)?;
+    let mut source = bytes;
+    let (aspace, entry) = load(&mut source, &args)?;
     let loaded = (aspace, Start::Program(entry));
     start(None, name, loaded, Descriptors::new(), cpu)
 }
@@ -464,37 +505,54 @@ fn spawn_child(
     cpu: usize,
 ) -> Result<Pid, SpawnError> {
     admit(parent)?;
-    // The file's buffer is freed at the end of this statement, before the process starts.
-    let (aspace, entry) = load(&read_program(path)?, args)?;
+    let (aspace, entry) = load_file(path, args)?;
     let loaded = (aspace, Start::Program(entry));
     start(parent, Name::of_path(path), loaded, Descriptors::new(), cpu)
 }
 
-/// The whole of the regular file at `path`.
-fn read_program(path: &[u8]) -> Result<Vec<u8>, SpawnError> {
-    let file = crate::fs::open(path).map_err(SpawnError::File)?;
-    let mut open = file.lock().map_err(SpawnError::File)?;
+/// An open program file as [`load`] reads it.
+struct FileSource<'a> {
+    open: &'a mut OpenFile,
+    size: u64,
+}
+
+impl elf::Source for FileSource<'_> {
+    type Error = vfs::Error;
+
+    fn len(&self) -> u64 {
+        self.size
+    }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), vfs::Error> {
+        let offset = i64::try_from(offset).map_err(|_| vfs::Error::Invalid)?;
+        self.open.seek(vfs::Whence::Start, offset)?;
+        let mut done = 0;
+        while done < buf.len() {
+            let rest = buf.get_mut(done..).unwrap_or_default();
+            match self.open.read(rest)? {
+                0 => return Err(vfs::Error::Io), // shorter than it says
+                n => done += n,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// [`load`] of the regular file at `path`, closed again on return.
+fn load_file(path: &[u8], args: &ArgBlock) -> Result<(Arc<AddressSpace>, Entry), SpawnError> {
+    let file = crate::fs::open(path)?;
+    let mut open = file.lock()?;
     let meta = open.metadata();
     match meta.kind {
         vfs::Kind::File => {}
         vfs::Kind::Directory => return Err(SpawnError::File(vfs::Error::IsDirectory)),
         _ => return Err(SpawnError::File(vfs::Error::Unsupported)),
     }
-    if meta.size > MAX_FILE {
-        return Err(SpawnError::TooLarge);
-    }
-    let size = meta.size as usize;
-    let mut bytes = memory::large_buffer(size).ok_or(SpawnError::NoMemory)?;
-    bytes.resize(size, 0);
-    let mut done = 0;
-    while done < size {
-        let rest = bytes.get_mut(done..).unwrap_or_default();
-        match open.read(rest).map_err(SpawnError::File)? {
-            0 => return Err(SpawnError::File(vfs::Error::Io)), // shorter than it says
-            n => done += n,
-        }
-    }
-    Ok(bytes)
+    let mut source = FileSource {
+        open: &mut open,
+        size: meta.size,
+    };
+    load(&mut source, args)
 }
 
 /// The online CPUs in turn: where a process goes when nobody names a CPU.
@@ -784,9 +842,7 @@ fn sys_exec(frame: &mut TrapFrame) -> Result<(), i64> {
     let pid = current_pid().ok_or(sys::EINVAL)?;
     let (aspace, start) = with_irqs(|| {
         heap_reserve()?;
-        // The file's buffer is freed at the end of this statement.
-        let loaded = load(&read_program(&path)?, &args)?;
-        Ok(loaded)
+        load_file(&path, &args)
     })
     .map_err(SpawnError::errno)?;
     if PROCS.with(|p| p.killed(pid)) {

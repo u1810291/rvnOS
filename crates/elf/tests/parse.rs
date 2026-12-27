@@ -1,6 +1,32 @@
 //! Load plans from hand-built ELF files (layout per the System V gABI).
 
-use elf::{Error, Relative, parse};
+use elf::{Error, Image, LoadError, Relative, Source};
+
+/// The load plan of `data`, read as a byte slice.
+fn parse(data: &[u8]) -> Result<Image, Error> {
+    elf::parse(&mut { data }).map_err(format_error)
+}
+
+fn format_error(e: LoadError<Error>) -> Error {
+    match e {
+        LoadError::Format(e) | LoadError::Source(e) => e,
+    }
+}
+
+fn relocations(image: &Image, data: &[u8]) -> Result<Vec<Relative>, Error> {
+    let mut buffer = [0; 100];
+    image
+        .relocations(&mut { data }, &mut buffer)
+        .collect::<Result<_, _>>()
+        .map_err(format_error)
+}
+
+/// Everything a loader does with a file but the copying.
+fn load(data: &[u8]) -> Result<(Image, Vec<Relative>), Error> {
+    let image = parse(data)?;
+    let relocations = relocations(&image, data)?;
+    Ok((image, relocations))
+}
 
 /// A minimal ELF64 AArch64 file builder.
 struct Builder {
@@ -103,11 +129,11 @@ fn parses_pie_with_relative_relocations() {
         "bss part zero-filled by the loader"
     );
     assert_eq!(
-        img.relocations(&program().build()).collect::<Vec<_>>(),
-        [Relative {
+        relocations(&img, &program().build()),
+        Ok(vec![Relative {
             offset: 0x2018,
             addend: 0x1010
-        }]
+        }])
     );
     assert_eq!(img.extent(), (0x1000, 0x3000));
 }
@@ -143,17 +169,14 @@ fn rejects_unsupported_files_and_relocations() {
         .seg(1, R | X, 0x1000, vec![0; 8], 8)
         .seg(1, R | W, 0x2000, data, 0x100)
         .seg(2, R, 0x3000, dynamic(&[(7, 0x2000), (8, 24), (0, 0)]), 32);
-    assert_eq!(
-        parse(&b.build()),
-        Err(Error::UnsupportedRelocationType(257))
-    );
+    assert_eq!(load(&b.build()), Err(Error::UnsupportedRelocationType(257)));
     let mut data = rela(0x9000, 1027, 0);
     data.extend_from_slice(&[0; 8]);
     let b = Builder::new()
         .seg(1, R | X, 0x1000, vec![0; 8], 8)
         .seg(1, R | W, 0x2000, data, 0x100)
         .seg(2, R, 0x3000, dynamic(&[(7, 0x2000), (8, 24), (0, 0)]), 32);
-    assert_eq!(parse(&b.build()), Err(Error::RelocationOutOfImage));
+    assert_eq!(load(&b.build()), Err(Error::RelocationOutOfImage));
     assert_eq!(parse(b"\x7fELF"), Err(Error::NotElf64LittleEndian));
 }
 
@@ -178,7 +201,7 @@ fn truncated_and_corrupted_input_never_panics() {
             let i = (x as usize) % bad.len();
             bad[i] = (x >> 32) as u8;
         }
-        let _ = parse(&bad);
+        let _ = load(&bad);
     }
 }
 
@@ -295,7 +318,6 @@ fn assert_safe(data: &[u8], image: &elf::Image) {
             end <= data.len() as u64,
             "segment bytes outside the file: {s:?}"
         );
-        let _ = image.file_bytes(data, s); // the loader's slice must not panic
         let (lo, hi) = s.pages();
         assert!(lo < hi, "empty or inverted page range: {s:?}");
         assert!(
@@ -330,13 +352,16 @@ fn assert_safe(data: &[u8], image: &elf::Image) {
         image.segments.len() <= elf::MAX_SEGMENTS,
         "too many segments"
     );
-    let relocations: Vec<Relative> = image.relocations(data).collect();
-    assert_eq!(
-        relocations.len() as u64,
-        image.rela.count,
-        "a lost relocation"
-    );
-    for r in relocations {
+    // What comes before the first error is what the loader applies.
+    let mut buffer = [0; 48];
+    let (mut good, mut refused) = (0, false);
+    for r in image.relocations(&mut { data }, &mut buffer) {
+        assert!(!refused, "a relocation after an error");
+        let Ok(r) = r else {
+            refused = true;
+            continue;
+        };
+        good += 1;
         let end = r
             .offset
             .checked_add(8)
@@ -350,6 +375,7 @@ fn assert_safe(data: &[u8], image: &elf::Image) {
             r.offset
         );
     }
+    assert!(refused || good == image.rela.count, "a lost relocation");
 }
 
 fn seeds() -> Vec<Vec<u8>> {
@@ -508,14 +534,11 @@ fn relocating(target: u64, addend: u64) -> Vec<u8> {
 
 #[test]
 fn relocations_only_into_writable_segments() {
-    assert!(parse(&relocating(0x2018, 0)).is_ok());
-    assert_eq!(
-        parse(&relocating(0x1000, 0)),
-        Err(Error::RelocationReadOnly)
-    );
+    assert!(load(&relocating(0x2018, 0)).is_ok());
+    assert_eq!(load(&relocating(0x1000, 0)), Err(Error::RelocationReadOnly));
     for outside in [0, 0x20f9, 0x5000, u64::MAX, u64::MAX - 7] {
         assert_eq!(
-            parse(&relocating(outside, 0)),
+            load(&relocating(outside, 0)),
             Err(Error::RelocationOutOfImage),
             "{outside:#x}"
         );
@@ -524,9 +547,8 @@ fn relocations_only_into_writable_segments() {
 
 #[test]
 fn a_huge_addend_wraps_instead_of_overflowing() {
-    let image = parse(&relocating(0x2018, u64::MAX)).unwrap();
-    let first = image.relocations(&relocating(0x2018, u64::MAX)).next();
-    assert_eq!(first.unwrap().value(0x80_0000_0000), 0x7f_ffff_ffff);
+    let (_, relocations) = load(&relocating(0x2018, u64::MAX)).unwrap();
+    assert_eq!(relocations[0].value(0x80_0000_0000), 0x7f_ffff_ffff);
 }
 
 #[test]
@@ -538,7 +560,7 @@ fn relocations_of_other_bytes_stop_instead_of_panicking() {
         &file[..64],
         &file[..image.rela.offset as usize + 23],
     ] {
-        assert_eq!(image.relocations(other).count(), 0);
+        assert_eq!(relocations(&image, other), Err(Error::Truncated));
     }
     for rela in [
         elf::RelaTable {
@@ -552,7 +574,192 @@ fn relocations_of_other_bytes_stop_instead_of_panicking() {
     ] {
         let mut wrong = image.clone();
         wrong.rela = rela;
-        assert!(wrong.relocations(&file).count() <= file.len() / 24);
+        let mut buffer = [0; 48];
+        let items: Vec<_> = wrong
+            .relocations(&mut file.as_slice(), &mut buffer)
+            .take(3)
+            .collect();
+        assert!(items.len() == 1 && items[0].is_err(), "{items:?}");
+    }
+}
+
+// ---- Files read piece by piece (P3.0) ----
+
+/// `count` relocations of the words from 0x2000, each with its index as the addend.
+fn many(count: u64) -> Vec<u8> {
+    let table: Vec<u8> = (0..count)
+        .flat_map(|i| rela(0x2000 + 8 * i, 1027, i))
+        .collect();
+    let size = table.len() as u64;
+    Builder::new()
+        .seg(1, R | X, 0x1000, vec![0; 32], 32)
+        .seg(1, R | W, 0x2000, table, size.max(8 * count))
+        .seg(2, R, 0x9000, dynamic(&[(7, 0x2000), (8, size)]), 32)
+        .build()
+}
+
+/// A file that notes every read, can fail one, and can change bytes once they have been read.
+struct Watched {
+    data: Vec<u8>,
+    reads: Vec<(u64, usize)>,
+    fail_at: Option<usize>,
+    /// Every byte handed out is spoilt for the next read of it.
+    changing: bool,
+}
+
+#[derive(Debug, PartialEq)]
+struct Broken;
+
+impl Watched {
+    fn new(data: Vec<u8>) -> Self {
+        Self {
+            data,
+            reads: Vec::new(),
+            fail_at: None,
+            changing: false,
+        }
+    }
+}
+
+impl Source for Watched {
+    type Error = Broken;
+
+    fn len(&self) -> u64 {
+        self.data.len() as u64
+    }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), Broken> {
+        if self.fail_at == Some(self.reads.len()) {
+            self.reads.push((offset, buf.len()));
+            return Err(Broken);
+        }
+        self.reads.push((offset, buf.len()));
+        let at = usize::try_from(offset).map_err(|_| Broken)?;
+        let bytes = self.data.get_mut(at..at + buf.len()).ok_or(Broken)?;
+        buf.copy_from_slice(bytes);
+        if self.changing {
+            bytes.fill(0xff);
+        }
+        Ok(())
+    }
+}
+
+fn load_from(source: &mut Watched) -> Result<Vec<Relative>, LoadError<Broken>> {
+    let image = elf::parse(source)?;
+    let mut buffer = [0; 3 * 24];
+    image.relocations(source, &mut buffer).collect()
+}
+
+#[test]
+fn a_source_that_fails_gives_its_own_error_at_every_read() {
+    let mut whole = Watched::new(many(10));
+    assert_eq!(load_from(&mut whole).map(|r| r.len()), Ok(10));
+    let reads = whole.reads.len();
+    // The header, 3 program headers, the dynamic table and 4 chunks of relocations.
+    assert_eq!(reads, 9);
+    for n in 0..reads {
+        let mut source = Watched::new(many(10));
+        source.fail_at = Some(n);
+        assert_eq!(
+            load_from(&mut source),
+            Err(LoadError::Source(Broken)),
+            "{n}"
+        );
+        assert_eq!(source.reads.len(), n + 1, "read on after the failure");
+    }
+}
+
+#[test]
+fn each_relocation_is_read_once_and_checked_as_it_is_used() {
+    let file = many(10);
+    let table = parse(&file).unwrap().rela;
+    let (start, end) = (table.offset, table.offset + 24 * table.count);
+    let mut source = Watched::new(file.clone());
+    let image = elf::parse(&mut source).unwrap();
+    let in_table = |&(at, len): &(u64, usize)| at < end && at + len as u64 > start;
+    assert!(!source.reads.iter().any(in_table), "parse read the table");
+    source.changing = true;
+    let mut buffer = [0; 3 * 24];
+    let loaded: Result<Vec<_>, _> = image.relocations(&mut source, &mut buffer).collect();
+    assert_eq!(loaded.map(|r| r.len()), Ok(10));
+    let read: u64 = source
+        .reads
+        .iter()
+        .filter(|r| in_table(r))
+        .map(|r| r.1 as u64)
+        .sum();
+    assert_eq!(read, 24 * table.count);
+    // Bytes that changed since `parse` are what is checked.
+    let again: Result<Vec<_>, _> = image.relocations(&mut source, &mut buffer).collect();
+    assert_eq!(
+        again,
+        Err(LoadError::Format(Error::UnsupportedRelocationType(
+            u32::MAX
+        )))
+    );
+}
+
+#[test]
+fn any_buffer_of_an_entry_or_more_gives_every_relocation() {
+    let file = many(100);
+    let image = parse(&file).unwrap();
+    for size in [24, 25, 47, 48, 72, 2400, 4096] {
+        let mut buffer = vec![0; size];
+        let addends: Vec<u64> = image
+            .relocations(&mut file.as_slice(), &mut buffer)
+            .map(|r| r.unwrap().addend)
+            .collect();
+        assert_eq!(addends, (0..100).collect::<Vec<_>>(), "{size}");
+    }
+    for size in [0, 23] {
+        let mut buffer = vec![0; size];
+        let items: Vec<_> = image
+            .relocations(&mut file.as_slice(), &mut buffer)
+            .take(3)
+            .collect();
+        assert_eq!(items, [Err(LoadError::Format(Error::Truncated))], "{size}");
+    }
+}
+
+#[test]
+fn the_dynamic_table_is_scanned_only_so_far() {
+    let with = |entries: &[(u64, u64)]| {
+        let size = 16 * entries.len() as u64;
+        let b = Builder::new().seg(1, R | X, 0x1000, vec![0; 8], 8).seg(
+            2,
+            R,
+            0x3000,
+            dynamic(entries),
+            size,
+        );
+        parse(&b.build()).map(|_| ())
+    };
+    let most = elf::MAX_DYNAMIC as usize;
+    // DT_NEEDED (1) is one the loader passes over.
+    let mut entries = vec![(1, 0); most];
+    assert_eq!(with(&entries), Ok(()), "ends without DT_NULL in time");
+    entries[most - 1] = (0, 0);
+    entries.push((1, 0));
+    assert_eq!(with(&entries), Ok(()), "DT_NULL is the last one looked at");
+    entries[most - 1] = (1, 0);
+    assert_eq!(with(&entries), Err(Error::DynamicTooLong));
+    entries[most] = (0, 0);
+    assert_eq!(with(&entries), Err(Error::DynamicTooLong));
+}
+
+#[test]
+fn a_file_cut_at_any_length_is_refused() {
+    let good = many(10);
+    assert!(load(&good).is_ok());
+    for len in 0..good.len() {
+        assert!(load(&good[..len]).is_err(), "{len}");
+    }
+    let mut out = [0; 8];
+    for offset in [good.len() as u64 - 7, u64::MAX - 3, u64::MAX] {
+        assert_eq!(
+            good.as_slice().read_at(offset, &mut out),
+            Err(Error::Truncated)
+        );
     }
 }
 

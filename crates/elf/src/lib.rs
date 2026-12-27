@@ -6,10 +6,15 @@
 //! our user programs are. Everything else is rejected, as are layouts the kernel must not map:
 //! writable+executable segments, segments that share a page with different permissions, an
 //! entry point outside executable code, relocations outside the image's writable segments,
-//! more than [`MAX_SEGMENTS`] loadable segments, and images larger than [`MAX_IMAGE`] (so no
-//! program maps more than that for its segments). The input is untrusted: malformed files
-//! return errors, never panic. The plan takes a bounded amount of heap whatever the file says:
-//! relocations are not stored, but read again from the file ([`Image::relocations`]).
+//! more than [`MAX_SEGMENTS`] loadable segments, a dynamic table longer than [`MAX_DYNAMIC`]
+//! entries, and images larger than [`MAX_IMAGE`] (so no program maps more than that for its
+//! segments). The input is untrusted: malformed files return errors, never panic.
+//!
+//! The file is read piece by piece through a [`Source`], so nothing here depends on its size:
+//! the headers go through small buffers on the stack, and the plan takes a bounded amount of
+//! heap whatever the file says. Relocations are neither stored nor read by [`parse`]: each
+//! entry is read once, checked and handed to the loader in one step ([`Image::relocations`]),
+//! so what is applied is what was checked.
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
@@ -23,8 +28,17 @@ pub const PAGE: u64 = 4096;
 pub const MAX_IMAGE: u64 = 64 << 20;
 /// Most loadable segments a file may have.
 pub const MAX_SEGMENTS: usize = 16;
+/// Most entries of the dynamic table that are looked at. A file's size has no limit, so the
+/// table's must.
+pub const MAX_DYNAMIC: u64 = 4096;
 /// Bytes of one `Elf64_Rela`.
 const RELA_SIZE: u64 = 24;
+/// Bytes of one `Elf64_Ehdr` and one `Elf64_Phdr`.
+const EHDR_SIZE: usize = 64;
+const PHDR_SIZE: usize = 56;
+/// Bytes of one `Elf64_Dyn`, and how many of them are read at a time.
+const DYN_SIZE: u64 = 16;
+const DYN_CHUNK: usize = 16;
 
 const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
@@ -67,6 +81,50 @@ pub enum Error {
     NoMemory,
     /// A segment would lie outside the range the loader allows.
     OutsideRange,
+    /// More than [`MAX_DYNAMIC`] entries in the dynamic table without its end.
+    DynamicTooLong,
+}
+
+/// What the file is read from.
+pub trait Source {
+    type Error;
+    /// Bytes in the file.
+    fn len(&self) -> u64;
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// Fills the whole of `buf` from `offset`, or fails.
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), Self::Error>;
+}
+
+impl Source for &[u8] {
+    type Error = Error;
+
+    fn len(&self) -> u64 {
+        <[u8]>::len(self) as u64
+    }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
+        let bytes = usize::try_from(offset)
+            .ok()
+            .and_then(|at| self.get(at..at.checked_add(buf.len())?))
+            .ok_or(Error::Truncated)?;
+        buf.copy_from_slice(bytes);
+        Ok(())
+    }
+}
+
+/// Why a file was not read: what it holds, or the [`Source`] it comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadError<E> {
+    Format(Error),
+    Source(E),
+}
+
+impl<E> From<Error> for LoadError<E> {
+    fn from(e: Error) -> Self {
+        Self::Format(e)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,19 +179,6 @@ pub struct RelaTable {
     pub count: u64,
 }
 
-/// `r_offset`, `r_info` and `r_addend` of the `Elf64_Rela` at `at`.
-fn rela_at(data: &[u8], at: u64) -> Result<(u64, u64, u64), Error> {
-    let at = usize::try_from(at)
-        .ok()
-        .filter(|at| at.checked_add(RELA_SIZE as usize).is_some())
-        .ok_or(Error::Truncated)?;
-    Ok((
-        u64_at(data, at)?,
-        u64_at(data, at + 8)?,
-        u64_at(data, at + 16)?,
-    ))
-}
-
 fn u16_at(d: &[u8], o: usize) -> Result<u16, Error> {
     Ok(u16::from_le_bytes(
         d.get(o..o + 2).ok_or(Error::Truncated)?.try_into().unwrap(),
@@ -151,22 +196,24 @@ fn u64_at(d: &[u8], o: usize) -> Result<u64, Error> {
 }
 
 impl Image {
-    /// The file bytes of `segment` (its first `filesz` bytes; the rest is zero-filled).
-    pub fn file_bytes<'a>(&self, data: &'a [u8], segment: &Segment) -> &'a [u8] {
-        let start = segment.offset as usize;
-        &data[start..start + segment.filesz as usize]
-    }
-
-    /// The relocations, decoded from `data`: the bytes [`parse`] accepted, which it has
-    /// checked entry by entry. Handed other bytes, it yields what they hold, up to where they
-    /// end.
-    pub fn relocations<'a>(&self, data: &'a [u8]) -> impl Iterator<Item = Relative> + use<'a> {
-        let table = self.rela;
-        (0..table.count).map_while(move |i| {
-            let at = i.checked_mul(RELA_SIZE)?.checked_add(table.offset)?;
-            let (offset, _, addend) = rela_at(data, at).ok()?;
-            Some(Relative { offset, addend })
-        })
+    /// The relocations, read from `source` through `buffer`, which holds at least one entry
+    /// (24 bytes). Each entry is read once and checked as it is decoded: the caller stops at
+    /// the first error, after which there is nothing more.
+    pub fn relocations<'a, S: Source + ?Sized>(
+        &'a self,
+        source: &'a mut S,
+        buffer: &'a mut [u8],
+    ) -> Relocations<'a, S> {
+        let whole = buffer.len() - buffer.len() % RELA_SIZE as usize;
+        Relocations {
+            image: self,
+            source,
+            buffer: buffer.get_mut(..whole).unwrap_or_default(),
+            next: 0,
+            filled: 0,
+            used: 0,
+            failed: false,
+        }
     }
 
     /// Lowest and highest (exclusive) page-aligned virtual addresses used.
@@ -206,60 +253,132 @@ impl Image {
     }
 }
 
-pub fn parse(data: &[u8]) -> Result<Image, Error> {
+/// The iterator of [`Image::relocations`].
+pub struct Relocations<'a, S: Source + ?Sized> {
+    image: &'a Image,
+    source: &'a mut S,
+    /// A whole number of entries.
+    buffer: &'a mut [u8],
+    /// Entries read from the source so far.
+    next: u64,
+    /// Bytes of `buffer` that hold entries, and how many of them are decoded.
+    filled: usize,
+    used: usize,
+    failed: bool,
+}
+
+impl<S: Source + ?Sized> Relocations<'_, S> {
+    fn entry(&mut self) -> Result<Relative, LoadError<S::Error>> {
+        if self.used == self.filled {
+            let table = self.image.rela;
+            let room = (self.buffer.len() as u64) / RELA_SIZE;
+            let count = room.min(table.count - self.next);
+            let at = self
+                .next
+                .checked_mul(RELA_SIZE)
+                .and_then(|done| done.checked_add(table.offset))
+                .ok_or(Error::Truncated)?;
+            // No larger than the buffer, so it fits a `usize`.
+            let bytes = (count * RELA_SIZE) as usize;
+            let chunk = self.buffer.get_mut(..bytes).filter(|c| !c.is_empty());
+            let chunk = chunk.ok_or(Error::Truncated)?; // a buffer below one entry
+            self.source.read_at(at, chunk).map_err(LoadError::Source)?;
+            self.next += count;
+            (self.filled, self.used) = (bytes, 0);
+        }
+        let entry = self.buffer.get(self.used..self.filled).unwrap_or_default();
+        let (offset, info, addend) = (u64_at(entry, 0)?, u64_at(entry, 8)?, u64_at(entry, 16)?);
+        self.used += RELA_SIZE as usize;
+        let kind = info as u32;
+        if kind != R_AARCH64_RELATIVE || info >> 32 != 0 {
+            return Err(Error::UnsupportedRelocationType(kind).into());
+        }
+        match self.image.segment_containing(offset, 8) {
+            None => Err(Error::RelocationOutOfImage.into()),
+            Some(s) if !s.writable => Err(Error::RelocationReadOnly.into()),
+            Some(_) => Ok(Relative { offset, addend }),
+        }
+    }
+}
+
+impl<S: Source + ?Sized> Iterator for Relocations<'_, S> {
+    type Item = Result<Relative, LoadError<S::Error>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.failed || (self.used == self.filled && self.next >= self.image.rela.count) {
+            return None;
+        }
+        let entry = self.entry();
+        self.failed = entry.is_err();
+        Some(entry)
+    }
+}
+
+/// The load plan of the file in `source`. Its relocations are not looked at, only where they
+/// are: [`Image::relocations`] checks them.
+pub fn parse<S: Source + ?Sized>(source: &mut S) -> Result<Image, LoadError<S::Error>> {
+    let len = source.len();
+    let mut header = [0u8; EHDR_SIZE];
+    // What there is of the header: a short file fails at the first field it lacks.
+    let have = usize::try_from(len).map_or(EHDR_SIZE, |len| len.min(EHDR_SIZE));
+    let data = header.get_mut(..have).unwrap_or_default();
+    source.read_at(0, data).map_err(LoadError::Source)?;
+    let data: &[u8] = data;
     if data.get(0..4) != Some(b"\x7fELF".as_slice())
         || data.get(4) != Some(&2)
         || data.get(5) != Some(&1)
     {
-        return Err(Error::NotElf64LittleEndian);
+        return Err(Error::NotElf64LittleEndian.into());
     }
     let e_type = u16_at(data, 16)?;
     if u16_at(data, 18)? != EM_AARCH64 {
-        return Err(Error::NotAarch64);
+        return Err(Error::NotAarch64.into());
     }
     let position_independent = match e_type {
         ET_EXEC => false,
         ET_DYN => true,
-        other => return Err(Error::UnsupportedType(other)),
+        other => return Err(Error::UnsupportedType(other).into()),
     };
     let entry = u64_at(data, 24)?;
-    let phoff = u64_at(data, 32)? as usize;
-    let phentsize = u16_at(data, 54)? as usize;
+    let phoff = u64_at(data, 32)?;
+    let phentsize = u64::from(u16_at(data, 54)?);
     let phnum = u16_at(data, 56)? as usize;
     if phentsize < 56 || phnum == 0 || phnum > 64 {
-        return Err(Error::BadProgramHeaders);
+        return Err(Error::BadProgramHeaders.into());
     }
 
     let mut segments = Vec::new();
     let mut dynamic = None;
     for i in 0..phnum {
         let o = phoff
-            .checked_add(i * phentsize)
+            .checked_add(i as u64 * phentsize)
             .ok_or(Error::BadProgramHeaders)?;
-        if o.checked_add(56).is_none_or(|end| end > data.len()) {
-            return Err(Error::Truncated);
+        if o.checked_add(PHDR_SIZE as u64).is_none_or(|end| end > len) {
+            return Err(Error::Truncated.into());
         }
-        let p_type = u32_at(data, o)?;
-        let flags = u32_at(data, o + 4)?;
-        let offset = u64_at(data, o + 8)?;
-        let vaddr = u64_at(data, o + 16)?;
-        let filesz = u64_at(data, o + 32)?;
-        let memsz = u64_at(data, o + 40)?;
+        let mut header = [0u8; PHDR_SIZE];
+        source.read_at(o, &mut header).map_err(LoadError::Source)?;
+        let p_type = u32_at(&header, 0)?;
+        let flags = u32_at(&header, 4)?;
+        let offset = u64_at(&header, 8)?;
+        let vaddr = u64_at(&header, 16)?;
+        let filesz = u64_at(&header, 32)?;
+        let memsz = u64_at(&header, 40)?;
         match p_type {
             PT_LOAD if memsz > 0 => {
                 if segments.len() == MAX_SEGMENTS {
-                    return Err(Error::TooManySegments);
+                    return Err(Error::TooManySegments.into());
                 }
                 let end = offset.checked_add(filesz).ok_or(Error::SegmentOutOfFile)?;
-                if filesz > memsz || end > data.len() as u64 {
-                    return Err(Error::SegmentOutOfFile);
+                if filesz > memsz || end > len {
+                    return Err(Error::SegmentOutOfFile.into());
                 }
                 if vaddr.checked_add(memsz).is_none_or(|e| e > MAX_IMAGE * 16) {
-                    return Err(Error::TooLarge);
+                    return Err(Error::TooLarge.into());
                 }
                 let (w, x) = (flags & PF_W != 0, flags & PF_X != 0);
                 if w && x {
-                    return Err(Error::WritableAndExecutable);
+                    return Err(Error::WritableAndExecutable.into());
                 }
                 segments.try_reserve(1).map_err(|_| Error::NoMemory)?;
                 segments.push(Segment {
@@ -277,14 +396,14 @@ pub fn parse(data: &[u8]) -> Result<Image, Error> {
         }
     }
     if segments.is_empty() {
-        return Err(Error::NoLoadableSegments);
+        return Err(Error::NoLoadableSegments.into());
     }
     segments.sort_by_key(|s| s.vaddr);
     for pair in segments.windows(2) {
         let (a, b) = (pair[0], pair[1]);
         if a.pages().1 > b.pages().0 {
             // Overlapping pages can only be mapped once, with one set of permissions.
-            return Err(Error::SegmentsSharePage);
+            return Err(Error::SegmentsSharePage.into());
         }
     }
     let mut image = Image {
@@ -295,56 +414,63 @@ pub fn parse(data: &[u8]) -> Result<Image, Error> {
     };
     let (lo, hi) = image.extent();
     if hi - lo > MAX_IMAGE {
-        return Err(Error::TooLarge);
+        return Err(Error::TooLarge.into());
     }
     if !image
         .segment_containing(entry, 4)
         .is_some_and(|s| s.executable)
     {
-        return Err(Error::EntryNotExecutable);
+        return Err(Error::EntryNotExecutable.into());
     }
 
     if let Some((offset, size)) = dynamic {
         let (mut rela, mut relasz, mut relaent) = (None, 0, 24);
         let end = offset
             .checked_add(size)
-            .filter(|&e| e <= data.len() as u64)
+            .filter(|&e| e <= len)
             .ok_or(Error::Truncated)?;
-        let mut o = offset;
-        while o + 16 <= end {
-            let tag = u64_at(data, o as usize)?;
-            let val = u64_at(data, o as usize + 8)?;
-            match tag {
-                DT_NULL => break,
-                DT_RELA => rela = Some(val),
-                DT_RELASZ => relasz = val,
-                DT_RELAENT => relaent = val,
-                DT_REL | DT_JMPREL | DT_RELR => return Err(Error::UnsupportedRelocations),
-                _ => {}
+        let entries = (end - offset) / DYN_SIZE;
+        let mut chunk = [0u8; DYN_CHUNK * DYN_SIZE as usize];
+        let mut ended = false;
+        let mut index = 0;
+        while !ended && index < entries.min(MAX_DYNAMIC) {
+            let count = (entries.min(MAX_DYNAMIC) - index).min(DYN_CHUNK as u64);
+            // No larger than the chunk, so it fits a `usize`.
+            let bytes = chunk
+                .get_mut(..(count * DYN_SIZE) as usize)
+                .unwrap_or_default();
+            source
+                .read_at(offset + index * DYN_SIZE, bytes)
+                .map_err(LoadError::Source)?;
+            for entry in bytes.as_chunks::<{ DYN_SIZE as usize }>().0 {
+                let (tag, val) = (u64_at(entry, 0)?, u64_at(entry, 8)?);
+                match tag {
+                    DT_NULL => {
+                        ended = true;
+                        break;
+                    }
+                    DT_RELA => rela = Some(val),
+                    DT_RELASZ => relasz = val,
+                    DT_RELAENT => relaent = val,
+                    DT_REL | DT_JMPREL | DT_RELR => {
+                        return Err(Error::UnsupportedRelocations.into());
+                    }
+                    _ => {}
+                }
             }
-            o += 16;
+            index += count;
+        }
+        if !ended && entries > MAX_DYNAMIC {
+            return Err(Error::DynamicTooLong.into());
         }
         if let Some(rela) = rela {
-            if relaent != 24 || relasz % 24 != 0 {
-                return Err(Error::UnsupportedRelocations);
+            if relaent != RELA_SIZE || relasz % RELA_SIZE != 0 {
+                return Err(Error::UnsupportedRelocations.into());
             }
             let file = image.file_offset(rela, relasz).ok_or(Error::Truncated)?;
-            let count = relasz / RELA_SIZE;
-            for i in 0..count {
-                let (off, info, _) = rela_at(data, file + i * RELA_SIZE)?;
-                let kind = info as u32;
-                if kind != R_AARCH64_RELATIVE || info >> 32 != 0 {
-                    return Err(Error::UnsupportedRelocationType(kind));
-                }
-                match image.segment_containing(off, 8) {
-                    None => return Err(Error::RelocationOutOfImage),
-                    Some(s) if !s.writable => return Err(Error::RelocationReadOnly),
-                    Some(_) => {}
-                }
-            }
             image.rela = RelaTable {
                 offset: file,
-                count,
+                count: relasz / RELA_SIZE,
             };
         }
     }

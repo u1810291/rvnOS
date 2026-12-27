@@ -30,15 +30,21 @@ the panic report still allocates nothing.
 
 ## Loading
 
-The whole file is read into the heap (at most 4 MiB), then mapped by the loader. The buffer is
-freed before the process starts. A path that is not a regular file is refused.
-Nothing checks the execute permission yet (P4). The kernel heap is itself at most 4 MiB, so the
-real limit is lower and a file close to it gets `ENOMEM`.
+The file is read piece by piece (`elf::Source`), so its size has no limit and no kernel buffer
+depends on it (P3.0). `elf::parse` reads the headers and the dynamic table through small buffers
+on the stack. The loader maps zeroed pages and copies each segment's bytes, then the
+relocations, through one 64 KiB buffer, taken before anything else (`ENOMEM` if refused). The
+file is closed before the process starts. A path that is not a regular file is refused.
+Nothing checks the execute permission yet (P4).
 
 The file is untrusted. Refused before anything is mapped (`crates/elf`): more than 16 loadable
-segments, segments spanning more than 64 MiB, overlapping or sharing a page, file bytes past the end, writable and executable, an
-entry point outside code, relocations outside a writable segment. A segment may not reach the
-page below the stack. A load that fails part way drops the address space, which frees it.
+segments, segments spanning more than 64 MiB, overlapping or sharing a page, file bytes past the
+end, writable and executable, an entry point outside code, a dynamic table of more than 4096
+entries. A segment may not reach the page below the stack. Each relocation is read once, and
+checked (type, symbol, target in a writable segment) as it is applied, so that a second read of
+the file cannot differ from what was checked; a bad one is therefore found after the pages are
+mapped. A load that fails part way drops the address space, which frees it. A failed disk read
+gives its own errno, not `ENOEXEC`.
 
 After the last write the loader calls `AddressSpace::sync_instructions`.
 
@@ -86,19 +92,19 @@ To keep room for them:
 
 - A process is started only while an eighth of the heap is free, asked before the file is read
   and again before the address space is made.
-- A buffer whose size a program or a disk chooses (the program file, paths, argument blocks,
+- A buffer whose size a program or a disk chooses (paths, argument blocks,
   `read` and `getdents` buffers) is made by `memory::large_buffer`: it must leave an eighth free,
   and one lock makes the check and the allocation one step among CPUs.
 - Mapping pages and `fork` are refused below the same eighth. A copy on write is refused only
   below a sixteenth: a refusal there kills the writer, who may not be the one who filled the
   heap, and a copy's record is small.
-- The ELF load plan has a fixed bound: relocations are read from the file, not stored.
+- The ELF load plan has a fixed bound: relocations are read from the file, not stored. So has
+  the load buffer (64 KiB), whatever the program's size; it is refused like the buffers above.
 
 Limits: these are checks, not an account per process, so one program can still make others'
-calls fail with `ENOMEM`. A file needs a run of free heap, not only enough free bytes: after
-large loads the free heap can be cut up, and a program that loaded before is refused (seen in
-`spawn-heap`: a 3 MiB program loads on a fresh boot, but not after rounds of large loads from two
-CPUs, with 4 MiB free).
+calls fail with `ENOMEM`. A large buffer needs a run of free heap, not only enough free bytes.
+Until P3.0 that included the whole program file, so a program that loaded on a fresh boot could be
+refused after large loads.
 
 A kill sent before a new process's thread has run is seen by the thread as it records itself,
 and it ends without entering EL0. `sleep_ms` is cut short by a kill, also by one sent just
@@ -191,7 +197,7 @@ that name a CPU keep doing so. Threads stay pinned to their CPU.
 
 The path of `spawn` follows `open`'s rules and errnos (the path need not end in a
 NUL; `args` is not looked at when `args_len` is 0). Its own errnos: `ENOEXEC` (not a loadable
-program, a bad segment, or a file over 4 MiB), `E2BIG` (too many or too long arguments), `EINVAL`
+program or a bad segment), `E2BIG` (too many or too long arguments), `EINVAL`
 (an argument block that does not end with a NUL), `EAGAIN` (no ASID, no thread or no table
 entry), `ENOMEM`. The shell's `run PATH [ARGS...]` does the same as the call.
 
@@ -208,6 +214,8 @@ says why first. The `boot: started init ...` line says which one runs.
 
 ## Tests
 
+- Host (`crates/elf`): hostile files, a source that fails at any read, each relocation read
+  once, the bound of the dynamic table.
 - Host: argument block parsing and the stack image; the parent and wait table as a pure structure
   (`crates/proctable`); copy-on-write decisions; page table permission changes in `crates/mm`.
 - QEMU, implemented (`fstest` rows `spawn-path`, `spawn-errors`, `spawn-from-user`,
@@ -223,7 +231,9 @@ says why first. The `boot: started init ...` line says which one runs.
   `fork-churn`, `fork-framebuffer` (skipped without a display), `fork-oom`, `fork-storm` and
   `fork-tlb`. A missing TLB invalidation between the invalid and the new entry of a copy shows in
   no test: the stale entry is read-only, so the next write faults again and is resolved.
-- QEMU, limits: `spawn-heap` (large files from two CPUs; runs first), `fork-cross-page` (stores
+- QEMU, limits: `spawn-heap` (large files from two CPUs; runs first), `spawn-large` (a 6 MiB
+  program that checks its own contents, `user/progs/src/bin/large.rs`; one cut short and one with
+  a bad relocation lose nothing), `fork-cross-page` (stores
   across a page boundary, exclusives and LSE on shared pages), `kill-at-start`, and in
   `spawn-storm` and `fork-storm` a kernel `spawn` while a program holds all the entries it may.
   The self-test row `try-arc` checks the counted pointer.

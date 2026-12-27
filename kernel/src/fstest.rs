@@ -48,6 +48,7 @@ pub fn run() -> bool {
     let third = if cpus > 2 { 2 } else { 0 };
 
     fork::spawn_heap(&mut r, other, third);
+    fork::spawn_large(&mut r, other);
     let s = run_user("fs-read", other, FS_READ, 0);
     r.check(
         "fs-read",

@@ -1,6 +1,6 @@
 # Threads, futexes, pipes and signals (P3)
 
-Status: approved on 2026-12-27 with the recommendations below; nothing implemented yet. Plan step P3 in
+Status: approved on 2026-12-27 with the recommendations below; P3.0 implemented. Plan step P3 in
 [`driver-and-linux-parity-plan.md`](../plans/driver-and-linux-parity-plan.md). Builds on
 [`processes-from-disk.md`](processes-from-disk.md).
 
@@ -38,9 +38,17 @@ gets a test.
 
 ## P3.0: load programs piece by piece
 
-`elf::parse` works on the headers (bounded size). Segments and relocations are
-read through one small buffer of fixed size and written to the new user pages. No heap buffer depends on the file's size, so the 4 MiB
-limit on files goes; the 64 MiB limit on mapped memory stays.
+Done. `elf::parse` reads an `elf::Source`, the headers through small buffers on the stack.
+Segments and relocations are read through one buffer of fixed size (64 KiB) and written to the new
+user pages. No heap buffer depends on the file's size, so the 4 MiB limit on files is gone; the
+64 MiB limit on mapped memory stays.
+
+- With no file size limit a crafted dynamic table could keep the kernel reading for long: at most
+  4096 entries are looked at, a longer one without `DT_NULL` is refused.
+- Each relocation is checked in the same step that reads it for use, as two reads of a file need
+  not agree. A bad one is found after the pages are mapped, and the address space is dropped.
+- Buffer size: see `LOAD_BUFFER` in `kernel/src/process.rs` for the measured load times.
+- Tests: `crates/elf` host tests, `fstest` rows `spawn-heap` and `spawn-large`.
 
 ## P3.1: address space for several threads
 
