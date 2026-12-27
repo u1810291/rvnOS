@@ -170,6 +170,32 @@ impl Disk {
             crate::disks::unregister(id);
         }
         let blk = self.driver.take().ok_or(BlockError::NotBound)?;
+        self.teardown(blk)
+    }
+
+    /// Takes the disk out of service for good before power-off: makes completed writes
+    /// durable, then tears down as [`Disk::unbind`] does, whether or not the flush worked.
+    /// The driver is taken out first (waiting for a request in progress), so no write can
+    /// slip in between the flush and the disk going away.
+    pub fn shutdown(&self) -> Result<(), BlockError> {
+        if let Some(id) = self.class_id.with(|c| c.take()) {
+            crate::disks::unregister(id);
+        }
+        let mut blk = self.driver.take().ok_or(BlockError::NotBound)?;
+        let flushed = if blk.can_flush() && !blk.read_only() {
+            self.waiter.arm();
+            blk.start_flush()
+                .map_err(BlockError::from)
+                .and_then(|()| self.finish(&mut blk).map(|_| ()))
+        } else {
+            Ok(())
+        };
+        let torn_down = self.teardown(blk);
+        flushed.and(torn_down)
+    }
+
+    /// Resets the device by dropping the driver, then cuts it off from memory.
+    fn teardown(&self, blk: Blk) -> Result<(), BlockError> {
         drop(blk); // transport first: the device is reset before its buffers are freed
         self.dev.set_bus_master(false);
         match self.domain.with(|d| d.take()) {
@@ -295,6 +321,13 @@ pub fn rebind() -> Result<(), BlockError> {
     primary()?.rebind()
 }
 
+/// The primary disk's entry in the block class registry, if it is in service. After a rebind
+/// it is not necessarily the first entry.
+pub fn primary_handle() -> Option<(blockdev::Id, Arc<dyn blockdev::BlockDevice>)> {
+    let id = primary().ok()?.class_id.with(|c| *c)?;
+    crate::disks::get(id).map(|d| (id, d))
+}
+
 /// The primary disk's IOMMU domain, if it has one.
 pub fn domain() -> Option<Domain> {
     primary().ok()?.domain()
@@ -391,5 +424,9 @@ impl blockdev::BlockDevice for Handle {
 
     fn flush(&self) -> Result<(), blockdev::Error> {
         self.0.flush().map_err(Into::into)
+    }
+
+    fn shutdown(&self) -> Result<(), blockdev::Error> {
+        self.0.shutdown().map_err(Into::into)
     }
 }

@@ -70,6 +70,10 @@ pub trait BlockDevice: Send + Sync {
     fn write(&self, sector: u64, data: &[u8]) -> Result<(), Error>;
     /// Makes completed writes durable.
     fn flush(&self) -> Result<(), Error>;
+    /// Makes completed writes durable and takes the disk out of service: every later request,
+    /// and a second `shutdown`, gets [`Error::NotBound`]. On an error the disk is out of
+    /// service anyway, because the machine is about to power off.
+    fn shutdown(&self) -> Result<(), Error>;
 }
 
 /// Validates a request of `len` bytes at `sector` on a device of `capacity` sectors. Drivers
@@ -230,5 +234,18 @@ mod tests {
         r.unregister(id);
         let mut b = [0u8; SECTOR_SIZE];
         assert_eq!(held.read(0, &mut b), Ok(()));
+    }
+
+    #[test]
+    fn shutdown_flushes_once_then_refuses_everything() {
+        let d = RamDisk::with_pattern(4);
+        let mut b = [0u8; SECTOR_SIZE];
+        assert_eq!(d.shutdown(), Ok(()));
+        assert_eq!(d.flushes(), 1);
+        assert_eq!(d.read(0, &mut b), Err(Error::NotBound));
+        assert_eq!(d.write(0, &b), Err(Error::NotBound));
+        assert_eq!(d.flush(), Err(Error::NotBound));
+        assert_eq!(d.shutdown(), Err(Error::NotBound));
+        assert_eq!(d.flushes(), 1, "the refused calls flushed nothing");
     }
 }

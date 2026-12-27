@@ -118,8 +118,8 @@ fn execute(command: &str, fdt: &Fdt) {
         "selftest" => {
             crate::selftest::run(fdt, None, true);
         }
-        "poweroff" => crate::power::off(),
-        "reboot" => crate::power::reset(),
+        "poweroff" => crate::power::shutdown(crate::power::Action::Off),
+        "reboot" => crate::power::shutdown(crate::power::Action::Reset),
         other => match other.split_once(' ') {
             Some(("unbind", path)) => report(crate::devices::unbind(path.trim())),
             Some(("bind", path)) => report(crate::devices::bind(path.trim())),

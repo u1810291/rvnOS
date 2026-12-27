@@ -135,7 +135,10 @@ fn boot(info: &'static BootInfo) -> ! {
     if interrupts::is_ready() {
         kcore::mm::kstack::set_linear(cmdline.value("kstack") == Some("linear"));
         match sched::init() {
-            Ok(()) => timeline::mark("sched"),
+            Ok(()) => {
+                timeline::mark("sched");
+                power::start(cmdline.has("shutdown.stall"));
+            }
             Err(e) => kprintln!("boot: scheduler not started: {e}"),
         }
         process::init();
@@ -179,7 +182,7 @@ fn boot(info: &'static BootInfo) -> ! {
         stackcrash::run();
     }
     if cmdline.has("poweroff") {
-        power::off();
+        power::shutdown(power::Action::Off);
     }
     if sched::is_running() && !cmdline.has("noinit") {
         match process::spawn("init", process::INIT_ELF, 0, process::INIT_SESSION, 0) {

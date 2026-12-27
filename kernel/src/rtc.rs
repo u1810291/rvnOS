@@ -48,6 +48,11 @@ impl Driver for Rtc {
         drop(was_system);
         Ok(())
     }
+
+    /// A masked alarm cannot fire into the next boot.
+    fn shutdown(&self) {
+        self.chip.clear_alarm();
+    }
 }
 
 impl IrqHandler for Rtc {

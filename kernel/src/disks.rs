@@ -36,3 +36,15 @@ pub fn ids() -> Vec<Id> {
 pub fn count() -> usize {
     REGISTRY.with(|r| r.len())
 }
+
+/// Makes every disk durable and takes it out of service, last registered first. One disk
+/// failing does not stop the others. Call from a thread (a flush sleeps).
+pub fn shutdown() {
+    for id in ids().into_iter().rev() {
+        let Some(disk) = get(id) else { continue };
+        match disk.shutdown() {
+            Ok(()) => kprintln!("power: disk {} safe to power off", id.0),
+            Err(e) => kprintln!("power: disk {}: {e}", id.0),
+        }
+    }
+}

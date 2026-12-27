@@ -57,8 +57,11 @@ impl IrqHandler for Gpio {
         for pin in (0..pl061::PINS).filter(|&p| pending & (1 << p) != 0) {
             match self.keys.with(|k| k[pin as usize]) {
                 Some(KEY_POWER) => {
-                    kprintln!("\ngpio-keys: power key pressed (GPIO {pin}), powering off");
-                    crate::power::off();
+                    kprintln!("\ngpio-keys: power key pressed (GPIO {pin})");
+                    // Flushing sleeps, so a thread does the work. A second press is the way
+                    // out of a hang, and acts at once; the rest of this batch is ignored.
+                    crate::power::request(crate::power::Action::Off);
+                    return;
                 }
                 Some(code) => kprintln!("\ngpio-keys: key code {code} pressed (GPIO {pin})"),
                 None => {}

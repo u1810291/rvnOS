@@ -1889,6 +1889,56 @@ fn block_tests(r: &mut Results, capacity: u64) {
     );
     block_class_test(r, capacity);
     multi_disk_test(r);
+    disk_shutdown_test(r, capacity);
+}
+
+/// Power-off makes a disk durable and takes it out of service: the write is on the disk after
+/// a rebind, the old handle and a second shutdown are refused, and the registry lets go of it.
+fn disk_shutdown_test(r: &mut Results, capacity: u64) {
+    use blockdev::{Error, SECTOR_SIZE};
+    if capacity < 8 {
+        r.skip("disk-shutdown", "disk smaller than 8 sectors");
+        return;
+    }
+    // Not the first registry entry after the tests above rebound the primary disk.
+    let Some((id, disk)) = crate::block::primary_handle() else {
+        r.check(
+            "disk-shutdown",
+            false,
+            format_args!("the primary disk is not in the registry"),
+        );
+        return;
+    };
+    // Away from capacity-1 and capacity-2, which tools/check-qemu-output.py reads.
+    let sector = capacity - 3;
+    let mut data = [0u8; SECTOR_SIZE];
+    for (j, b) in data.iter_mut().enumerate() {
+        *b = j as u8 ^ 0x3c;
+    }
+    data[..13].copy_from_slice(b"D2.5 shutdown");
+    let written = disk.write(sector, &data);
+    let down = disk.shutdown();
+    let stale = disk.write(sector, &data);
+    let listed = crate::disks::get(id).is_some();
+    let again = disk.shutdown();
+    let rebound = crate::block::rebind();
+    let mut back = [0u8; SECTOR_SIZE];
+    let reread = crate::block::read(sector, &mut back);
+    r.check(
+        "disk-shutdown",
+        written.is_ok()
+            && down.is_ok()
+            && stale == Err(Error::NotBound)
+            && !listed
+            && again == Err(Error::NotBound)
+            && rebound.is_ok()
+            && reread.is_ok()
+            && back == data,
+        format_args!(
+            "sector {sector}: write {written:?}, shutdown {down:?}, write after {stale:?}, still listed {listed}, second shutdown {again:?}; rebind {rebound:?}, read back {reread:?}, equal {}",
+            back == data
+        ),
+    );
 }
 
 /// What `virtio-blk-multi` stores in the second-to-last sector of every disk, followed by that
