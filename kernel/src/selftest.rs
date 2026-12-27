@@ -538,6 +538,7 @@ fn error_tests(r: &mut Results) {
         r.skip("typed-errors", "scheduler not running");
         return;
     }
+    stacks_released();
     let (frames_before, _) = kcore::mm::frame_stats();
     // Not an ELF: the spawn fails with its own variant and starts nothing.
     let not_elf = process::spawn("garbage", b"not an ELF", 0, 0, 0);
@@ -740,6 +741,31 @@ fn wait_until(timeout_ms: u64, done: impl Fn() -> bool) -> bool {
     true
 }
 
+/// Waits until every thread that is gone has really given back its kernel stack: the live
+/// guarded stacks equal those of the threads that still exist. The scheduler forgets a thread
+/// before the CPU that ran it has dropped the stack, and dropping it broadcasts a TLB
+/// invalidation, which is slow under load. So "the thread is gone" is not "its frames are back":
+/// a test that counts frames must wait for this first, or it samples a stack in flight.
+fn stacks_released() -> bool {
+    wait_until(3000, || {
+        let want = sched::threads()
+            .iter()
+            .filter(|t| sched::stack_info(t.tid).is_some_and(|s| s.guard.is_some()))
+            .count();
+        kcore::mm::kstack::stats().0 == want
+    })
+}
+
+/// `tid:name:state` of every thread, for failure messages.
+fn thread_names() -> alloc::string::String {
+    use core::fmt::Write as _;
+    let mut out = alloc::string::String::new();
+    for t in sched::threads() {
+        let _ = write!(out, "[{}:{}:{:?}]", t.tid, t.name, t.state);
+    }
+    out
+}
+
 fn gone(tids: &[usize]) -> bool {
     tids.iter().all(|&t| sched::thread(t).is_none())
 }
@@ -854,12 +880,14 @@ fn kstack_tests(r: &mut Results) {
         }
     };
     run_batches(1);
+    stacks_released();
     let (free0, _) = kcore::mm::frame_stats();
     let (live0, tables0) = kstack::stats();
     let t0 = kcore::timer::counter();
     run_batches(1000 / BATCH);
     let per_thread_us =
         kcore::timer::ticks_to_us(kcore::timer::counter() - t0, kcore::timer::frequency()) / 1000;
+    stacks_released();
     let back = wait_until(3000, || kcore::mm::frame_stats().0 == free0);
     let (free1, _) = kcore::mm::frame_stats();
     let (live1, tables1) = kstack::stats();
@@ -919,7 +947,10 @@ fn sched_tests(r: &mut Results, slow: bool) {
     let cpus = crate::smp::cpus().len().max(1);
     let other = if cpus > 1 { 1 } else { 0 };
     let baseline = sched::threads().len();
+    stacks_released();
     let (frames_before, _) = kcore::mm::frame_stats();
+    let live_before = kcore::mm::kstack::stats().0;
+    let names_before = thread_names();
 
     // Context switch: the boot thread and one worker yield to each other on this CPU.
     const ROUNDS: usize = 10_000;
@@ -1085,15 +1116,18 @@ fn sched_tests(r: &mut Results, slow: bool) {
     let mut tids: Vec<usize> = spinners;
     tids.extend([worker, low, high, a, b].into_iter().flatten());
     let reaped = wait_until(2000, || gone(&tids));
+    stacks_released();
     let (frames_after, _) = kcore::mm::frame_stats();
+    let live_after = kcore::mm::kstack::stats().0;
     r.check(
         "sched-reap",
         reaped && sched::threads().len() == baseline && frames_after == frames_before,
         format_args!(
-            "{} threads reaped; threads {} -> {}; free frames {frames_before} -> {frames_after}",
+            "{} threads reaped; threads {} -> {}; free frames {frames_before} -> {frames_after}; live guarded stacks {live_before} -> {live_after}; threads before {names_before}, after {}",
             tids.len(),
             baseline,
-            sched::threads().len()
+            sched::threads().len(),
+            thread_names()
         ),
     );
 }
@@ -1137,6 +1171,7 @@ fn user_tests(r: &mut Results) {
     }
     let cpus = crate::smp::cpus().len().max(1);
     let other = if cpus > 1 { 1 } else { 0 };
+    stacks_released();
     let (frames_before, _) = kcore::mm::frame_stats();
 
     let pid = process::spawn("hello", process::INIT_ELF, other, HELLO, 0);
