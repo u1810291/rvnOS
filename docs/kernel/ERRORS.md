@@ -1,13 +1,13 @@
-# Typed kernel errors (F6, risk R8)
+# Typed kernel errors (F6 and F7, risk R8)
 
 `docs/kernel/RESEARCH-ROADMAP.md` (section "Error classification and propagation") asks for one
 error enum per subsystem instead of `&'static str`, with explicit conversions, so that a
 recoverable error cannot silently become fatal and a syscall can map each cause to an errno. This
-document records what F6 changed, what it left alone, and how it was checked.
+document records what F6 and F7 changed, what they left alone, and how it was checked.
 
 ## The rule
 
-| Class | What happens | Examples after F6 |
+| Class | What happens | Examples after F7 |
 |---|---|---|
 | Recoverable | Returned to the caller as a typed error; the caller decides | `SpawnError`, `UserMapError`, `DisplayError` |
 | Contained | One object is dropped, the rest continue | `PciError` (the function stays unbound, the bus goes on) |
@@ -27,7 +27,13 @@ causes apart without matching text.
 | `MemoryError` | `kernel/src/memory.rs` | `memory::{plan, init}` | bad image or DTB range, range capacity, no usable RAM, wraps `MmuError` |
 | `SpawnError` | `kernel/src/process.rs` | `process::spawn` | not an ELF, no address space, bad segment, segment outside user space, wraps `UserMapError`, no thread |
 | `DisplayError` | `kernel/src/display.rs` | `display::{fill, flush}` | no display, wraps `virtio_gpu::Error` |
-| `PciError` | `kernel/src/pci.rs` | `bind_virtio` | not coherent, capability layout, I/O BAR, window full, BAR claim refused, no interrupt route, IOMMU not bound, unexpected header, driver bind |
+| `PciError` | `kernel/src/pci.rs` | `bind_virtio` | not coherent, capability layout, I/O BAR, window full, BAR claim refused, no interrupt route, IOMMU not bound, unexpected header, driver bind (carries `BindError`) |
+| `IommuError` | `kernel/src/iommu.rs` | `attach`, `attach_scratch`, `detach` | IOMMU not bound, no IOMMU, stream attached, out of ASIDs, no free stream, not attached, wraps `smmu_v3::Error` (F7) |
+| `IrqError` | `kernel/src/interrupts.rs` | `register`, `register_exclusive`, `init_secondary` | controller not up, no redistributor, wrong parent, bad specifier, line in use, INTID out of range, wraps `gic_v3::Error` (F7) |
+| `DeviceError` | `kernel/src/virtio.rs` | `Device::{transport, register_irq, dma}` | transport, IOMMU bypass, interrupt, interrupt set-up through the device tree, IOMMU domain (F7) |
+| `BindError` | `kernel/src/virtio.rs` | `virtio::bind` | wraps the three below (F7) |
+| `BlockError` | `kernel/src/block.rs` | every `block::` function | already bound, no disk, not bound, not whole sectors, timed out, wraps `DeviceError` and `virtio_blk::Error` (F7) |
+| `BindError` (input), `BindError` (display) | `input.rs`, `display.rs` | their `bind` | already bound, no memory (input), wraps `DeviceError` and the driver's error (F7) |
 
 Conversions are explicit `From` impls (`MapError` into `MmuError`, `ZoneError` into `MmuError`,
 `MmuError` into `MemoryError`, `UserMapError` into `SpawnError`, `virtio_gpu::Error` into
@@ -48,20 +54,22 @@ the size first. `read_input`'s `ENOMEM` mapping is from F5 (`ALLOC-FAILURE.md`).
 
 ## Not done: what is still `&'static str`
 
-25 `Result<_, &'static str>` signatures remain in `kernel/` and `crates/kcore`/`crates/mm`
-(counted with a grep of that exact form; about 45 before F6):
+After F7, 3 `Result<_, &'static str>` signatures remain in `kernel/`, `crates/kcore` and
+`crates/mm` (counted with a grep of that exact form; about 45 before F6, 25 after F6):
+`devices::console_from_dt` and `sched::{init, init_secondary}`. All three are fatal at boot and are
+not on any syscall path.
 
-| Files | Count | Why left |
-|---|---|---|
-| `block.rs` | 9 | the virtio device layer below it is not typed |
-| `virtio.rs` | 5 | `Device::{transport, register_irq, dma}`, `bind`: the layer the drivers share; typing it is the next step and touches `block`, `input`, `display::bind` and `PciError::Driver` |
-| `interrupts.rs`, `iommu.rs` | 3 + 3 | boot-time, fatal or contained; not on any syscall path |
-| `sched.rs` | 2 | `init`, `init_secondary`: fatal at boot |
-| `devices.rs`, `display.rs`, `input.rs` | 1 each | `console_from_dt`, `display::bind`, `input::bind`: call the virtio layer |
+Two kinds of string remain on purpose:
 
-The driver crates under `crates/drivers/` already have their own typed `Error` enums (with `as_str`);
-they were not changed. No REL-006 test (initialisation that fails halfway releases what it took)
-was written; only `spawn` has a leak check (below).
+* `ProbeError::Failed(&'static str)` is the device-graph engine's own type. The typed errors
+  convert to it through `as_str()` at the probe boundary (`virtio::probe`, `interrupts::register_irq`),
+  so the typed value is the one that is built, tested and kept up to that point.
+* `DeviceError::IrqSetup(&'static str)` carries the device-tree interrupt failure, which arrives
+  from `interrupts::register_irq` as a `ProbeError`. Typing that means typing `ProbeError`.
+
+The driver crates under `crates/drivers/` already have their own typed `Error` enums (with
+`as_str`); they were not changed. No REL-006 test (initialisation that fails halfway releases what it
+took) was written; only `spawn` has a leak check (below).
 
 ## Verification
 
@@ -69,7 +77,11 @@ was written; only `spawn` has a leak check (below).
 * Selftest row `typed-errors` (QEMU, `-smp 4`): `spawn` of garbage gives `Err(SpawnError::NotElf)`; five
   user-mapping calls give `BadRange`, `TooLarge`, `Ok`, `Conflict`, `Unmapped`; the free frame count is
   the same before and after; the `Display` text of two variants is checked.
-* The existing suite is the regression check for the unchanged text and paths.
+* F7: the selftest row `virtio-blk-refusals` now asserts the variants: a read past the end is
+  `Err(Driver(OutOfRange))`, a partial sector is `Err(NotWholeSectors)`.
+* The existing suite is the regression check for the unchanged text and paths, including the row that
+  needs `FAILED (device bypasses its IOMMU` three times, which now travels through `DeviceError`,
+  `BlockError`/`BindError` and `PciError` and must read the same.
 
 Limits: `OutOfMemory` for a user page and the `MmuError` boot causes are not injected (the
 allocation hook of F5 covers the heap, not frames); the display errno mapping has no QEMU row that
