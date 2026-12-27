@@ -291,3 +291,79 @@ fn shutdown_leaves_out_removed_failed_and_early_nodes() {
     assert_eq!(order, [gpio, gic]);
     assert!(Graph::<&str>::new().shutdown_order().is_empty());
 }
+
+#[test]
+fn a_second_run_probes_only_added_nodes() {
+    // A cycle and a relaxed optional edge, which the second run must leave as they were.
+    let mut g = Graph::new();
+    let [bus, a, b, cmu, sysreg] = ["bus", "a", "b", "cmu", "sysreg"].map(|n| g.add(n));
+    g.depend(a, b);
+    g.depend(b, a);
+    g.depend_optional(cmu, sysreg);
+    g.depend(sysreg, cmu);
+    g.run(1000, clock(), |_, _, _| Ok(()));
+    let before = g.entries().to_vec();
+
+    let child = g.add("child");
+    g.depend(child, bus);
+    let stuck = g.add("stuck");
+    g.depend(stuck, a);
+    let mut probed = Vec::new();
+    let s = g.run(1000, clock(), |_, n, _| {
+        probed.push(*n);
+        Ok(())
+    });
+    assert_eq!(probed, ["child"]);
+    for (old, new) in before.iter().zip(g.entries()) {
+        assert_eq!(
+            (old.outcome, old.start, old.end, old.wave, &old.relaxed),
+            (new.outcome, new.start, new.end, new.wave, &new.relaxed)
+        );
+    }
+    assert_eq!(g.entries()[child].wave, Some(1));
+    assert_eq!(g.entries()[stuck].outcome, Outcome::Cycle);
+    assert_eq!((s.nodes, s.bound, s.cycle, s.relaxed), (7, 4, 3, 1));
+}
+
+#[test]
+fn a_node_added_under_a_failed_supplier_is_skipped() {
+    let mut g = Graph::new();
+    let bus = g.add("bus");
+    g.run(1000, clock(), |_, _, _| Err(ProbeError::TimedOut));
+    let child = g.add("child");
+    g.depend(child, bus);
+    let s = g.run(1000, clock(), |_, _, _| panic!("nothing to probe"));
+    assert_eq!(
+        g.entries()[child].outcome,
+        Outcome::Skipped { blocked_by: bus }
+    );
+    assert_eq!((s.timed_out, s.skipped, s.waves), (1, 1, 2));
+}
+
+#[test]
+fn map_keeps_edges_and_outcomes() {
+    let mut g = Graph::new();
+    let [gic, gpio, keys] = [1, 2, 3].map(|n| g.add(n));
+    g.depend(gpio, gic);
+    g.depend_optional(keys, gpio);
+    g.run(1000, clock(), |_, n, _| {
+        if *n == 2 {
+            Err(ProbeError::Failed("x"))
+        } else {
+            Ok(())
+        }
+    });
+    let summary = g.summary();
+    let before = g.entries().to_vec();
+    let mapped = g.map(|n| format!("node {n}"));
+    assert_eq!(mapped.summary(), summary);
+    for (old, new) in before.iter().zip(mapped.entries()) {
+        assert_eq!(new.payload, format!("node {}", old.payload));
+        assert_eq!(
+            (&old.deps, &old.optional, old.outcome, old.wave, old.start),
+            (&new.deps, &new.optional, new.outcome, new.wave, new.start)
+        );
+    }
+    assert_eq!(mapped.entries()[gpio].deps, [gic]);
+    assert_eq!(mapped.entries()[keys].optional, [gpio]);
+}

@@ -168,6 +168,24 @@ impl<T> Graph<T> {
         self.entries[id].outcome = Outcome::Early;
     }
 
+    /// The same graph (nodes, ids, edges and outcomes) with each payload replaced by `f` of it.
+    pub fn map<U>(self, mut f: impl FnMut(T) -> U) -> Graph<U> {
+        let entries = self.entries.into_iter().map(|e| Entry {
+            payload: f(e.payload),
+            deps: e.deps,
+            optional: e.optional,
+            relaxed: e.relaxed,
+            wave: e.wave,
+            outcome: e.outcome,
+            start: e.start,
+            end: e.end,
+            over_budget: e.over_budget,
+        });
+        Graph {
+            entries: entries.collect(),
+        }
+    }
+
     pub fn entries(&self) -> &[Entry<T>] {
         &self.entries
     }
@@ -250,6 +268,11 @@ impl<T> Graph<T> {
     /// gets the counter value at which its `budget` expires. A probe cannot be preempted on
     /// one CPU, so a driver must honour the deadline in its own polling; a late return is
     /// recorded as `over_budget`. Returns the summary.
+    ///
+    /// Nodes found by probing (e.g. on an enumerable bus) may be added afterwards, depending on
+    /// old or new nodes, and `run` called again: only pending nodes are probed, earlier nodes
+    /// keep their outcomes, timings, waves and relaxed edges, and the waves and the summary
+    /// cover all nodes.
     pub fn run(
         &mut self,
         budget: u64,
@@ -318,8 +341,8 @@ impl<T> Graph<T> {
         }
     }
 
-    /// The bound nodes in the order to shut them down: the reverse of probe order, so a
-    /// consumer comes before every supplier it was probed on top of. Early nodes (console,
+    /// The bound nodes in the order to shut them down: the reverse of (wave, insertion) order,
+    /// so a consumer comes before every supplier it was probed on top of. Early nodes (console,
     /// PSCI) stay up, and nodes that failed, were removed or never probed have nothing to stop.
     pub fn shutdown_order(&self) -> Vec<NodeId> {
         let mut order: Vec<NodeId> = (0..self.entries.len())

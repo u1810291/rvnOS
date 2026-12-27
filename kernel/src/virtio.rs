@@ -269,13 +269,18 @@ impl Device {
     }
 }
 
+/// Whether a service here drives virtio devices of type `device_id`.
+pub fn drives(device_id: u32) -> bool {
+    matches!(
+        device_id,
+        virtio_blk::DEVICE_ID | virtio_gpu::DEVICE_ID | virtio_input::DEVICE_ID
+    )
+}
+
 /// Binds `dev` to the service for its device type, if any. `Ok(false)`: no driver.
 pub fn bind(dev: Device) -> Result<bool, BindError> {
     let id = dev.device_id;
-    if !matches!(
-        id,
-        virtio_blk::DEVICE_ID | virtio_gpu::DEVICE_ID | virtio_input::DEVICE_ID
-    ) {
+    if !drives(id) {
         return Ok(false);
     }
     let dev: &'static Device = Box::leak(Box::new(dev));
@@ -308,10 +313,7 @@ pub fn probe(p: &Probe) -> Result<(), ProbeError> {
         id.version,
         id.vendor_id
     );
-    if !matches!(
-        id.device_id,
-        virtio_blk::DEVICE_ID | virtio_gpu::DEVICE_ID | virtio_input::DEVICE_ID
-    ) {
+    if !drives(id.device_id) {
         return Ok(());
     }
     if p.node.property("dma-coherent").is_none() {

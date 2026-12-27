@@ -134,12 +134,21 @@ for config in "mmio --devices" "pci-direct --pci --no-iommu" "pci-smmu --pci"; d
     '[[ $status -eq 0 ]] && grep -q "SELFTEST: PASS" "$log" && grep -q "TEST virtio-blk-multi: PASS" "$log" && python3 tools/check-qemu-output.py disk-id "$OUT/disk.img" && python3 tools/check-qemu-output.py disk-id "$OUT/disk2.img"'
 done
 
+# PCI functions are nodes of the device graph (D2.6): each claimed function has its own path
+# and is probed after its host bridge and its IOMMU.
+log="$OUT/pci-graph.log"; status=0
+python3 tools/make-test-disk.py "$OUT/disk.img"
+scripts/qemu.sh --smp 4 --pci --disk "$OUT/disk.img" --append "selftest poweroff devgraph.verbose" --timeout 60 </dev/null >"$log" 2>&1 || status=$?
+check "PCI functions are in the device graph" \
+  '[[ $status -eq 0 ]] && grep -q "SELFTEST: PASS" "$log" && [[ $(grep -E "DEV [0-9]+ +bound +virtio-pci +/pcie@10000000/00:0[0-9]\.0 " "$log" | grep -E "<-.* /pcie@10000000([[:space:]]|$)" | grep -Ec "<-.* /smmuv3@9050000([[:space:]]|$)") -eq 3 ]]'
+
 # A device behind the SMMU that does not use it (no VIRTIO_F_ACCESS_PLATFORM: it would take
-# IOVAs for physical addresses) is refused; nothing else is affected.
+# IOVAs for physical addresses) is refused, and the rest of the system is unaffected: the only
+# failing self-test is devgraph, which reports the three failed probes.
 log="$OUT/iommu-bypass.log"; status=0
 scripts/qemu.sh --smp 4 --pci --iommu-bypass --disk "$OUT/disk.img" --append "selftest poweroff" --timeout 60 </dev/null >"$log" 2>&1 || status=$?
 check "devices that bypass their IOMMU refused (3 functions, everything else passes)" \
-  '[[ $status -eq 0 ]] && [[ $(grep -c "FAILED (device bypasses its IOMMU" "$log") -eq 3 ]] && grep -q "TEST virtio-blk: SKIP" "$log" && grep -q "SELFTEST: PASS" "$log"'
+  '[[ $status -eq 0 ]] && [[ $(grep -c "FAILED   virtio-pci.*device bypasses its IOMMU" "$log") -eq 3 ]] && grep -q "TEST virtio-blk: SKIP" "$log" && [[ $(grep -c "^TEST .*: FAIL" "$log") -eq 1 ]] && grep -q "TEST devgraph: FAIL" "$log"'
 
 # Device session (K7 acceptance, K8 through the IOMMU): a normal boot with the disk, GPU and keyboard. init greets,
 # paints its status bar and waits for input; keys sent through the QEMU monitor must reach it
