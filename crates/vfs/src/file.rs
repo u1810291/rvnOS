@@ -1,8 +1,9 @@
-//! An open file: an inode and the position in it.
+//! An open file: the reader of an inode and the position in it.
 
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 
-use crate::{DirEntry, Error, Inode, Kind, Metadata};
+use crate::{DirEntry, Error, Inode, Kind, Metadata, Reader};
 
 /// Where a seek counts from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,7 +18,7 @@ const OFFSET_MAX: u64 = i64::MAX as u64;
 
 /// The offset of a directory is a cookie from [`DirEntry::next`], not a byte count.
 pub struct OpenFile {
-    inode: Arc<dyn Inode>,
+    reader: Box<dyn Reader>,
     offset: u64,
 }
 
@@ -25,13 +26,16 @@ impl OpenFile {
     /// Opens a file or a directory. Symbolic links, devices and the like are refused.
     pub fn open(inode: Arc<dyn Inode>) -> Result<Self, Error> {
         match inode.metadata().kind {
-            Kind::File | Kind::Directory => Ok(Self { inode, offset: 0 }),
+            Kind::File | Kind::Directory => Ok(Self {
+                reader: inode.reader(),
+                offset: 0,
+            }),
             Kind::Symlink | Kind::Other => Err(Error::Unsupported),
         }
     }
 
     pub fn metadata(&self) -> Metadata {
-        self.inode.metadata()
+        self.reader.metadata()
     }
 
     pub fn offset(&self) -> u64 {
@@ -40,11 +44,11 @@ impl OpenFile {
 
     /// Reads at the offset without moving it: the caller calls [`advance`](Self::advance) once
     /// the bytes are where they belong.
-    pub fn peek(&self, buf: &mut [u8]) -> Result<usize, Error> {
-        if self.inode.metadata().kind == Kind::Directory {
+    pub fn peek(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
+        if self.reader.metadata().kind == Kind::Directory {
             return Err(Error::IsDirectory);
         }
-        self.inode.read_at(self.offset, buf)
+        self.reader.read_at(self.offset, buf)
     }
 
     pub fn advance(&mut self, count: usize) {
@@ -59,7 +63,7 @@ impl OpenFile {
 
     /// Moves the offset. Past the end is allowed for a file; a directory can only be rewound.
     pub fn seek(&mut self, whence: Whence, delta: i64) -> Result<u64, Error> {
-        let meta = self.inode.metadata();
+        let meta = self.reader.metadata();
         if meta.kind == Kind::Directory {
             if whence != Whence::Start || delta != 0 {
                 return Err(Error::Invalid);
@@ -80,10 +84,14 @@ impl OpenFile {
         Ok(target)
     }
 
-    /// The directory entry at the offset, without moving it; see
-    /// [`advance_to`](Self::advance_to).
-    pub fn next_entry(&self) -> Result<Option<DirEntry>, Error> {
-        self.inode.read_dir(self.offset)
+    /// Calls `visit` with the directory entries from the offset on, as [`Reader::read_dir`]
+    /// does, without moving the offset: the caller calls [`advance_to`](Self::advance_to) with
+    /// the cookie of the last entry it is done with.
+    pub fn entries(
+        &mut self,
+        visit: &mut dyn FnMut(&DirEntry<'_>) -> Result<bool, Error>,
+    ) -> Result<(), Error> {
+        self.reader.read_dir(self.offset, visit)
     }
 
     pub fn advance_to(&mut self, cookie: u64) {

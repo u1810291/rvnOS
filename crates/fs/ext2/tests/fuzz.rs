@@ -95,12 +95,8 @@ fn fields(data: &[u8]) -> (Vec<(usize, usize)>, Vec<u32>) {
 }
 
 /// Lists each directory once and reads a few ranges of each file.
-fn visit(dir: &dyn Inode, depth: u32, seen: &mut HashSet<u64>) {
-    let mut cookie = 0;
-    let mut buf = [0; 1500];
-    while let Ok(Some(entry)) = dir.read_dir(cookie) {
-        assert!(entry.next > cookie, "the cookie must move forward");
-        cookie = entry.next;
+fn visit(dir: &Arc<dyn Inode>, depth: u32, seen: &mut HashSet<u64>) {
+    for entry in list_some(dir).0 {
         if entry.name == b"." || entry.name == b".." {
             continue;
         }
@@ -110,14 +106,13 @@ fn visit(dir: &dyn Inode, depth: u32, seen: &mut HashSet<u64>) {
         let meta = inode.metadata();
         match meta.kind {
             Kind::Directory if depth > 0 && seen.insert(meta.inode) => {
-                visit(&*inode, depth - 1, seen);
+                visit(&inode, depth - 1, seen);
             }
             Kind::File => {
-                for at in [0, 11_800, 274_000, 70 << 20, meta.size.saturating_sub(100)] {
-                    if at < meta.size {
-                        let _ = inode.read_at(at, &mut buf);
-                    }
-                }
+                read_ranges(
+                    &inode,
+                    &[0, 11_800, 274_000, 70 << 20, meta.size.saturating_sub(100)],
+                );
             }
             _ => {}
         }
@@ -174,7 +169,7 @@ fn several_damaged_fields_get_an_answer() {
                 && let Ok(root) = fs.root()
             {
                 mounted += 1;
-                visit(&*root, 4, &mut HashSet::new());
+                visit(&root, 4, &mut HashSet::new());
             }
             assert!(
                 disk.reads() < REQUESTS,

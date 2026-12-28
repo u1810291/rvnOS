@@ -92,13 +92,15 @@ fn list_directory(path: &str) -> Result<(), vfs::Error> {
         ls_line(Some(inode.metadata()), path);
         return Ok(());
     }
-    let mut cookie = 0;
-    while let Some(mut entry) = inode.read_dir(cookie)? {
-        cookie = entry.next;
-        let meta = inode.lookup(&entry.name).map(|i| i.metadata());
-        ls_line(meta.ok(), printable(&mut entry.name));
-    }
-    Ok(())
+    inode.clone().reader().read_dir(0, &mut |entry| {
+        let meta = inode.lookup(entry.name).map(|i| i.metadata());
+        let mut name = Vec::new();
+        name.try_reserve_exact(entry.name.len())
+            .map_err(|_| vfs::Error::NoMemory)?;
+        name.extend_from_slice(entry.name);
+        ls_line(meta.ok(), printable(&mut name));
+        Ok(true)
+    })
 }
 
 fn cat(path: &str) {

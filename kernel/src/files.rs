@@ -85,26 +85,42 @@ fn try_read(fd: u64, buf: u64, len: u64) -> Result<i64, i64> {
         return Ok(0);
     }
     let len = len.min(CALL_MAX) as usize;
-    let mut chunk = buffer(len.min(CHUNK))?;
+    // A larger piece needs fewer disk requests; the small one always does.
+    let mut piece = match memory::piece_buffer(len) {
+        Some(mut piece) => {
+            piece.resize(piece.capacity(), 0);
+            piece
+        }
+        None => buffer(len.min(CHUNK))?,
+    };
     // Held for the whole call, so two readers never get the same bytes.
     let mut open = file.lock().map_err(errno)?;
+    let mut most = piece.len();
     let mut done = 0;
     // An error after some bytes were delivered is left for the next call to report.
     let partial = |done: usize, e: i64| if done == 0 { Err(e) } else { Ok(done as i64) };
     while done < len {
-        let want = (len - done).min(chunk.len());
-        let part = chunk.get_mut(..want).ok_or(sys::EIO)?;
+        let want = (len - done).min(most);
+        let part = piece.get_mut(..want).ok_or(sys::EIO)?;
         let got = match open.peek(part) {
             Ok(0) => break,
             Ok(got) => got,
+            // One bad block fails the whole request it is in: ask for less, to deliver the
+            // chunks before it.
+            Err(_) if want > CHUNK => {
+                most = CHUNK;
+                continue;
+            }
             Err(e) => return partial(done, errno(e)),
         };
-        let bytes = part.get(..got).ok_or(sys::EIO)?;
-        if kcore::user::copy_to_user(buf.saturating_add(done as u64), bytes).is_err() {
-            return partial(done, sys::EFAULT);
+        // In steps, so that a bad page of the buffer keeps back only the chunks from it on.
+        for bytes in part.get(..got).ok_or(sys::EIO)?.chunks(CHUNK) {
+            if kcore::user::copy_to_user(buf.saturating_add(done as u64), bytes).is_err() {
+                return partial(done, sys::EFAULT);
+            }
+            open.advance(bytes.len());
+            done += bytes.len();
         }
-        open.advance(got);
-        done += got;
     }
     Ok(done as i64)
 }
@@ -161,26 +177,23 @@ fn try_getdents(fd: u64, buf: u64, len: u64) -> Result<i64, i64> {
     // One chunk at most: returning fewer entries than would fit is allowed.
     let limit = len.min(CALL_MAX).min(CHUNK as u64) as usize;
     let mut records = memory::large_buffer(limit).ok_or(sys::ENOMEM)?;
-    // The offset walks ahead while the lock is held and goes back if nothing is delivered.
-    let start = open.offset();
-    let failure = loop {
-        let entry = match open.next_entry() {
-            Ok(Some(entry)) => entry,
-            Ok(None) => break None,
-            Err(e) => break Some(errno(e)),
-        };
-        match vfs::abi::push_dirent(&mut records, limit, &entry) {
-            Ok(true) => open.advance_to(entry.next),
-            Ok(false) => break Some(sys::EINVAL),
-            Err(e) => break Some(errno(e)),
+    // The cookie after the last record that fitted.
+    let mut next = None;
+    let mut full = false;
+    let listed = open.entries(&mut |entry| {
+        if vfs::abi::push_dirent(&mut records, limit, entry)? {
+            next = Some(entry.next);
+        } else {
+            full = true;
         }
+        Ok(!full)
+    });
+    let Some(next) = next else {
+        listed.map_err(errno)?;
+        return if full { Err(sys::EINVAL) } else { Ok(0) };
     };
-    if records.is_empty() {
-        return failure.map_or(Ok(0), Err);
-    }
-    if kcore::user::copy_to_user(buf, &records).is_err() {
-        open.advance_to(start);
-        return Err(sys::EFAULT);
-    }
+    // An error after some records is left for the next call, which starts after them.
+    kcore::user::copy_to_user(buf, &records).map_err(|_| sys::EFAULT)?;
+    open.advance_to(next);
     Ok(records.len() as i64)
 }

@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use blockdev::{BlockDevice, SECTOR_SIZE, check_request};
 use common::*;
 use ext2::Ext2;
-use vfs::{Error, FileSystem, Inode};
+use vfs::{Error, FileSystem, Inode, Reader};
 
 /// A disk of which only the blocks written by [`Synth`] use memory; the rest reads as zeros.
 struct SparseDisk {
@@ -252,7 +252,7 @@ fn a_hostile_directory_of_one_mebibyte_costs_a_bounded_number_of_requests() {
         let root = fs.root().unwrap();
         let (result, reads) = disk.count(HOSTILE_REQUESTS, || root.lookup(b"x").map(|_| ()));
         assert_eq!((result, reads), (Err(Error::NotFound), requests));
-        let (result, reads) = disk.count(HOSTILE_REQUESTS, || root.read_dir(0));
+        let (result, reads) = disk.count(HOSTILE_REQUESTS, || read_dir(&root, 0));
         assert_eq!((result, reads), (Ok(None), requests));
     }
 }
@@ -325,11 +325,16 @@ impl File {
         }
     }
 
+    /// One read by a fresh reader.
     fn check(&self, offset: u64, length: usize) {
+        self.check_by(&mut *self.inode.clone().reader(), offset, length);
+    }
+
+    fn check_by(&self, reader: &mut dyn Reader, offset: u64, length: usize) {
         let want = self.size.saturating_sub(offset).min(length as u64) as usize;
         let mut got = vec![0xAA; length];
         assert_eq!(
-            self.inode.read_at(offset, &mut got),
+            reader.read_at(offset, &mut got),
             Ok(want),
             "block size {}, offset {offset}, length {length}",
             self.block_size
@@ -389,12 +394,14 @@ fn every_boundary_of_the_block_map() {
         // The file ends inside the last block of the triple indirect group.
         let size = (boundaries[3] + 5) * bs - 100;
         let file = File::new(block_size, size, &blocks);
+        let mut kept = file.inode.clone().reader();
         let n = block_size;
         for b in boundaries {
             for block in b - 4..b + 4 {
                 for start in [0, 1, 512, bs - 1] {
                     for length in [1, 511, 512, 513, n, n + 1, 3 * n + 700, 7 * n] {
                         file.check(block * bs + start, length);
+                        file.check_by(&mut *kept, block * bs + start, length);
                     }
                 }
             }
@@ -403,6 +410,7 @@ fn every_boundary_of_the_block_map() {
                 let length = random.below(6 * bs) as usize;
                 // Seed SEED; the failure names the offset and length.
                 file.check(offset, length);
+                file.check_by(&mut *kept, offset, length);
             }
         }
         file.check(0, 16 * block_size);
@@ -429,5 +437,199 @@ fn a_read_takes_a_bounded_number_of_requests() {
             }
         }
         assert_eq!(most, requests, "{length} bytes");
+    }
+}
+
+/// The disk requests for pointer blocks that a reader of 1 KiB blocks needs to map `blocks` one
+/// after another. `held` is the pointer block it has at each depth, by the first file block
+/// under it and its height.
+fn pointer_requests(held: &mut [Option<(u64, u32)>; 3], blocks: impl Iterator<Item = u64>) -> u32 {
+    const P: u64 = 256;
+    let mut requests = 0;
+    for block in blocks {
+        // The first file block and the levels of the tree this one is in.
+        let (first, levels) = match block {
+            0..12 => continue,
+            12..268 => (12, 1),
+            268..65_804 => (268, 2),
+            _ => (65_804, 3),
+        };
+        for depth in 0..levels {
+            let span = P.pow(levels - depth);
+            let table = (first + (block - first) / span * span, levels - depth);
+            let slot = &mut held[depth as usize];
+            if *slot != Some(table) {
+                *slot = Some(table);
+                requests += 1;
+            }
+        }
+    }
+    requests
+}
+
+/// 1 KiB blocks, no two joined, around each place where a pointer block changes.
+fn windows() -> (File, Vec<u64>) {
+    let windows: Vec<u64> = [12, 12 + 256, 12 + 2 * 256, 12 + 256 + 256 * 256]
+        .into_iter()
+        .flat_map(|b| (b & !3) - 12..(b & !3) + 40)
+        .collect();
+    let blocks: Vec<(u64, bool)> = windows.iter().map(|&i| (i, false)).collect();
+    let size = (windows.last().unwrap() + 1) * 1024;
+    (File::new(1024, size, &blocks), windows)
+}
+
+#[test]
+fn one_reader_asks_for_a_pointer_block_only_when_it_changes() {
+    let (file, blocks) = windows();
+    let mut reader = file.inode.clone().reader();
+    let mut held = [None; 3];
+    let (mut kept_all, mut fresh_all) = (0, 0);
+    for call in blocks.chunks(4) {
+        let offset = call[0] * 1024;
+        let ((), kept) = file
+            .disk
+            .count(100, || file.check_by(&mut *reader, offset, 4096));
+        let want = pointer_requests(&mut held, call.iter().copied());
+        assert_eq!(kept, 4 + want, "block {}", call[0]);
+        let ((), fresh) = file.disk.count(100, || file.check(offset, 4096));
+        let want = pointer_requests(&mut [None; 3], call.iter().copied());
+        assert_eq!(fresh, 4 + want, "block {}", call[0]);
+        kept_all += kept;
+        fresh_all += fresh;
+    }
+    assert_eq!((blocks.len(), kept_all, fresh_all), (208, 216, 303));
+}
+
+#[test]
+fn random_reads_by_one_reader_give_the_same_bytes() {
+    let (file, blocks) = windows();
+    let mut random = Random(0x5EED_0FF5);
+    let mut reader = file.inode.clone().reader();
+    for _ in 0..3000 {
+        let block = blocks[random.below(blocks.len() as u64) as usize];
+        let offset = block * 1024 + random.below(1024);
+        let length = random.below(9000) as usize;
+        let ((), kept) = file
+            .disk
+            .count(100, || file.check_by(&mut *reader, offset, length));
+        let ((), fresh) = file.disk.count(100, || file.check(offset, length));
+        assert!(kept <= fresh, "offset {offset}, length {length}");
+    }
+}
+
+/// A root directory of `blocks` blocks of 1 KiB with five used entries in each, and unused ones
+/// before and between them.
+fn many_entries(blocks: u64) -> (Arc<SparseDisk>, Arc<Ext2>) {
+    let mut synth = Synth::new(1024, 4096);
+    let mut pointers = [0; 15];
+    for index in 0..blocks {
+        let data = synth.alloc();
+        let mut at = 0;
+        for i in 0..7u32 {
+            let length = if i == 6 {
+                1024 - at
+            } else {
+                16 + 4 * i as usize
+            };
+            // The first and the fourth are unused.
+            let inode = if i % 3 == 0 && i < 6 { 0 } else { 2 + i };
+            let name = format!("{index:03}-{i}");
+            synth.put(data, at, inode);
+            synth.put(
+                data,
+                at + 4,
+                length as u32 | (name.len() as u32) << 16 | 1 << 24,
+            );
+            synth.block(data)[at + 8..at + 8 + name.len()].copy_from_slice(name.as_bytes());
+            at += length;
+        }
+        synth.map(&mut pointers, index, data);
+    }
+    synth.inode(ROOT, 0x4000, blocks * 1024, &pointers);
+    synth.mount()
+}
+
+#[test]
+fn a_listing_asks_for_each_block_once_in_a_call() {
+    const BLOCKS: u64 = 300;
+    // The single and double indirect blocks, and one block under the double one.
+    const POINTERS: u32 = 3;
+    let (disk, fs) = many_entries(BLOCKS);
+    let root = fs.root().unwrap();
+    let (all, requests) = disk.count(10_000, || {
+        entries(&mut *root.clone().reader(), 0, usize::MAX)
+    });
+    assert_eq!(requests, BLOCKS as u32 + POINTERS);
+    assert_eq!((all.0.len(), all.1), (1500, Ok(())));
+    let names: Vec<String> = (0..BLOCKS)
+        .flat_map(|index| [1, 2, 4, 5, 6].map(|i| format!("{index:03}-{i}")))
+        .collect();
+    assert!(
+        all.0
+            .iter()
+            .map(|e| &e.name[..])
+            .eq(names.iter().map(|n| n.as_bytes()))
+    );
+
+    let mut counts = Vec::new();
+    for step in [1, 2, 7] {
+        let mut reader = root.clone().reader();
+        let (mut listed, mut cookie, mut want) = (Vec::new(), 0, POINTERS);
+        let (_, requests) = disk.count(10_000, || {
+            loop {
+                let (some, result) = entries(&mut *reader, cookie, step);
+                assert_eq!(result, Ok(()));
+                // The blocks from the cookie to the last entry seen, or to the end.
+                let end = if some.len() < step {
+                    BLOCKS * 1024
+                } else {
+                    some.last().unwrap().next
+                };
+                want += (end.div_ceil(1024) - cookie / 1024) as u32;
+                let Some(last) = some.last() else {
+                    break;
+                };
+                cookie = last.next;
+                listed.extend(some);
+            }
+        });
+        assert_eq!(listed, all.0, "{step} at a time");
+        assert_eq!(requests, want, "{step} at a time");
+        counts.push(requests);
+    }
+    // A fresh reader for each entry: every pointer block again in each call.
+    let (_, fresh) = disk.count(10_000, || walk_entries(|cookie| read_dir(&root, cookie)));
+    counts.push(fresh);
+    assert_eq!(counts, [1503, 903, 475, 3100]);
+}
+
+#[test]
+fn the_inode_tables_of_the_first_1024_groups_are_remembered() {
+    // 4095 blocks in groups of 2; the 64 blocks of descriptors start at block 2.
+    let mut synth = Synth::new(1024, 4096);
+    synth.put(1, 0, 16 * 2048);
+    synth.put(1, 32, 2);
+    let data = synth.alloc();
+    let mut at = 0;
+    for (name, group, length) in [(b'a', 1023u32, 512), (b'b', 1024, 512)] {
+        synth.put(2 + group / 32, (group % 32 * 32) as usize + 8, 2000 + group);
+        synth.put(2000 + group, 0, 0x8000);
+        synth.block(2000 + group)[26] = 1;
+        synth.put(data, at, group * 16 + 1);
+        synth.put(data, at + 4, length | 1 << 16 | 1 << 24);
+        synth.block(data)[at + 8] = name;
+        at += 512;
+    }
+    let mut pointers = [0; 15];
+    pointers[0] = data;
+    synth.inode(ROOT, 0x4000, 1024, &pointers);
+    let (disk, fs) = synth.mount();
+    let root = fs.root().unwrap();
+    // The directory's block, the descriptor, the inode.
+    for (name, first, second) in [(b"a", 3, 2), (b"b", 3, 3)] {
+        for requests in [first, second] {
+            let (found, reads) = disk.count(10, || root.lookup(name).map(|_| ()));
+            assert_eq!((found, reads), (Ok(()), requests), "{name:?}");
+        }
     }
 }

@@ -4,7 +4,9 @@
 //! <https://www.nongnu.org/ext2-doc/ext2.html> ("the spec" below, with its section names).
 //! All fields are little-endian. Nothing read from the disk is trusted: every number is
 //! checked before it is used, and a contradiction is an error, never a panic or an endless
-//! loop. Nothing is written or cached between calls, so any number of readers may run at once.
+//! loop. Nothing is ever written, so any number of readers may run at once. Two things are
+//! remembered between calls: where the inode table of each group is, and the pointer blocks of
+//! a few readers. File data, directories and inodes are read from the disk every time.
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
@@ -13,6 +15,7 @@ extern crate alloc;
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use blockdev::{BlockDevice, SECTOR_SIZE};
 use vfs::Error;
@@ -40,6 +43,8 @@ const DESCRIPTOR_LEN: u64 = 32;
 const ROOT_INODE: u32 = 2;
 /// Bytes of an inode that are read (the revision 0 inode size).
 const INODE_LEN: u32 = 128;
+/// The most groups whose inode table is remembered (4 KiB); the rest is read each time.
+const TABLES_MAX: u32 = 1024;
 
 /// Why a disk did not mount.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +114,12 @@ struct Volume {
     large_size: bool,
     /// Directory entries record the file type.
     filetype: bool,
+    /// The checked first block of each group's inode table, for the first [`TABLES_MAX`]
+    /// groups; 0 is not known yet. Relaxed ordering is enough: each number stands alone, and
+    /// the disk is never written, so whoever fills one in writes the same number.
+    inode_tables: Vec<AtomicU32>,
+    /// How many readers keep pointer blocks between calls (`inode::Keep`).
+    keeping: AtomicUsize,
 }
 
 impl Volume {
@@ -135,6 +146,24 @@ impl Volume {
         }
         let group = (ino - 1) / self.inodes_per_group;
         let index = (ino - 1) % self.inodes_per_group;
+        let table = self.inode_table(group)?;
+        // An inode size is a power of two of at least 128: the bytes are in one sector.
+        let at = u64::from(table) * u64::from(self.block_size)
+            + u64::from(index) * u64::from(self.inode_size);
+        let mut sector = [0u8; SECTOR_SIZE];
+        self.read_disk(at / SECTOR_SIZE as u64, &mut sector)?;
+        bytes(&sector, (at % SECTOR_SIZE as u64) as usize)
+    }
+
+    /// The first block of the inode table of `group`, a group of an inode in range. It is
+    /// remembered only once it has passed the checks.
+    fn inode_table(&self, group: u32) -> Result<u32, Error> {
+        let known = self.inode_tables.get(group as usize);
+        if let Some(table) = known.map(|t| t.load(Ordering::Relaxed))
+            && table != 0
+        {
+            return Ok(table);
+        }
         let block_size = u64::from(self.block_size);
         // Mount checked that the descriptor table holds every group of `inodes_count`.
         let descriptor =
@@ -149,10 +178,10 @@ impl Volume {
         if u64::from(table) + table_blocks > u64::from(self.blocks_count) {
             return Err(Error::Corrupt);
         }
-        // An inode size is a power of two of at least 128: the bytes are in one sector.
-        let at = u64::from(table) * block_size + u64::from(index) * u64::from(self.inode_size);
-        self.read_disk(at / SECTOR_SIZE as u64, &mut sector)?;
-        bytes(&sector, (at % SECTOR_SIZE as u64) as usize)
+        if let Some(known) = known {
+            known.store(table, Ordering::Relaxed);
+        }
+        Ok(table)
     }
 }
 
@@ -240,6 +269,12 @@ impl Volume {
         if u64::from(inodes_count) > u64::from(groups) * u64::from(inodes_per_group) {
             return Err(BadGeometry("more inodes than the groups hold"));
         }
+        let remembered = groups.min(TABLES_MAX) as usize;
+        let mut inode_tables = Vec::new();
+        inode_tables
+            .try_reserve_exact(remembered)
+            .map_err(|_| MountError::NoMemory)?;
+        inode_tables.resize_with(remembered, || AtomicU32::new(0));
         Ok(Self {
             disk,
             block_size,
@@ -250,6 +285,8 @@ impl Volume {
             inode_size,
             large_size: revision >= 1,
             filetype: incompatible & INCOMPAT_FILETYPE != 0,
+            inode_tables,
+            keeping: AtomicUsize::new(0),
         })
     }
 }

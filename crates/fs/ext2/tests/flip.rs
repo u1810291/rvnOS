@@ -19,11 +19,8 @@ const REQUESTS: u32 = 10_000;
 const STRIDE: usize = 61;
 
 /// Lists the directories to a fixed depth and reads a few ranges of each file.
-fn visit(dir: &dyn Inode, depth: u32) {
-    let mut cookie = 0;
-    let mut buf = [0; 1500];
-    while let Ok(Some(entry)) = dir.read_dir(cookie) {
-        cookie = entry.next;
+fn visit(dir: &Arc<dyn Inode>, depth: u32) {
+    for entry in list_some(dir).0 {
         if entry.name == b"." || entry.name == b".." {
             continue;
         }
@@ -31,14 +28,13 @@ fn visit(dir: &dyn Inode, depth: u32) {
             continue;
         };
         match inode.metadata().kind {
-            Kind::Directory if depth > 0 => visit(&*inode, depth - 1),
+            Kind::Directory if depth > 0 => visit(&inode, depth - 1),
             Kind::File => {
                 let size = inode.metadata().size;
-                for at in [0, 11_800, 274_000, 70 << 20, size.saturating_sub(100)] {
-                    if at < size {
-                        let _ = inode.read_at(at, &mut buf);
-                    }
-                }
+                read_ranges(
+                    &inode,
+                    &[0, 11_800, 274_000, 70 << 20, size.saturating_sub(100)],
+                );
             }
             _ => {}
         }
@@ -53,7 +49,7 @@ fn run(data: &Arc<Vec<u8>>, changed: Option<(usize, u8)>) -> u32 {
     if let Ok(fs) = Ext2::mount(disk.clone())
         && let Ok(root) = fs.root()
     {
-        visit(&*root, 4);
+        visit(&root, 4);
     }
     disk.reads()
 }
