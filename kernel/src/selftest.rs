@@ -1081,6 +1081,8 @@ pub(crate) fn stacks_released() -> bool {
     wait_until(3000, || {
         let want = sched::threads()
             .iter()
+            // One that has exited is still listed until its stack goes: it must go first.
+            .filter(|t| t.state != sched::State::Exited)
             .filter(|t| sched::stack_info(t.tid).is_some_and(|s| s.guard.is_some()))
             .count();
         kcore::mm::kstack::stats().0 == want
@@ -1487,6 +1489,7 @@ const PAN: u64 = 10;
 const FB_HOLD: u64 = 11;
 const FB_CONTEND: u64 = 12;
 const SYS_SWEEP: u64 = 16; // SYS-001; keep in sync with user/init
+const NOOP: u64 = 18; // BENCH_NOOP of user/init
 const REGS_SPIN: u64 = 17; // SCH-001; keep in sync with user/init
 const FB_MARKER: u32 = 0x0012_3456; // keep in sync with user/init
 
@@ -1513,6 +1516,22 @@ fn user_tests(r: &mut Results) {
         "user-hello",
         status == Some(Status::Exited(0)) && written > 0,
         format_args!("EL0 program printed {written} bytes via write(), exit status {status:?}"),
+    );
+
+    // The end of a process wakes who waits for it, on its own CPU and on another. A wake-up that
+    // is lost shows as a wait of a second, the bound in `process::wait`.
+    let mut longest = 0;
+    let ended = (0..40).all(|i| {
+        let start = kcore::timer::counter();
+        let status = run_user("noop", if i % 2 == 0 { other } else { 0 }, NOOP, 0);
+        longest = longest.max(kcore::timer::counter() - start);
+        status == Some(Status::Exited(0))
+    });
+    let longest = longest * 1000 / kcore::timer::frequency().max(1);
+    r.check(
+        "user-wait-woken",
+        ended && longest < 900,
+        format_args!("40 processes that end at once, waited for: longest {longest} ms"),
     );
 
     // A process that keeps sleeping while the others fault: it must be unaffected.

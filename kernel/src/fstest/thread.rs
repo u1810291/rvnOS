@@ -6,6 +6,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
+use super::exec::resources;
 use super::fork::{killed, lossless};
 use super::{EC_DABT_LOWER, exited, run_disk, spawn_disk};
 use crate::process::{self, MAX_THREADS, Pid, Status, THREAD_CPU};
@@ -276,8 +277,9 @@ pub(super) fn no_thread_lost(round: impl Fn() -> Result<(), String>) -> Result<u
     let mut before = 0;
     let warm_up = || {
         round()?;
-        // `lossless` waits for the kernel stacks, then counts the rest.
-        crate::selftest::stacks_released();
+        // The last thread of the round may still be on its way out: wait as `lossless` does before
+        // it counts the rest, and before `after` below.
+        resources()?;
         before = sched::threads().len();
         Ok(())
     };

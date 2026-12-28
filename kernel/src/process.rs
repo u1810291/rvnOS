@@ -56,7 +56,7 @@ use kcore::sync::IrqCell;
 use kcore::try_arc::TryArc;
 use mm::paging::Attributes;
 use proc::{ArgBlock, ArgError, Name};
-use proctable::{AddError, Exec, Futex, InsertError, Key, Left, Table, Wait};
+use proctable::{AddError, Exec, Futex, InsertError, Key, Left, Table, Wait, Watch};
 use vfs::{Descriptors, OpenFile, PATH_MAX};
 
 use crate::fs::File;
@@ -1526,16 +1526,26 @@ pub fn thread_count(pid: Pid) -> usize {
 }
 
 /// Waits up to `timeout_ms` for `pid` to end. A process of the kernel then stays until
-/// [`reap`].
+/// [`reap`]. Sleeps until the end itself wakes the caller, so that it takes no longer than that;
+/// only a second thread that waits for the same process, or one that waits for a child of a
+/// program, looks every millisecond.
 pub fn wait(pid: Pid, timeout_ms: u64) -> Option<Status> {
-    let freq = kcore::timer::frequency();
-    let start = kcore::timer::counter();
+    let until = sched::deadline_in(timeout_ms);
+    // Without the scheduler no process runs: there is nothing to wait for.
+    let Some(me) = sched::current() else {
+        return status(pid);
+    };
     loop {
-        match status(pid)? {
-            Status::Running if kcore::timer::counter() - start < timeout_ms * freq / 1000 => {
-                sched::sleep_ms(1)
-            }
-            s => return Some(s),
+        if kcore::timer::counter() >= until {
+            PROCS.with(|p| p.unwatch(pid, me));
+            return status(pid);
+        }
+        match PROCS.with(|p| p.watch(pid, me)) {
+            Watch::Gone => return None,
+            Watch::Finished(status) => return Some(status),
+            // The bound only matters if another thread reaps the process meanwhile.
+            Watch::Watching => sched::park_until(until.min(sched::deadline_in(1000))),
+            Watch::Untold => sched::sleep_ms(1),
         }
     }
 }

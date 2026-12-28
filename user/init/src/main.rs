@@ -5,9 +5,10 @@
 #![no_std]
 #![no_main]
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use ulib::{println, sys};
+use ulib::mem::Mapping;
+use ulib::{println, sys, thread};
 
 mod fs;
 
@@ -68,6 +69,8 @@ pub const FS_LEAVE_OPEN: u64 = 22;
 pub const FS_CHECKSUM: u64 = 23;
 /// Holds a file open while the kernel unbinds the disk: reads must turn into `EIO`.
 pub const FS_UNBIND: u64 = 24;
+/// Benchmark: two threads of this process yield to each other (`bench` on the command line).
+pub const BENCH_YIELD_THREAD: u64 = 25;
 /// Colour of the marker pixel at (3, 2) that `FB_HOLD` draws, checked by the kernel self-test.
 pub const FB_MARKER: u32 = 0x0012_3456;
 
@@ -171,6 +174,7 @@ fn main() -> i64 {
         }
         BENCH_SOLO => bench_solo(),
         BENCH_YIELD => bench_yield(),
+        BENCH_YIELD_THREAD => bench_yield_thread(),
         BENCH_SLEEP => bench_sleep(aux),
         BENCH_NOOP => 0,
         BENCH_SURVIVOR => bench_survivor(),
@@ -389,15 +393,47 @@ fn bench_survivor() -> i64 {
     0
 }
 
-fn bench_yield() -> i64 {
+/// Both tasks of a pair report; the comparison takes their median.
+fn yields(name: &str) {
     let (ns, _) = timed(|| {
         for _ in 0..benchcore::iters::YIELD {
             sys::yield_now();
         }
         0
     });
-    // Both processes report; the comparison takes their median.
-    report("yield_switch", ns, benchcore::iters::YIELD, 0);
+    report(name, ns, benchcore::iters::YIELD, 0);
+}
+
+fn bench_yield() -> i64 {
+    yields("yield_switch");
+    0
+}
+
+/// The threads of [`bench_yield_thread`] that have started.
+static STARTED: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn yield_thread(_: u64) -> ! {
+    STARTED.fetch_add(1, Ordering::Relaxed);
+    while STARTED.load(Ordering::Relaxed) < 2 {
+        sys::yield_now();
+    }
+    yields("yield_thread");
+    thread::exit()
+}
+
+/// Two threads of one process yield to each other: a switch that keeps the address space.
+fn bench_yield_thread() -> i64 {
+    static IDS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+    for id in &IDS {
+        // Never unmapped: the process ends with the threads.
+        let started = Mapping::new(64 * 1024)
+            .and_then(|stack| thread::spawn_joinable(yield_thread, &stack, 0, id));
+        if let Err(errno) = started {
+            println!("bench: cannot start a thread: {errno}");
+            return 1;
+        }
+    }
+    IDS.iter().for_each(thread::join);
     0
 }
 

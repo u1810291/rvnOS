@@ -57,6 +57,19 @@ pub enum Wait<S> {
     Leaving,
 }
 
+/// What [`Table::watch`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Watch<S> {
+    /// No such process.
+    Gone,
+    /// It runs, and the caller is woken when it finishes.
+    Watching,
+    /// It runs, and the caller is not told: it is no child of the kernel, or another thread
+    /// watches it.
+    Untold,
+    Finished(S),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Parent {
     Kernel,
@@ -78,6 +91,8 @@ struct Entry<P, S, T, M> {
     state: State<S>,
     /// A thread of the parent has found it finished and is reporting it.
     taken: bool,
+    /// The thread of the kernel that sleeps until it finishes.
+    watcher: Option<T>,
     members: Members<S, T, M>,
     payload: P,
 }
@@ -170,6 +185,7 @@ impl<P, S: Copy, T: Copy, M> Table<P, S, T, M> {
             parent,
             state: State::Running,
             taken: false,
+            watcher: None,
             members,
             payload,
         });
@@ -311,6 +327,38 @@ impl<P, S: Copy, T: Copy, M> Table<P, S, T, M> {
         }
     }
 
+    /// `thread`, one of the kernel's, looks whether `pid` has finished. If not, and `pid` is a
+    /// child of the kernel that no other thread watches, [`Self::next_wake`] gives `thread` once it
+    /// has: looking and asking to be woken is one step. Whoever stops waiting before that calls
+    /// [`Self::unwatch`]. Only the watcher may reap the process: otherwise it is not woken.
+    pub fn watch(&mut self, pid: Pid, thread: T) -> Watch<S>
+    where
+        T: PartialEq,
+    {
+        let Some(e) = self.entry_mut(pid) else {
+            return Watch::Gone;
+        };
+        if let State::Finished(status) = e.state {
+            e.watcher = e.watcher.filter(|&w| w != thread);
+            return Watch::Finished(status);
+        }
+        if e.parent != Parent::Kernel || e.watcher.is_some_and(|w| w != thread) {
+            return Watch::Untold;
+        }
+        e.watcher = Some(thread);
+        Watch::Watching
+    }
+
+    /// Undoes [`Self::watch`].
+    pub fn unwatch(&mut self, pid: Pid, thread: T)
+    where
+        T: PartialEq,
+    {
+        if let Some(e) = self.entry_mut(pid) {
+            e.watcher = e.watcher.filter(|&w| w != thread);
+        }
+    }
+
     /// Removes a finished child of the kernel.
     pub fn reap(&mut self, pid: Pid) -> Option<(P, S)> {
         let e = self.entry(pid)?;
@@ -433,7 +481,11 @@ impl<P, S: Copy, T: Copy, M> Table<P, S, T, M> {
     /// Whoever has made a change that flags calls this until it gives none. A thread that has
     /// not begun yet has no flag to act on: it looks for itself.
     pub fn next_wake(&mut self) -> Option<T> {
-        self.entries.iter_mut().find_map(|e| e.members.next_wake())
+        self.entries.iter_mut().find_map(|e| {
+            let finished = matches!(e.state, State::Finished(_));
+            let watcher = || e.watcher.take_if(|_| finished);
+            e.members.next_wake().or_else(watcher)
+        })
     }
 }
 
