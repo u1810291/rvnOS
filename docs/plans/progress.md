@@ -1,0 +1,135 @@
+# Progress
+
+What is done, what is left and how to continue. **Start here when picking the work up again**, and update this file
+whenever a step ends. Details are in the linked documents.
+
+**Last updated:** 2026-12-28. **Development is frozen** at the owner's request, after step P3.3. No work is running.
+
+## Where we are
+
+| Phase | What it gives | State |
+|---|---|---|
+| K0 to K9 | Kernel base: memory, several CPUs, scheduler, user programs, devices, DMA isolation | Done |
+| F1 to F7 | Reliability: crash reports, idle without ticks, stack guards, watchdog, typed errors | Done |
+| D1, D2 | Drivers that can be removed and bound again, device classes | Done, in `main` |
+| P1 | Reading files from an ext2 disk | Done, in `main` (#31) |
+| P2 | Programs from disk: `spawn`, `wait`, `exec`, `fork` | Done, in `main` (#32) |
+| **P3** | **Threads, futexes, pipes, signals** | **4 of 6 steps done, on `feat/p3-threads`** |
+| P4 | Users and permissions | Not designed |
+| P5 | Networking | Not designed |
+| D3, P6 | Pixel 6 Pro drivers | Blocked: needs the phone |
+
+## P3 step by step
+
+Branch `feat/p3-threads`, pushed. There is no pull request yet: it comes when all of P3 is finished.
+Design: [`threads-pipes-signals.md`](../design/threads-pipes-signals.md).
+
+| Step | What | State | Commit |
+|---|---|---|---|
+| P3.0 | Programs are loaded piece by piece | Done | `c82d12b` |
+| P3.1 | Memory shared safely by several threads; `map`, `unmap` | Done | `bc48695` |
+| P3.2 | Up to 64 threads per program; boot option `threads=N` | Done | `c175467` |
+| P3.3 | Futexes; lock, condition variable and `join` for programs | Done | `19e268d` |
+| P3.4 | Pipes | **Designed, no code yet** | |
+| P3.5 | Signals | Outline approved, needs detail | |
+
+Also on the branch: `1c70494` fixes an idle CPU that could sleep through a call from another CPU.
+
+**Last test results**
+
+| Step | Checks |
+|---|---|
+| P3.2 | Full suite passed: 79 lines, no failure. Start-up tests ran 2 times instead of 5. |
+| P3.3 | Shorter suite passed: 49 lines, no failure; 384 host tests. The disk, display, input and power-key checks were not rerun, as their drivers did not change. |
+
+## What is left
+
+### 1. P3.4, pipes (next)
+
+One program's output becomes another's input, as in `run cat file | wc`. The design is decided. Two parts:
+
+**Part 1, the feature**
+
+- [ ] `crates/pipe`: the state of a pipe as pure code, with host tests
+- [ ] `kernel/src/pipe.rs`: the two ends, reading, writing, sleeping
+- [ ] Descriptors 0 to 2 become ordinary ones (`crates/vfs/src/table.rs`, `kernel/src/files.rs`)
+- [ ] System calls 28 `pipe` and 29 `dup`; `spawn` passes on the caller's 0 to 2
+- [ ] `ulib` wrappers, programs `cat` and `wc`, `run a | b` in the shell
+- [ ] Extend `sys_sweep` in `user/init`
+- [ ] Basic `fstest` rows, also with one CPU
+
+**Part 2, proof**
+
+- [ ] 100 MB through a pipe with a checksum; ends closed at every moment
+- [ ] Exit, fault, kill and `exec` while a thread sleeps in a pipe
+- [ ] Deliberate mistakes put into the code, to see which rows catch them
+- [ ] A stronger test for a futex waiter that reads the word before it enters the queue. Today only `futex-fork` caught
+      that mistake, in the second of two runs.
+- [ ] Documents
+
+### 2. P3.5, signals
+
+- [ ] Write the detailed design and get it approved
+- [ ] `kill`, `signal_action`, `signal_mask`, `signal_return`; signals 2, 9, 15 and 17
+- [ ] Sleeping calls return `EINTR`
+- [ ] Shell: `run` waits, Ctrl-C interrupts, `run ... &` does not wait
+- [ ] Until P4 a program may signal only itself and its descendants
+
+### 3. Finish P3
+
+- [ ] Full `scripts/test-qemu.sh` with its default 5 repeats
+- [ ] Independent review: no process can reach another's memory
+- [ ] Merge `origin/main` into the branch, then rebuild the graph
+- [ ] Pull request
+
+### 4. P4, users and permissions (medium)
+
+- [ ] Design, to be approved before any code
+- [ ] User and group IDs for each process
+- [ ] Permission checks in `open` and `exec`; set-ID calls
+- [ ] Who may signal whom
+
+### 5. P5, networking (large)
+
+- [ ] Compare TCP/IP libraries: licence, `unsafe` code, memory. `smoltcp` is only a candidate.
+- [ ] Design, to be approved before any code
+- [ ] virtio-net driver and a network device class
+- [ ] Socket system calls
+
+### 6. Pixel 6 Pro: D3, P6 and V3 to V10
+
+Blocked until these are there ([roadmap](kernel-and-pixel-roadmap.md)):
+
+- [ ] A Pixel 6 Pro that may be wiped
+- [ ] A 1.8 V UART adapter; without it the first boot shows nothing
+- [ ] A decision on the kernel's licence (risk R9), before step V5
+
+Then: first boot over UART, clocks and pins, storage and USB, touch, display, power management.
+D3.1, reading the device tree and bindings, needs no phone.
+
+## Open questions for the owner
+
+1. May the rule in `CLAUDE.md` on where `unsafe` is allowed also name `ulib::mem::Mapping`, the wrapper for memory from
+   `map`? It has been in use since P3.1.
+2. May two QEMU tests run at once on the Mac? The suite takes 23 to 27 minutes and keeps few cores busy.
+   Running tests in parallel would shorten it, on the Mac or on a rented server. The script cannot do that yet.
+
+## Known limits and debts
+
+- Files are read-only. There is no disk cache.
+- Threads stay on the CPU they start on. `exec` beside busy threads can take seconds with one CPU.
+- What a sleeping lock does when its queue is refused memory is not tested.
+- That one load or store of `LDTR`/`STTR` is seen whole, and that `FAR_EL1` names the faulting page of an access across two
+  pages, is not verified from the Arm manual.
+- The context switch is about 24% slower than before reliability task F1.
+
+## How to continue
+
+1. Read this file, then the design of the next step.
+2. `git switch feat/p3-threads`, and check that `git status` is clean.
+3. One step at a time: design, code, review, tests, commit. **Ask the owner before each push.** After a push, rebuild the graph
+   (`graphify update .`) and push it as its own commit.
+4. Checks before a commit: `cargo test`, `cargo fmt --all --check`, `cargo kclippy`, `scripts/test-qemu.sh`. Run
+   new kernel and program tests with one CPU too (`--smp 1`): that has found mistakes twice.
+5. After a small fix, rerun only the checks that failed or have not run.
+6. Update this file.

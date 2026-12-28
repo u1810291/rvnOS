@@ -215,13 +215,32 @@ Done (`crates/proctable/src/members.rs`, `kernel/src/process.rs`, `kcore::user::
 
 ## P3.4: pipes
 
-- `pipe(fds)`: 16 KiB buffer in page frames, not in the heap. Writes of up to 4096 bytes are not mixed with others.
-- Reading an empty pipe sleeps; with no writer left it gives 0. Writing a full one sleeps; with no reader
-  left it gives `EPIPE`.
-- Descriptors 0 to 2 become ordinary ones that start as the console, so they can be closed and
-  replaced. `dup(old, new)` replaces one. Reading the console gives end of file for now.
-- A descriptor's object is a file, a pipe end or the console. A sleeping pipe call holds no lock.
-- Shell: `run a | b`.
+System calls:
+
+- 28 `pipe(fds)` writes two u32 descriptors: the end to read, the end to write.
+- 29 `dup(old, new)` makes `new` (0 to 63) the same object as `old` and gives `new`. What was there is closed.
+- `read` and `write` work on every descriptor whose object allows it, otherwise `EBADF`. `lseek` on a pipe or the
+  console gives `ESPIPE`, `getdents` `ENOTDIR`.
+
+**Descriptors.** An object is a file, a pipe end or the console. 0 to 2 are ordinary descriptors that start as the
+console, so they can be closed and replaced. Reading the console gives end of file for now. `fork` copies the table,
+`exec` keeps it, and a program made with `spawn` gets the caller's 0 to 2 and nothing else.
+
+**The pipe.** A ring of 16 KiB in page frames, not in the heap. The state (position, length, which ends are open, who
+sleeps) is pure code in `crates/pipe`, behind a spinlock. Each end is one counted object, shared by `dup` and `fork`;
+dropping the last reference closes that end and wakes the other side. Ends are dropped with no lock held.
+
+- **Reading** gives what is there, at least one byte, or 0 once it is empty and the end to write is closed. A sleeping lock
+  on the reading side is held while bytes are copied out, and they leave the ring only after that, so a bad address
+  loses nothing and two readers never get the same bytes.
+- **Writing** goes in pieces of up to 4096 bytes. A piece is copied in from the program first, then enters the ring whole
+  as soon as there is room for all of it. So writes of up to 4096 bytes are never mixed with others. With the
+  end to read closed: `EPIPE`, or the number of bytes written before that.
+- **Sleeping** holds no lock. The thread puts itself on the pipe's list in the step that finds nothing to do, and asks
+  whether it must leave its process before it sleeps and when it wakes. The list can be refused memory; then the
+  thread looks again after a millisecond. A change wakes all sleepers of the other side, who look again.
+
+**Shell:** `run a | b`, with arguments. The shell makes the pipes, gives each program its ends as 0 and 1, and keeps none.
 
 ## P3.5: signals
 

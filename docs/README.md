@@ -26,8 +26,9 @@ One folder per kind of document. If two folders seem to fit, use the question in
 
 ## plans
 
+- [`progress.md`](plans/progress.md): what is done, what is left, how to continue. **Start here to pick up the work.**
 - [`kernel-and-pixel-roadmap.md`](plans/kernel-and-pixel-roadmap.md): kernel milestones and the Pixel 6 Pro track
-- [`driver-and-linux-parity-plan.md`](plans/driver-and-linux-parity-plan.md): driver framework, files, processes, networking. **Current work.**
+- [`driver-and-linux-parity-plan.md`](plans/driver-and-linux-parity-plan.md): driver framework, files, processes, networking
 - [`reliability-and-energy-roadmap.md`](plans/reliability-and-energy-roadmap.md): reliability and energy proposals, including tasks F1 to F5
 
 ## guides
