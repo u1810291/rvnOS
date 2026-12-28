@@ -97,13 +97,14 @@ unverified and not implemented:
 builds both git revisions (committed code only) in a temporary worktree, boots them alternately on the
 same machine as above, and writes `target/bench-versions/report.md`.
 
-Three scenarios run on this kernel only and are shown only here, because Linux would do different work:
+Four scenarios run on this kernel only and are shown only here, because Linux would do different work:
 
 | Scenario | What it measures |
 |---|---|
 | `blk_rebind` | removing the virtio-blk driver and binding it again, 32 times |
 | `display_small` | filling and showing 8x8 pixels: the cost of a flush |
 | `display_full` | filling and showing the whole screen (1280x800 in QEMU): mostly pixels |
+| `yield_crowded` | `yield_switch` beside 200 sleeping threads: what a switch costs because other threads exist |
 
 The last column: "clear" means that no samples overlap, "likely" that the middle halves do not, "within
 noise" that they do. With many rows, a "likely" can appear by chance. Before believing a small change,
@@ -133,6 +134,20 @@ Key presses are not measured: the time would include QEMU delivering the key.
 
 First values of the new scenarios (medians, HVF / TCG): `blk_rebind` 1,345 / 2,213 us, `display_small`
 65 / 83 us, `display_full` 537 / 2,285 us. There is no earlier version to compare them with.
+
+### F3 (context switch), 2026-12-28
+
+`3ea91de` (before processes and threads were added) with the warm-up of the current benchmark, the state
+before the fix, and after it. Medians in ns per yield, 12 boots each (HVF) and 5 each (TCG), in turn.
+
+| Scenario | HVF: `3ea91de` | HVF before | HVF after | Change | TCG: `3ea91de` | TCG before | TCG after |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| yield between two processes | 283 | 332 | 292 | -12% | 20,320 | 21,551 | 20,420 |
+| yield between two threads | - | 284 | 254 | -11% | - | 6,174 | 4,615 |
+| the first, beside 200 sleeping threads | - | 550 | 321 | -42% | - | 26,229 | 21,591 |
+
+The null system call and the compute rows did not move. What is left of the slowdown (9 ns, 3%) is about the size
+of what unchanged scenarios differ by between builds.
 
 ## Sleep sweep (TMR-001)
 

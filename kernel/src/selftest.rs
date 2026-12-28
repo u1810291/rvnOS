@@ -1767,12 +1767,12 @@ fn user_tests(r: &mut Results) {
     // Every address space (pages, tables, root, ASID) and kernel stack is returned.
     let back = wait_until(3000, || kcore::mm::frame_stats().0 == frames_before);
     let (frames_after, _) = kcore::mm::frame_stats();
-    let orphans = sched::orphan_contexts();
+    let orphans = sched::orphan_names();
     r.check(
         "user-cleanup",
         back && orphans == 0,
         format_args!(
-            "free frames {frames_before} -> {frames_after} after 9 processes; {orphans} orphaned thread contexts"
+            "free frames {frames_before} -> {frames_after} after 9 processes; {orphans} names without a thread"
         ),
     );
 }
