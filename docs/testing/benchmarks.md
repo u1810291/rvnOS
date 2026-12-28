@@ -149,6 +149,31 @@ before the fix, and after it. Medians in ns per yield, 12 boots each (HVF) and 5
 The null system call and the compute rows did not move. What is left of the slowdown (9 ns, 3%) is about the size
 of what unchanged scenarios differ by between builds.
 
+### F4 (searching for free memory), 2026-12-28
+
+The allocator of `crates/mm/src/bitmap.rs` before and after, built for the Mac (M1) and called through its public
+functions: 262,144 units, the size of the 4 MiB heap. Medians of 31 runs (first five rows) and 15 (the others, which
+start from the beginning of the bitmap). Not measured on a phone core.
+
+| Case | Before | After |
+|---|---:|---:|
+| allocate and free 1 unit | 9.2 ns | 10.4 ns |
+| 4 units | 12.4 ns | 11.1 ns |
+| 16 units, aligned to 4 | 24.6 ns | 10.1 ns |
+| 256 units | 295 ns | 26.7 ns |
+| 4,096 units | 4,675 ns | 578 ns |
+| only the last unit is free, 1 wanted | 1,520 us | 3.3 us |
+| every 2nd unit used, 2 wanted (refused) | 738 us | 11.7 us |
+| every 9th used, 16 wanted (refused) | 172 us | 33.1 us |
+| every 60th used, 64 wanted (refused) | 29.7 us | 49.8 us |
+| every 2nd used, 256 wanted (refused) | 738 us | 12.6 us |
+
+With 3,145,728 units (12 GiB of 4 KiB frames) the searches take 12 times as long: at most 598 us in these cases, where it was
+17.8 ms. One case is slower: long free runs that are all just too short for the request.
+
+In the kernel (HVF, 5 boots each, in turn) the system call, yield and compute rows did not move. Starting a process went
+from 112.0 to 106.9 us, but the ranges of the two overlap.
+
 ## Sleep sweep (TMR-001)
 
 Why: the v1 benchmark `sleep_10ms` reported 19.7 ms for a 10 ms sleep (ratio 1.87 against

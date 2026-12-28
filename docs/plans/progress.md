@@ -3,12 +3,45 @@
 What is done, what is left and how to continue. **Start here when picking the work up again**, and update this file
 whenever a step ends. Details are in the linked documents.
 
-**Last updated:** 2026-12-28. **Now:** faster context switch (next section), pushed, pull request open. P3 stays frozen after
+**Last updated:** 2026-12-28. **Now:** faster search for free memory (next section). P3 stays frozen after
 step P3.3, at the owner's request.
 
-## Now: faster context switch
+## Now: faster search for free memory
 
-Branch `perf/context-switch`. It fixes F3 of the
+Branch `perf/memory-search`, on top of `perf/context-switch`. It fixes F4 and F11 of the
+[performance audit](../research/algorithm-and-performance-audit.md): with memory nearly full, a search looked at used units
+one by one, with interrupts off.
+
+| # | Step | State |
+|---|---|---|
+| 1 | Search 64 units at a time | Done |
+| 2 | Look for double frees 64 units at a time | Done |
+| 3 | Tests against a plain one-by-one search; measurements | Done |
+| 4 | Commit | Done |
+| 5 | Push and pull request into `main` | Next |
+
+**Results** for the allocator alone on the Mac, with the size of the 4 MiB heap:
+
+| What | Before | Now |
+|---|---|---|
+| Worst case: only the last unit is free | 1,520 us | 3.3 us |
+| Free space in single units, two wanted, refused | 738 us | 12 us |
+| Allocate and free 4 KiB (256 units) | 295 ns | 27 ns |
+| Allocate and free 1 unit | 9.2 ns | 10.4 ns |
+
+- It picks the same addresses as before: compared in 2,000,000 random searches.
+- One pattern is slower: many free runs that are all just too short for the request (30 to 50 us).
+- In the kernel, switches and system calls take the same time as before.
+
+**Checks:** 404 host tests, format and lint; the self-test with four CPUs on HVF (twice) and TCG; the disk and program
+checks on HVF. The full suite was run on the branch below this one, not on this change.
+
+**Next, from the audit:** F5 (copying to and from programs 8 bytes at a time); then why reading 1 MiB at once is slower than
+on Linux.
+
+## Finished: faster context switch
+
+Branch `perf/context-switch`, pull request #37. It fixes F3 of the
 [performance audit](../research/algorithm-and-performance-audit.md): switching became slower when processes and threads were
 added.
 
@@ -21,7 +54,7 @@ added.
 | 5 | Tests, review, measurements | Done |
 | 6 | Commit | Done |
 | 7 | Push and pull request into `main` | Done |
-| 8 | Full test suite before the merge | **Not started** |
+| 8 | Full test suite before the merge (each start-up configuration once) | Done: 79 checks passed |
 
 **Results** on the Mac's own cores (HVF), medians of 12 boots, ns for a switch there and back:
 
@@ -35,9 +68,8 @@ added.
 - The new decision code was compared with the old in 20,000 random sequences: same choices, same state.
 
 **Checks:** 401 host tests, format and lint; the self-test with four CPUs on HVF (3 times) and TCG; the 88 disk and program checks
-on HVF (twice) and with one CPU; 1,000,000 wake-ups between CPUs, none lost. The full `scripts/test-qemu.sh` was not run.
-
-**Next, from the audit:** F4 (searching for free memory) and F5; then why reading 1 MiB at once is slower than on Linux.
+on HVF (twice) and with one CPU; 1,000,000 wake-ups between CPUs, none lost. The full
+`scripts/test-qemu.sh` passed with `REPEAT=1` (23 minutes).
 
 ## Finished: corrected benchmarks
 
