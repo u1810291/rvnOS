@@ -71,6 +71,8 @@ pub const FS_CHECKSUM: u64 = 23;
 pub const FS_UNBIND: u64 = 24;
 /// Benchmark: two threads of this process yield to each other (`bench` on the command line).
 pub const BENCH_YIELD_THREAD: u64 = 25;
+/// Benchmark: [`BENCH_YIELD`] beside many sleeping threads, reported under a name of its own.
+pub const BENCH_YIELD_CROWDED: u64 = 26;
 /// Colour of the marker pixel at (3, 2) that `FB_HOLD` draws, checked by the kernel self-test.
 pub const FB_MARKER: u32 = 0x0012_3456;
 
@@ -173,7 +175,8 @@ fn main() -> i64 {
             i64::from(map != sys::EBUSY || fill != sys::EBUSY)
         }
         BENCH_SOLO => bench_solo(),
-        BENCH_YIELD => bench_yield(),
+        BENCH_YIELD => bench_yield("yield_switch"),
+        BENCH_YIELD_CROWDED => bench_yield("yield_crowded"),
         BENCH_YIELD_THREAD => bench_yield_thread(),
         BENCH_SLEEP => bench_sleep(aux),
         BENCH_NOOP => 0,
@@ -404,8 +407,8 @@ fn yields(name: &str) {
     report(name, ns, benchcore::iters::YIELD, 0);
 }
 
-fn bench_yield() -> i64 {
-    yields("yield_switch");
+fn bench_yield(name: &str) -> i64 {
+    yields(name);
     0
 }
 
