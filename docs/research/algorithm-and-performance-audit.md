@@ -241,6 +241,8 @@ Symbols: E entries in a directory, e entries per block, T threads (≤ 512), P m
 
 ### F5. User copies move one byte per iteration
 
+**Update, 2026-12-28.** Fixed with option (a): 8 bytes at a time once the user address is a multiple of 8, so that no load or store crosses a page and the count of bytes left stays exact. 7 times faster at 4 KiB inside the kernel (HVF). Results in [`benchmarks.md`](../testing/benchmarks.md), "F5 (copies to and from programs)". The text below describes the state before the fix.
+
 1. **Source.** `crates/kcore/src/user.s:83-103`: `ldtrb`, `strb`, `add`, `subs`, `b.ne`.
 2. **Behaviour.** All file reads, console writes, path strings, spawn arguments and event records pass through these loops.
 3. **Derivation.** Five instructions per byte, Θ(n) time and O(1) space. An 8-byte loop is also Θ(n) with one eighth of the iterations. **Big-O cannot separate them; instruction count and throughput do.**
@@ -304,6 +306,8 @@ Symbols: E entries in a directory, e entries per block, T threads (≤ 512), P m
 10. **Test.** Kill a process while its threads are in every syscall state on 2 to 8 CPUs. Lock counters from B6 before and after.
 
 ### F9 to F12, shorter form
+
+**Update, 2026-12-28.** F11 is fixed with F4. For F12, requests now carry up to 256 KiB, which halves the time to read 1 MiB; there is still one in flight. Results in [`benchmarks.md`](../testing/benchmarks.md), "Reading 1 MiB". The table below describes the state before.
 
 | Item | F9 barriers and memory loops | F10 relocations | F11 release | F12 block queue depth |
 |---|---|---|---|---|

@@ -113,7 +113,7 @@ pub mod sys {
     pub const CLOCK: u64 = 10;
     /// open(path, len, flags): a descriptor. `flags` must be 0 (read-only), else `EROFS`.
     pub const OPEN: u64 = 11;
-    /// read(fd, buf, len): bytes read, at most 64 KiB per call; 0 at the end of the file.
+    /// read(fd, buf, len): bytes read, at most 256 KiB per call; 0 at the end of the file.
     pub const READ: u64 = 12;
     /// close(fd).
     pub const CLOSE: u64 = 13;

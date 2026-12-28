@@ -3,10 +3,72 @@
 What is done, what is left and how to continue. **Start here when picking the work up again**, and update this file
 whenever a step ends. Details are in the linked documents.
 
-**Last updated:** 2026-12-28. **Now:** faster search for free memory (next section). P3 stays frozen after
+**Last updated:** 2026-12-28. **Now:** faster large reads (next section). P3 stays frozen after
 step P3.3, at the owner's request.
 
-## Now: faster search for free memory
+## Now: faster large reads
+
+Branch `perf/disk-read-size`, on top of `perf/user-copy`. Reading 1 MiB from the disk took about twice as long as on Linux. A
+request costs about the same whatever its size, and this kernel sent 16 small ones where Linux sends one.
+
+| # | Step | State |
+|---|---|---|
+| 1 | Measure where the time goes, on both systems | Done |
+| 2 | Up to 256 KiB per disk request, file system read and `read` call, instead of 64 KiB | Done |
+| 3 | Smaller buffers when memory is short, and for small files | Done |
+| 4 | Tests and measurements | Done |
+| 5 | Commit | Done |
+| 6 | Push and pull request into `main`, with the copies of the next section | Done |
+| 7 | Full test suite | **Not started** |
+
+**Results** on the Mac's own cores (HVF):
+
+| What | Before | Now | Linux |
+|---|---|---|---|
+| Read 1 MiB from the disk | 1,132 us | 576 us | 481 to 536 us |
+| A program reads 6.2 MiB, asking for 256 KiB at a time | 9.7 ms | 6.1 ms | not measured |
+| Read 4 KiB from the disk | 165.5 us | 166.7 us | not repeated |
+| Write 4 KiB to the disk | 59.1 us | 61.6 us | not repeated |
+
+- Programs that ask for 64 KiB or less at a time are as fast as before.
+- With requests of the same size this kernel is faster than Linux.
+- Writing 4 KiB became about 4% slower; the cause is not known.
+- Each disk takes 192 KiB more memory. If there is no free run that long, it uses the old size.
+
+**Checks:** 405 host tests, format and lint; the self-test with four CPUs on HVF and TCG; the disk and program checks on HVF.
+
+**Next:** nothing is left of the steps chosen from the audit. Its other findings are in its roadmap; P3.4 (pipes) is the next
+step of the main plan.
+
+## Finished: faster copies to and from programs
+
+Branch `perf/user-copy`, on top of `perf/memory-search`. It fixes F5 of the
+[performance audit](../research/algorithm-and-performance-audit.md): the kernel copied data to and from programs one byte at
+a time.
+
+| # | Step | State |
+|---|---|---|
+| 1 | Copy 8 bytes at a time | Done |
+| 2 | Kernel test `user-copy`: every alignment, and copies that run into an unmapped page | Done |
+| 3 | Measurements inside the kernel | Done |
+| 4 | Commit | Done |
+| 5 | Push and pull request | Done, but #39 went into `perf/memory-search` after that was merged; it reaches `main` with `perf/disk-read-size` |
+
+**Results** inside the kernel on the Mac's own cores (HVF), medians of 5 boots:
+
+| Copy | Before | Now |
+|---|---|---|
+| 4 KiB | 2,115 ns | 300 ns |
+| 64 bytes | 35.8 ns | 7.2 ns |
+| 4 bytes, to a program | 5.1 ns | 5.6 ns |
+
+How much faster whole programs become was not measured.
+
+**Checks:** 404 host tests, format and lint; the self-test with four CPUs on HVF (twice) and TCG; the disk and program checks
+on HVF with four CPUs and with one. The new test fails when a mistake is put into the copy on purpose. The full suite passed
+on this branch, which includes the memory search (`REPEAT=1`, 79 checks, 23 minutes).
+
+## Finished: faster search for free memory
 
 Branch `perf/memory-search`, on top of `perf/context-switch`. It fixes F4 and F11 of the
 [performance audit](../research/algorithm-and-performance-audit.md): with memory nearly full, a search looked at used units
@@ -18,7 +80,7 @@ one by one, with interrupts off.
 | 2 | Look for double frees 64 units at a time | Done |
 | 3 | Tests against a plain one-by-one search; measurements | Done |
 | 4 | Commit | Done |
-| 5 | Push and pull request into `main` | Next |
+| 5 | Push and pull request | Done |
 
 **Results** for the allocator alone on the Mac, with the size of the 4 MiB heap:
 
@@ -34,10 +96,7 @@ one by one, with interrupts off.
 - In the kernel, switches and system calls take the same time as before.
 
 **Checks:** 404 host tests, format and lint; the self-test with four CPUs on HVF (twice) and TCG; the disk and program
-checks on HVF. The full suite was run on the branch below this one, not on this change.
-
-**Next, from the audit:** F5 (copying to and from programs 8 bytes at a time); then why reading 1 MiB at once is slower than
-on Linux.
+checks on HVF. The full suite passed on the branch of the next change, which includes this one.
 
 ## Finished: faster context switch
 

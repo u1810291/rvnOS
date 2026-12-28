@@ -23,16 +23,17 @@ pub fn large_buffer(size: usize) -> Option<Vec<u8>> {
 }
 
 /// An empty buffer for a call that may use a larger one to be faster but does not need it: the
-/// largest of 64, 32, 16 and 8 KiB that is at most `size` and leaves three quarters of the heap
-/// free. `None` if there is none; the caller then takes the small buffer it would have used
-/// anyway, from [`large_buffer`].
+/// largest of 256, 128, 64, 32, 16 and 8 KiB that is at most `size` and leaves three quarters of
+/// the heap free. `None` if there is none; the caller then takes the small buffer it would have
+/// used anyway, from [`large_buffer`].
 ///
 /// The limit is high because the caller holds the buffer while it sleeps on the disk: many
 /// readers at once must not use up the heap, and with the fall-back they fail no earlier than
 /// if this function did not exist.
 pub fn piece_buffer(size: usize) -> Option<Vec<u8>> {
-    [64 << 10, 32 << 10, 16 << 10, 8 << 10]
+    [256, 128, 64, 32, 16, 8]
         .into_iter()
+        .map(|kib| kib << 10)
         .filter(|&piece| piece <= size)
         .find_map(|piece| reserve(piece, |total| total - total / 4))
 }

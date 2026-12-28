@@ -297,7 +297,7 @@ passes; numbers are recorded, never estimated.
       EL0 preempt as usual;
     - a hook before every return to EL0 makes `kill()` take effect.
   - **User memory access.** Only through `copy_from_user` / `copy_to_user`, which use
-    `LDTRB`/`STTRB` (EL0 permission checks) plus a fault fix-up. Bad or kernel pointers return
+    `LDTR(B)`/`STTR(B)` (EL0 permission checks) plus a fault fix-up. Bad or kernel pointers return
     `EFAULT` instead of a kernel fault.
   - **`elf` crate (safe):** load plans for static and PIE AArch64 executables with RELATIVE
     relocations. Rejects W+X segments, shared pages, entry points outside code, out-of-image

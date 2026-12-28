@@ -1,7 +1,7 @@
 //! Entering EL0 and copying to and from user memory.
 //!
 //! User pointers are never dereferenced directly. Copies use unprivileged loads/stores
-//! (`LDTRB`/`STTRB`, and `LDTR`/`STTR` for one aligned word), so a pointer into kernel memory
+//! (`LDTR`/`STTR` and `LDTRB`/`STTRB`), so a pointer into kernel memory
 //! faults as it would from EL0, and an unmapped one takes a translation fault; either way the
 //! exception handler resumes at the copy's fix-up and the caller gets an error instead of a
 //! kernel panic.
@@ -99,7 +99,7 @@ fn user_word(address: u64) -> bool {
 }
 
 /// Reads the 32-bit word at user address `address` with one load, so that another thread's store of
-/// a word is seen whole or not at all; the copies above go byte by byte. The Arm ARM (DDI 0487,
+/// a word is seen whole or not at all; the copies above do not promise that. The Arm ARM (DDI 0487,
 /// B2.2.1) makes an aligned load or store of one general-purpose register single-copy atomic; the
 /// section was read in quotations of it only, and that it covers `LDTR`/`STTR` is not verified. An
 /// unaligned address is a `Fault`.
