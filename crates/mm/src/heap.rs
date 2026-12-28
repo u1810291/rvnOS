@@ -1,7 +1,8 @@
 //! Kernel heap logic: a bitmap of 16-byte granules over one contiguous region.
 //!
-//! Deliberately simple (O(n) next-fit search) and robust: no metadata inside the heap, so a
-//! buffer overrun cannot corrupt allocator state, and a wrong-size or double free is detected.
+//! Deliberately simple (next-fit search, a word of the bitmap at a time) and robust: no metadata
+//! inside the heap, so a buffer overrun cannot corrupt allocator state, and a wrong-size or double
+//! free is detected.
 //! A size-class (slab) front end is a later optimisation, to be justified by measurements.
 
 use crate::bitmap::{BitmapAllocator, Error};

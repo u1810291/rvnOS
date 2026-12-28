@@ -119,8 +119,11 @@ space.
 - Frames: 4 KiB units, one zone per RAM range. Zone bitmaps are carved before anything is
   released, so a bitmap can never be handed out as a frame (`mm::zones`, host-tested with
   discontiguous banks).
-- Heap: 16-byte units, next-fit search. It detects double and wrong-size frees. A
-  slab/size-class front end comes only if K5 measurements demand it.
+- Heap: 16-byte units. It detects double and wrong-size frees. A slab/size-class front end comes
+  only if K5 measurements demand it.
+- Search: next fit, 64 units (one word of the bitmap) at a time, because it runs with interrupts
+  masked. For up to 64 units it passes over the words once; for more, the search jumps past the last used
+  unit of a run that does not fit.
 
 **Ownership of physical memory.** `kcore::mm::OwnedFrames` is the only safe way to touch RAM
 by physical address. It is exclusive, contiguous and freed on drop. DMA buffers build on it

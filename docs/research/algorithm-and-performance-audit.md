@@ -205,6 +205,8 @@ Symbols: E entries in a directory, e entries per block, T threads (≤ 512), P m
 
 ### F4. Bitmap search examines used units one at a time
 
+**Update, 2026-12-28.** Fixed, with F11: searching and the check for double frees work on whole words. Skipping used runs alone (the option recommended below) made alternating patterns up to twice as slow in a trial, so requests of up to 64 units test all 64 starts of a word at once, and larger ones jump past the last used unit in the way. The policy and the addresses are the same. Results in [`benchmarks.md`](../testing/benchmarks.md), "F4 (searching for free memory)". The text below describes the state before the fix.
+
 1. **Source.** `crates/mm/src/bitmap.rs:107-135`. `first_used` skips words that are entirely free, but `search` continues from `used + 1`.
 2. **Behaviour.** Used for frames (4 KiB units) and heap (16-byte granules), under one global lock each, with interrupts masked. Next fit starts at `hint`.
 3. **Derivation.** N units, request of k units.
