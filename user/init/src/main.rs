@@ -606,7 +606,7 @@ fn sys_sweep(pid: u64) -> i64 {
     // argument set, the special numbers (powers of two and their predecessors, the probe
     // number that must stay refused, the top of the range) with all of them.
     let small = [0, 1, u64::MAX, dots];
-    for nr in 28..=255u64 {
+    for nr in 30..=255u64 {
         for &a0 in &small {
             for &a1 in &small {
                 for &a2 in &small {
@@ -641,8 +641,10 @@ fn sys_sweep(pid: u64) -> i64 {
         }
     }
 
-    // Files: this process has nothing open, so every descriptor is bad, and no argument here
-    // is an absolute path, so nothing opens whether or not a filesystem is mounted.
+    // Files: this process has only the console open, as 0 and 1 of the arguments, so every other
+    // descriptor is bad, and no argument here is an absolute path, so nothing opens whether or
+    // not a filesystem is mounted. No address here can be written. pipe then leaves no descriptor
+    // behind, and dup only replaces the console by itself.
     for &a0 in &args {
         for &a1 in &args {
             for &a2 in &args {
@@ -652,11 +654,51 @@ fn sys_sweep(pid: u64) -> i64 {
                         sys::EROFS | sys::ENOENT | sys::ENAMETOOLONG | EFAULT | EINVAL
                     )
                 });
-                for nr in [sys::READ, sys::CLOSE, sys::LSEEK, sys::FSTAT, sys::GETDENTS] {
-                    s.call(nr, [a0, a1, a2], |r| r == sys::EBADF);
+                for (nr, console) in [
+                    (sys::READ, 0),
+                    (sys::LSEEK, sys::ESPIPE),
+                    (sys::FSTAT, EFAULT),
+                    (sys::GETDENTS, sys::ENOTDIR),
+                ] {
+                    let want = if a0 <= 1 { console } else { sys::EBADF };
+                    s.call(nr, [a0, a1, a2], |r| r == want);
                 }
+                if a0 > 1 {
+                    s.call(sys::CLOSE, [a0, a1, a2], |r| r == sys::EBADF);
+                }
+                s.call(sys::PIPE, [a0, a1, a2], |r| r == EFAULT);
+                let want = match (a0, a1) {
+                    (0 | 1, 0 | 1) => a1 as i64,
+                    _ => sys::EBADF,
+                };
+                s.call(sys::DUP, [a0, a1, a2], |r| r == want);
             }
         }
+    }
+    // The calls that change this process's descriptors, in a child. 1 is closed last, as the
+    // failures are printed there.
+    let child = sys::fork();
+    if child == 0 {
+        let mut ok = true;
+        let mut fds = [0u32; 2];
+        let mut check = |nr, a0, a1, want| {
+            let (r, kept) = raw_call(nr, a0, a1, u64::MAX);
+            ok &= kept && r == want;
+        };
+        check(sys::PIPE, fds.as_mut_ptr() as u64, 0, 0);
+        check(sys::DUP, 3, 63, 63);
+        check(sys::DUP, 4, 0, 0);
+        for fd in [63, 4, 3, 0, 2, 1] {
+            check(sys::CLOSE, fd, 0, 0);
+            check(sys::CLOSE, fd, 0, sys::EBADF);
+        }
+        sys::exit(i64::from(!ok || fds != [3, 4]));
+    }
+    s.calls += 1;
+    let end = sys::wait(child);
+    if end != Ok((child as u64, 0)) {
+        s.failures += 1;
+        println!("[pid {pid}] sys-sweep FAIL: pipe, dup and close in a child -> {end:?}");
     }
 
     // spawn and exec: no argument here is an absolute path, so nothing starts or replaces this
@@ -849,10 +891,10 @@ fn sys_sweep(pid: u64) -> i64 {
         s.call(sys::READ_INPUT, [a0, 0, 0], |r| r >= 0 || r == ENODEV);
     }
 
-    // write(fd, buf, len): a count, EFAULT for a bad range, EINVAL for a bad descriptor.
+    // write(fd, buf, len): a count, EFAULT for a bad range, EBADF for a bad descriptor.
     // A valid buffer is DOTS (4096 bytes); the kernel clamps `len` to 4096.
     let w = sys::WRITE;
-    for fd in [1u64, 2] {
+    for fd in [0u64, 1, 2] {
         for (buf, len, want) in [
             (dots, 0, 0),
             (dots, 1, 1),
@@ -875,8 +917,8 @@ fn sys_sweep(pid: u64) -> i64 {
     }
     s.call(w, [1, dots, 4096], |r| r == 4096);
     s.call(w, [1, dots, u64::MAX], |r| r == 4096); // clamped, not an error
-    for fd in [0u64, 3, 255, 1 << 32, 1 << 63, u64::MAX] {
-        s.call(w, [fd, dots, 1], |r| r == EINVAL);
+    for fd in [3u64, 63, 255, 1 << 32, 1 << 63, u64::MAX] {
+        s.call(w, [fd, dots, 1], |r| r == sys::EBADF);
     }
 
     // Display: arbitrary rectangles must be refused or clipped, never crash the kernel.

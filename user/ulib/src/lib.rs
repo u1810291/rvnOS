@@ -43,6 +43,8 @@ pub mod sys {
     pub const GETTID: u64 = 25;
     pub const FUTEX_WAIT: u64 = 26;
     pub const FUTEX_WAKE: u64 = 27;
+    pub const PIPE: u64 = 28;
+    pub const DUP: u64 = 29;
     pub const PAN_PROBE: u64 = 0x100;
 
     pub const ENOENT: i64 = -2;
@@ -56,7 +58,9 @@ pub mod sys {
     pub const ENOTDIR: i64 = -20;
     pub const EISDIR: i64 = -21;
     pub const EMFILE: i64 = -24;
+    pub const ESPIPE: i64 = -29;
     pub const EROFS: i64 = -30;
+    pub const EPIPE: i64 = -32;
     pub const ENAMETOOLONG: i64 = -36;
     pub const EOPNOTSUPP: i64 = -95;
 
@@ -110,14 +114,46 @@ pub mod sys {
         }
     }
 
-    /// Writes to the console; returns bytes written or a negative error.
+    /// Writes to descriptor 1, the console unless it was replaced; returns bytes written or a
+    /// negative error.
     pub fn write(bytes: &[u8]) -> i64 {
-        write_raw(bytes.as_ptr() as u64, bytes.len() as u64)
+        write_to(1, bytes)
+    }
+
+    /// Writes to `fd`; returns bytes written, which may be fewer, or a negative error.
+    pub fn write_to(fd: u64, bytes: &[u8]) -> i64 {
+        write_to_raw(fd, bytes.as_ptr() as u64, bytes.len() as u64)
     }
 
     /// `write` with an arbitrary address (to test the kernel's pointer checks).
     pub fn write_raw(addr: u64, len: u64) -> i64 {
-        syscall(WRITE, 1, addr, len)
+        write_to_raw(1, addr, len)
+    }
+
+    /// `write_to` with an arbitrary address.
+    pub fn write_to_raw(fd: u64, addr: u64, len: u64) -> i64 {
+        syscall(WRITE, fd, addr, len)
+    }
+
+    /// A new pipe: the descriptors of its end to read and its end to write.
+    pub fn pipe() -> Result<(u32, u32), i64> {
+        let mut fds = [0u8; 8];
+        let r = pipe_raw(fds.as_mut_ptr() as u64);
+        if r < 0 {
+            return Err(r);
+        }
+        let both = u64::from_le_bytes(fds);
+        Ok((both as u32, (both >> 32) as u32))
+    }
+
+    /// `pipe` with an arbitrary address.
+    pub fn pipe_raw(addr: u64) -> i64 {
+        syscall(PIPE, addr, 0, 0)
+    }
+
+    /// Makes descriptor `new` the same object as `old`, closing what it was. Returns `new`.
+    pub fn dup(old: u64, new: u64) -> i64 {
+        syscall(DUP, old, new, 0)
     }
 
     /// Maps the framebuffer at page-aligned `va` and becomes the compositor. Returns the row
@@ -465,6 +501,88 @@ macro_rules! println {
         use core::fmt::Write as _;
         let _ = writeln!($crate::Console, $($arg)*);
     }};
+}
+
+/// Prints a line to descriptor 2: errors, which must not go where the output does.
+#[macro_export]
+macro_rules! eprintln {
+    ($($arg:tt)*) => {{
+        use core::fmt::Write as _;
+        let _ = writeln!($crate::Output::new(2), $($arg)*);
+    }};
+}
+
+/// Writes all of `bytes` to `fd`, in as many calls as that takes.
+pub fn write_all(fd: u64, mut bytes: &[u8]) -> Result<(), i64> {
+    while !bytes.is_empty() {
+        match sys::write_to(fd, bytes) {
+            0 => return Err(sys::EIO), // it would go on for ever
+            n if n < 0 => return Err(n),
+            n => bytes = bytes.get(n as usize..).unwrap_or_default(),
+        }
+    }
+    Ok(())
+}
+
+/// Text to a descriptor, all of it, a line at a time: so a line of up to [`Output::ROOM`] bytes is
+/// not mixed with what others write there. What comes after the last line end needs a `flush`.
+pub struct Output {
+    fd: u64,
+    line: [u8; Self::ROOM],
+    len: usize,
+    /// The first error of a write; nothing is written after it.
+    pub error: Option<i64>,
+}
+
+impl Output {
+    pub const ROOM: usize = 256;
+
+    pub const fn new(fd: u64) -> Self {
+        Self {
+            fd,
+            line: [0; Self::ROOM],
+            len: 0,
+            error: None,
+        }
+    }
+
+    pub fn flush(&mut self) {
+        if self.error.is_none() {
+            self.error = write_all(self.fd, &self.line[..self.len]).err();
+        }
+        self.len = 0;
+    }
+}
+
+impl fmt::Write for Output {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        for &b in s.as_bytes() {
+            self.line[self.len] = b;
+            self.len += 1;
+            if b == b'\n' || self.len == Self::ROOM {
+                self.flush();
+            }
+        }
+        self.error.map_or(Ok(()), |_| Err(fmt::Error))
+    }
+}
+
+/// What to tell a person about the error of a file call.
+pub fn error_text(errno: i64) -> &'static str {
+    match errno {
+        sys::ENOENT => "no such file or directory",
+        sys::EIO => "input/output error",
+        sys::EBADF => "bad descriptor",
+        sys::ENOMEM => "out of memory",
+        sys::ENOTDIR => "not a directory",
+        sys::EISDIR => "is a directory",
+        sys::EINVAL => "invalid argument",
+        sys::EMFILE => "too many open files",
+        sys::ENAMETOOLONG => "name too long",
+        sys::EOPNOTSUPP => "not supported",
+        sys::EPIPE => "broken pipe",
+        _ => "unknown error",
+    }
 }
 
 /// Threads of this process. They share its memory: data they pass to each other goes through

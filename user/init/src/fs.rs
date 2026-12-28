@@ -278,15 +278,16 @@ pub fn errors() -> i64 {
     let mut buf = [0u8; 100];
     let at = buf.as_mut_ptr() as u64;
 
-    // Descriptors that are not open, the console ones, and numbers that would be open if the
-    // kernel cut them to 32 bits.
-    for bad in [0, 1, 2, 4, 64, 1 << 32, (1 << 32) + 3, u64::MAX] {
+    // Descriptors that are not open, and numbers that would be open if the kernel cut them to
+    // 32 bits. 0 to 2 are the console (user/progs/src/bin/piper.rs).
+    for bad in [4, 63, 64, 1 << 32, (1 << 32) + 3, u64::MAX] {
         expect!(2, sys::read(bad, &mut buf), sys::EBADF);
         expect!(3, sys::read_raw(bad, at, 0), sys::EBADF);
         expect!(4, sys::close(bad), sys::EBADF);
         expect!(5, sys::lseek(bad, 0, sys::SEEK_SET), sys::EBADF);
         expect!(6, sys::fstat_raw(bad, at), sys::EBADF);
         expect!(7, sys::getdents_raw(bad, at, 100), sys::EBADF);
+        expect!(9, sys::write_to(bad, b"x"), sys::EBADF);
     }
     expect!(8, sys::read_raw(fd, at, 0), 0);
 

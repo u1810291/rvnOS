@@ -254,23 +254,23 @@ fn a_directory_is_listed_and_rewound_only() {
 }
 
 #[test]
-fn descriptors_start_at_three_and_reuse_the_lowest() {
+fn descriptors_start_at_zero_and_reuse_the_lowest() {
     let mut t = Descriptors::new();
-    assert_eq!(t.insert('a'), Ok(3));
-    assert_eq!(t.insert('b'), Ok(4));
-    assert_eq!(t.insert('c'), Ok(5));
-    assert_eq!(t.remove(4), Ok('b'));
-    assert_eq!(t.remove(4), Err(Error::BadDescriptor));
-    assert_eq!(t.get(4), Err(Error::BadDescriptor));
-    assert_eq!(t.insert('d'), Ok(4));
-    assert_eq!(t.get(4), Ok('d'));
+    assert_eq!(t.insert('a'), Ok(0));
+    assert_eq!(t.insert('b'), Ok(1));
+    assert_eq!(t.insert('c'), Ok(2));
+    assert_eq!(t.remove(1), Ok('b'));
+    assert_eq!(t.remove(1), Err(Error::BadDescriptor));
+    assert_eq!(t.get(1), Err(Error::BadDescriptor));
+    assert_eq!(t.insert('d'), Ok(1));
+    assert_eq!(t.get(1), Ok('d'));
 }
 
 #[test]
-fn console_and_unknown_descriptors_are_bad() {
+fn unknown_descriptors_are_bad() {
     let mut t = Descriptors::new();
     t.insert(1u8).unwrap();
-    for n in [0, 1, 2, 4, 64, u32::MAX] {
+    for n in [1, 2, 63, 64, u32::MAX] {
         assert_eq!(t.get(n), Err(Error::BadDescriptor), "{n}");
         assert_eq!(t.remove(n), Err(Error::BadDescriptor), "{n}");
     }
@@ -279,14 +279,50 @@ fn console_and_unknown_descriptors_are_bad() {
 #[test]
 fn the_table_fills_and_drains() {
     let mut t = Descriptors::new();
-    for n in FIRST_DESCRIPTOR..MAX_DESCRIPTORS {
+    for n in 0..MAX_DESCRIPTORS {
         assert_eq!(t.insert(n), Ok(n));
     }
     assert_eq!(t.insert(0), Err(Error::TooManyFiles));
     t.remove(10).unwrap();
-    assert_eq!(t.drain().count(), 60);
+    assert_eq!(t.drain().count(), 63);
     assert_eq!(t.get(3), Err(Error::BadDescriptor));
-    assert_eq!(t.insert(0), Ok(3));
+    assert_eq!(t.insert(0), Ok(0));
+}
+
+#[test]
+fn a_number_can_be_set() {
+    let mut t = Descriptors::new();
+    t.insert('a').unwrap();
+    // A free number past the end leaves the ones before it free.
+    assert_eq!(t.set(3, 'b'), Ok(None));
+    assert_eq!(t.get(2), Err(Error::BadDescriptor));
+    assert_eq!(t.set(0, 'c'), Ok(Some('a')));
+    assert_eq!(t.get(0), Ok('c'));
+    assert_eq!(
+        [t.insert('d'), t.insert('e'), t.insert('f')],
+        [Ok(1), Ok(2), Ok(4)]
+    );
+    assert_eq!(t.set(63, 'g'), Ok(None));
+    for n in [64, u32::MAX] {
+        assert_eq!(t.set(n, 'h'), Err(Error::BadDescriptor));
+    }
+    assert_eq!(t.drain().count(), 6);
+}
+
+#[test]
+fn the_first_numbers_can_be_cloned_alone() {
+    let mut t = Descriptors::new();
+    assert_eq!(t.try_clone_first(3).unwrap().drain().count(), 0);
+    for c in ['a', 'b', 'c', 'd'] {
+        t.insert(c).unwrap();
+    }
+    t.remove(1).unwrap();
+    let copy = t.try_clone_first(3).unwrap();
+    assert_eq!(copy.get(0), Ok('a'));
+    assert_eq!(copy.get(1), Err(Error::BadDescriptor));
+    assert_eq!(copy.get(2), Ok('c'));
+    assert_eq!(copy.get(3), Err(Error::BadDescriptor));
+    assert_eq!(t.get(3), Ok('d'));
 }
 
 /// A damaged directory whose entry `a` is itself; counts the lookups.
@@ -422,21 +458,21 @@ fn a_cloned_table_shares_the_objects_and_nothing_else() {
     for _ in 0..3 {
         t.insert(shared.clone()).unwrap();
     }
-    t.remove(4).unwrap();
+    t.remove(1).unwrap();
     let mut copy = t.try_clone().unwrap();
     // The same numbers and the same objects.
-    for n in [3, 5] {
+    for n in [0, 2] {
         copy.get(n).unwrap().fetch_add(1, Ordering::Relaxed);
     }
     assert_eq!(shared.load(Ordering::Relaxed), 2);
-    assert!(copy.get(4).is_err());
+    assert!(copy.get(1).is_err());
     assert_eq!(Arc::strong_count(&shared), 5);
     // Changes to one table are not seen by the other.
-    copy.remove(3).unwrap();
-    assert!(t.get(3).is_ok());
-    assert_eq!(copy.insert(shared.clone()), Ok(3));
-    t.remove(5).unwrap();
-    assert!(copy.get(5).is_ok());
+    copy.remove(0).unwrap();
+    assert!(t.get(0).is_ok());
+    assert_eq!(copy.insert(shared.clone()), Ok(0));
+    t.remove(2).unwrap();
+    assert!(copy.get(2).is_ok());
     drop(copy);
     assert_eq!(Arc::strong_count(&shared), 2);
 }

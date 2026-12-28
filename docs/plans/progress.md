@@ -3,10 +3,10 @@
 What is done, what is left and how to continue. **Start here when picking the work up again**, and update this file
 whenever a step ends. Details are in the linked documents.
 
-**Last updated:** 2026-12-28. **Now:** faster large reads (next section). P3 stays frozen after
-step P3.3, at the owner's request.
+**Last updated:** 2026-12-29. **Now:** P3.4, pipes, on `feat/p3-pipes` (on top of
+`perf/disk-read-size`, #40). Its steps are ticked off under "What is left".
 
-## Now: faster large reads
+## Finished: faster large reads
 
 Branch `perf/disk-read-size`, on top of `perf/user-copy`. Reading 1 MiB from the disk took about twice as long as on Linux. A
 request costs about the same whatever its size, and this kernel sent 16 small ones where Linux sends one.
@@ -228,7 +228,7 @@ Design: [`threads-pipes-signals.md`](../design/threads-pipes-signals.md).
 | P3.1 | Memory shared safely by several threads; `map`, `unmap` | Done | `bc48695` |
 | P3.2 | Up to 64 threads per program; boot option `threads=N` | Done | `c175467` |
 | P3.3 | Futexes; lock, condition variable and `join` for programs | Done | `19e268d` |
-| P3.4 | Pipes | **Designed, no code yet** | |
+| P3.4 | Pipes | **Part 1 done, part 2 (proof) in work** | |
 | P3.5 | Signals | Outline approved, needs detail | |
 
 Also on the branch: `1c70494` fixes an idle CPU that could sleep through a call from another CPU.
@@ -242,24 +242,28 @@ Also on the branch: `1c70494` fixes an idle CPU that could sleep through a call 
 
 ## What is left
 
-### 1. P3.4, pipes (next)
+### 1. P3.4, pipes (in work)
 
 One program's output becomes another's input, as in `run cat file | wc`. The design is decided. Two parts:
 
-**Part 1, the feature**
+**Part 1, the feature** (done 2026-12-29)
 
-- [ ] `crates/pipe`: the state of a pipe as pure code, with host tests
-- [ ] `kernel/src/pipe.rs`: the two ends, reading, writing, sleeping
-- [ ] Descriptors 0 to 2 become ordinary ones (`crates/vfs/src/table.rs`, `kernel/src/files.rs`)
-- [ ] System calls 28 `pipe` and 29 `dup`; `spawn` passes on the caller's 0 to 2
-- [ ] `ulib` wrappers, programs `cat` and `wc`, `run a | b` in the shell
-- [ ] Extend `sys_sweep` in `user/init`
-- [ ] Basic `fstest` rows, also with one CPU
+- [x] `crates/pipe`: the state of a pipe as pure code, with host tests
+- [x] `kernel/src/pipe.rs`: the two ends, reading, writing, sleeping
+- [x] Descriptors 0 to 2 become ordinary ones (`crates/vfs/src/table.rs`, `kernel/src/files.rs`)
+- [x] System calls 28 `pipe` and 29 `dup`; `spawn` passes on the caller's 0 to 2
+- [x] `ulib` wrappers, programs `cat` and `wc`, `run a | b` in the shell
+- [x] Extend `sys_sweep` in `user/init`
+- [x] Basic `fstest` rows, also with one CPU
+
+Checked: 414 host tests, `fstest` 95 of 95 with four CPUs and with one, self-test 89 of 89 with and without hardware
+acceleration. The full suite (`scripts/test-qemu.sh`) has not been run on this step.
 
 **Part 2, proof**
 
 - [ ] 100 MB through a pipe with a checksum; ends closed at every moment
 - [ ] Exit, fault, kill and `exec` while a thread sleeps in a pipe
+- [ ] Refused memory: `pipe` without memory, and a sleeper whose place on the list is refused
 - [ ] Deliberate mistakes put into the code, to see which rows catch them
 - [ ] A stronger test for a futex waiter that reads the word before it enters the queue. Today only `futex-fork` caught
       that mistake, in the second of two runs.

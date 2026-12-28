@@ -89,5 +89,23 @@ path = "src/bin/futexer.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "piper"
+path = "src/bin/piper.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "cat"
+path = "src/bin/cat.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "wc"
+path = "src/bin/wc.rs"
+test = false
+bench = false
+
 [dependencies]
 ulib = { path = "../ulib" }

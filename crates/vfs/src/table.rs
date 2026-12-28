@@ -6,13 +6,11 @@ use crate::Error;
 
 /// Descriptor numbers run from 0 to `MAX_DESCRIPTORS - 1`.
 pub const MAX_DESCRIPTORS: u32 = 64;
-/// The numbers below this are the console: never handed out, never closed.
-pub const FIRST_DESCRIPTOR: u32 = 3;
 
 /// Open objects by descriptor number. `T` is a handle that is cheap to clone, so a caller can
 /// use it without holding the table.
 pub struct Descriptors<T: Clone> {
-    /// Slot `i` is descriptor `i + FIRST_DESCRIPTOR`.
+    /// Slot `i` is descriptor `i`.
     slots: Vec<Option<T>>,
 }
 
@@ -28,7 +26,7 @@ impl<T: Clone> Descriptors<T> {
             Some(index) => index,
             None => {
                 let len = self.slots.len();
-                if len >= (MAX_DESCRIPTORS - FIRST_DESCRIPTOR) as usize {
+                if len >= MAX_DESCRIPTORS as usize {
                     return Err(Error::TooManyFiles);
                 }
                 self.slots.try_reserve(1).map_err(|_| Error::NoMemory)?;
@@ -38,24 +36,35 @@ impl<T: Clone> Descriptors<T> {
         };
         let slot = self.slots.get_mut(index).ok_or(Error::BadDescriptor)?;
         *slot = Some(value);
-        Ok(index as u32 + FIRST_DESCRIPTOR)
+        Ok(index as u32)
     }
 
-    fn slot(&mut self, number: u32) -> Option<&mut Option<T>> {
-        let index = number.checked_sub(FIRST_DESCRIPTOR)?;
-        self.slots.get_mut(index as usize)
+    /// Stores `value` under `number`, whether that is free or not. Returns what was there, so
+    /// that the caller can close it.
+    pub fn set(&mut self, number: u32, value: T) -> Result<Option<T>, Error> {
+        if number >= MAX_DESCRIPTORS {
+            return Err(Error::BadDescriptor);
+        }
+        let index = number as usize;
+        if index >= self.slots.len() {
+            let more = index + 1 - self.slots.len();
+            self.slots.try_reserve(more).map_err(|_| Error::NoMemory)?;
+            self.slots.resize(index + 1, None);
+        }
+        let slot = self.slots.get_mut(index).ok_or(Error::BadDescriptor)?;
+        Ok(slot.replace(value))
     }
 
     pub fn get(&self, number: u32) -> Result<T, Error> {
-        number
-            .checked_sub(FIRST_DESCRIPTOR)
-            .and_then(|i| self.slots.get(i as usize))
+        self.slots
+            .get(number as usize)
             .and_then(Clone::clone)
             .ok_or(Error::BadDescriptor)
     }
 
     pub fn remove(&mut self, number: u32) -> Result<T, Error> {
-        self.slot(number)
+        self.slots
+            .get_mut(number as usize)
             .and_then(Option::take)
             .ok_or(Error::BadDescriptor)
     }
@@ -63,11 +72,17 @@ impl<T: Clone> Descriptors<T> {
     /// A second table with the same objects under the same numbers, independent from then on.
     /// The objects are clones of the handles: an open file and its offset are shared.
     pub fn try_clone(&self) -> Result<Self, Error> {
+        self.try_clone_first(MAX_DESCRIPTORS)
+    }
+
+    /// [`try_clone`](Self::try_clone) of the numbers below `n` only.
+    pub fn try_clone_first(&self, n: u32) -> Result<Self, Error> {
+        let first = &self.slots[..self.slots.len().min(n as usize)];
         let mut slots = Vec::new();
         slots
-            .try_reserve_exact(self.slots.len())
+            .try_reserve_exact(first.len())
             .map_err(|_| Error::NoMemory)?;
-        slots.extend_from_slice(&self.slots);
+        slots.extend_from_slice(first);
         Ok(Self { slots })
     }
 

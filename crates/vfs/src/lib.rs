@@ -18,7 +18,7 @@ mod file;
 mod table;
 
 pub use file::{OpenFile, Whence};
-pub use table::{Descriptors, FIRST_DESCRIPTOR, MAX_DESCRIPTORS};
+pub use table::{Descriptors, MAX_DESCRIPTORS};
 
 /// Longest path component, in bytes.
 pub const NAME_MAX: usize = 255;

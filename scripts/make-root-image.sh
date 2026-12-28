@@ -3,8 +3,8 @@
 # images (tools/ext2-common.sh), the user programs as built now (/sbin/init, /bin/args,
 # /bin/spawner, /bin/tpidr, /bin/waiter and, for exec, /bin/execer, /bin/chain, /bin/dirty,
 # /bin/fresh, /bin/touch, for fork /bin/forker, for map /bin/mapper, for threads
-# /bin/threader, for futexes /bin/futexer, and /bin/large, 6 MiB) and programs that must be refused
-# or are written by hand.
+# /bin/threader, for futexes /bin/futexer, for pipes /bin/piper, /bin/cat and /bin/wc, and /bin/large,
+# 6 MiB) and programs that must be refused or are written by hand.
 # Usage: scripts/make-root-image.sh OUT
 # Needs e2fsprogs (mke2fs, e2fsck); without it: exit status 3.
 set -euo pipefail
@@ -30,7 +30,7 @@ src="$work/src"
 ext2_content "$src"
 mkdir -p "$src/sbin" "$src/bin"
 cp "$built/init" "$src/sbin/init"
-for program in args spawner tpidr waiter execer chain dirty fresh touch forker mapper threader futexer large; do
+for program in args spawner tpidr waiter execer chain dirty fresh touch forker mapper threader futexer piper cat wc large; do
     cp "$built/$program" "$src/bin/$program"
 done
 if [[ -x $strip ]]; then

@@ -36,8 +36,8 @@
 //! A process is a child of the process that spawned it, or of the kernel. A parent takes its
 //! child's status with `wait`; the kernel's own callers with [`reap`] (`crates/proctable`).
 //!
-//! Files are read through `open`, `read` and the calls after them (`crate::files`); each
-//! process has its own descriptor table, emptied when it ends.
+//! Files, pipes and the console are reached through descriptors (`crate::files`,
+//! `crate::pipe`); each process has its own table of them, emptied when it ends.
 //!
 //! Devices (K7) are reached through three calls for now: `read_input` (blocking, evdev-style
 //! events), `display_info` and `fill_rect`.
@@ -59,7 +59,7 @@ use proc::{ArgBlock, ArgError, Name};
 use proctable::{AddError, Exec, Futex, InsertError, Key, Left, Table, Wait, Watch};
 use vfs::{Descriptors, OpenFile, PATH_MAX};
 
-use crate::fs::File;
+use crate::files::Object;
 use crate::memory;
 use crate::sched::{self, Tid};
 use crate::wait::SleepLock;
@@ -86,8 +86,15 @@ pub const MAX_THREADS: usize = 64;
 /// walks them all.
 const MAX_SYSTEM_THREADS: usize = 512;
 
+/// The descriptors a program made with `spawn` gets from its parent: 0 to 2.
+const STANDARD: u32 = 3;
+
 pub mod sys {
     pub const EXIT: u64 = 0;
+    /// write(fd, buf, len): the bytes written, at most 4096 per call to the console. To a pipe all
+    /// of them, sleeping while it is full: pieces of up to 4096 bytes enter it whole, never
+    /// mixed with another's. `EPIPE` if its end to read is closed; an error after some pieces gives
+    /// the bytes of those instead. `EBADF` for a file or the end to read.
     pub const WRITE: u64 = 1;
     pub const YIELD: u64 = 2;
     pub const SLEEP_MS: u64 = 3;
@@ -113,18 +120,22 @@ pub mod sys {
     pub const CLOCK: u64 = 10;
     /// open(path, len, flags): a descriptor. `flags` must be 0 (read-only), else `EROFS`.
     pub const OPEN: u64 = 11;
-    /// read(fd, buf, len): bytes read, at most 256 KiB per call; 0 at the end of the file.
+    /// read(fd, buf, len): bytes read, at most 256 KiB per call; 0 at the end of the file. From a
+    /// pipe what is there, sleeping while that is nothing; 0 once its end to write is closed.
+    /// The console is always at its end. `EBADF` for the end to write.
     pub const READ: u64 = 12;
     /// close(fd).
     pub const CLOSE: u64 = 13;
-    /// lseek(fd, offset, whence): the new offset. `whence`: 0 start, 1 current, 2 end.
+    /// lseek(fd, offset, whence): the new offset. `whence`: 0 start, 1 current, 2 end. `ESPIPE`
+    /// for a pipe or the console.
     pub const LSEEK: u64 = 14;
     /// fstat(fd, buf): writes the 32-byte record of `vfs::abi::stat_record`.
     pub const FSTAT: u64 = 15;
     /// getdents(fd, buf, len): whole `linux_dirent64` records; the bytes written, 0 at the end.
     pub const GETDENTS: u64 = 16;
     /// spawn(path, len, args, args_len): starts the program at `path` as a new process and
-    /// returns its pid. `args` is a block of NUL-terminated strings (`proc::ArgBlock`).
+    /// returns its pid. `args` is a block of NUL-terminated strings (`proc::ArgBlock`). It gets
+    /// the caller's descriptors 0 to 2, as they are, and no other.
     pub const SPAWN: u64 = 17;
     /// wait(pid, status, flags): the pid of a finished child, which is then removed. `pid` -1
     /// is any child. `status` (0: not wanted) receives a u32: `(code & 0xff) << 8`, or 9 for a
@@ -172,6 +183,12 @@ pub mod sys {
     /// `address`, the longest waiting first; returns how many. The word is not looked at.
     /// `EINVAL` for an address not 4-byte aligned, `EFAULT` outside user space.
     pub const FUTEX_WAKE: u64 = 27;
+    /// pipe(fds): a new pipe of 16 KiB. Writes two u32 descriptors to `fds`: the end to read, then
+    /// the end to write. `EMFILE`, `ENOMEM` or `EFAULT`; then there is no pipe.
+    pub const PIPE: u64 = 28;
+    /// dup(old, new): makes descriptor `new` (0 to 63) the same object as `old`, closing what it
+    /// was, and returns `new`. `EBADF` if `old` is not open or `new` is above 63.
+    pub const DUP: u64 = 29;
     /// pan_probe(addr): self-test only (refused unless the self-test enabled it). Makes the
     /// kernel read `addr` with an ordinary load; returns 1 if that faulted (PAN working), 0
     /// if it succeeded.
@@ -187,7 +204,9 @@ pub mod sys {
     pub const ENOTDIR: i64 = -20;
     pub const EISDIR: i64 = -21;
     pub const EMFILE: i64 = -24;
+    pub const ESPIPE: i64 = -29;
     pub const EROFS: i64 = -30;
+    pub const EPIPE: i64 = -32;
     pub const ENAMETOOLONG: i64 = -36;
     pub const EOPNOTSUPP: i64 = -95;
     pub const ENOMEM: i64 = -12;
@@ -229,7 +248,7 @@ pub enum Status {
 struct Process {
     name: Name,
     bytes_written: u64,
-    files: Descriptors<Arc<File>>,
+    files: Descriptors<Object>,
     /// Held while the address space is changed. Counted, so that it is taken with no lock on
     /// the table.
     lock: TryArc<SleepLock<()>>,
@@ -524,7 +543,7 @@ fn start(
     parent: Option<Pid>,
     name: Name,
     (aspace, start): (Arc<AddressSpace>, Start),
-    files: Descriptors<Arc<File>>,
+    files: Descriptors<Object>,
     cpu: usize,
 ) -> Result<Pid, SpawnError> {
     let forked = matches!(start, Start::Forked(_));
@@ -590,13 +609,23 @@ pub fn spawn(
     let mut source = bytes;
     let (aspace, entry) = load(&mut source, &args)?;
     let loaded = (aspace, Start::Program(entry));
-    start(None, name, loaded, Descriptors::new(), cpu)
+    start(None, name, loaded, console_files()?, cpu)
 }
 
 /// Starts the program at `path` as a new process of the kernel on `cpu`. Reads the disk, so it
 /// sleeps.
 pub fn spawn_path(path: &[u8], args: &ArgBlock, cpu: usize) -> Result<Pid, SpawnError> {
-    spawn_child(None, path, args, cpu)
+    spawn_with_files(path, args, cpu, console_files()?)
+}
+
+/// [`spawn_path`] with these descriptors. On an error they are dropped.
+pub fn spawn_with_files(
+    path: &[u8],
+    args: &ArgBlock,
+    cpu: usize,
+    files: Descriptors<Object>,
+) -> Result<Pid, SpawnError> {
+    spawn_child(None, path, args, cpu, files)
 }
 
 fn spawn_child(
@@ -604,11 +633,12 @@ fn spawn_child(
     path: &[u8],
     args: &ArgBlock,
     cpu: usize,
+    files: Descriptors<Object>,
 ) -> Result<Pid, SpawnError> {
     admit(parent)?;
     let (aspace, entry) = load_file(path, args)?;
     let loaded = (aspace, Start::Program(entry));
-    start(parent, Name::of_path(path), loaded, Descriptors::new(), cpu)
+    start(parent, Name::of_path(path), loaded, files, cpu)
 }
 
 /// An open program file as [`load`] reads it.
@@ -726,9 +756,14 @@ fn must_leave(me: Me) -> bool {
 /// [`sched::park`] in a system call that may sleep for long: not if the thread must leave its
 /// process. Whoever says so later leaves a wake-up behind, which `park` does not sleep over.
 pub(crate) fn park() {
-    if !me().is_some_and(must_leave) {
+    if !leaving() {
         sched::park();
     }
+}
+
+/// Whether the calling thread must leave its process.
+pub(crate) fn leaving() -> bool {
+    me().is_some_and(must_leave)
 }
 
 /// Wakes the threads that a change of the table has flagged. Call after each such change, with
@@ -739,34 +774,62 @@ fn wake_flagged() {
     }
 }
 
-/// The open file behind `fd` of the current process.
-pub(crate) fn file(fd: u32) -> Result<Arc<File>, vfs::Error> {
+/// Runs `f` on the current process's descriptor table, under the lock of all processes: `f` drops
+/// no object that could be the last of its kind.
+fn with_files<R>(
+    f: impl FnOnce(&mut Descriptors<Object>) -> Result<R, vfs::Error>,
+) -> Result<R, vfs::Error> {
     let pid = current_pid().ok_or(vfs::Error::BadDescriptor)?;
-    PROCS.with(|p| p.get(pid).ok_or(vfs::Error::BadDescriptor)?.files.get(fd))
+    PROCS.with(|p| f(&mut p.get_mut(pid).ok_or(vfs::Error::BadDescriptor)?.files))
 }
 
-/// Gives the current process a descriptor for `file`.
-pub(crate) fn add_file(file: &Arc<File>) -> Result<u32, vfs::Error> {
-    let pid = current_pid().ok_or(vfs::Error::BadDescriptor)?;
-    // The table gets a clone: a refused one only drops a count under the lock, and the file
+/// What descriptor `fd` of the current process stands for.
+pub(crate) fn object(fd: u32) -> Result<Object, vfs::Error> {
+    with_files(|files| files.get(fd))
+}
+
+/// Gives the current process a descriptor for `object`.
+pub(crate) fn add_object(object: &Object) -> Result<u32, vfs::Error> {
+    // The table gets a clone: a refused one only drops a count under the lock, and the object
     // itself closes in the caller.
-    PROCS.with(|p| {
-        p.get_mut(pid)
-            .ok_or(vfs::Error::BadDescriptor)?
-            .files
-            .insert(file.clone())
+    with_files(|files| files.insert(object.clone()))
+}
+
+/// Takes `fd` out of the current process's table if `wanted` says so. The caller drops the object,
+/// outside the lock.
+pub(crate) fn remove_object(
+    fd: u32,
+    wanted: impl FnOnce(&Object) -> bool,
+) -> Result<Object, vfs::Error> {
+    with_files(|files| {
+        if !wanted(&files.get(fd)?) {
+            return Err(vfs::Error::BadDescriptor);
+        }
+        files.remove(fd)
     })
 }
 
-/// Takes `fd` out of the current process's table. The caller drops the file, outside the lock.
-pub(crate) fn remove_file(fd: u32) -> Result<Arc<File>, vfs::Error> {
-    let pid = current_pid().ok_or(vfs::Error::BadDescriptor)?;
-    PROCS.with(|p| {
-        p.get_mut(pid)
-            .ok_or(vfs::Error::BadDescriptor)?
-            .files
-            .remove(fd)
+/// Makes `new` of the current process stand for what `old` does, in one step for its other
+/// threads. The caller drops what `new` was, outside the lock.
+pub(crate) fn dup(old: u32, new: u32) -> Result<Option<Object>, vfs::Error> {
+    with_files(|files| {
+        let object = files.get(old)?;
+        if old == new {
+            return Ok(None);
+        }
+        files.set(new, object)
     })
+}
+
+/// The descriptors of a program the kernel starts: the console as 0 to 2.
+pub fn console_files() -> Result<Descriptors<Object>, SpawnError> {
+    let mut files = Descriptors::new();
+    for _ in 0..STANDARD {
+        files
+            .insert(Object::Console)
+            .map_err(|_| SpawnError::NoMemory)?;
+    }
+    Ok(files)
 }
 
 /// The sleeping lock of process `pid`, to lock once the table's lock is free.
@@ -876,6 +939,8 @@ fn syscall(frame: &mut TrapFrame) {
         sys::LSEEK => crate::files::lseek(a0, a1 as i64, a2),
         sys::FSTAT => crate::files::fstat(a0, a1),
         sys::GETDENTS => crate::files::getdents(a0, a1, a2),
+        sys::PIPE => crate::files::pipe(a0),
+        sys::DUP => crate::files::dup(a0, a1),
         sys::SPAWN => sys_spawn(a0, a1, a2, a3).unwrap_or_else(|errno| errno),
         sys::FORK => sys_fork(frame).unwrap_or_else(|errno| errno),
         // On success the frame already holds the new program's registers: no result goes in it.
@@ -945,7 +1010,7 @@ fn program_args(path: u64, len: u64, args: u64, args_len: u64) -> Result<(Vec<u8
 /// them masked, and loading a large program takes long, so the timer and the devices of this CPU
 /// are served meanwhile, as when a kernel thread loads one. No lock may be held. Masked again
 /// before the way back to EL0, which needs it.
-fn with_irqs<R>(f: impl FnOnce() -> R) -> R {
+pub(crate) fn with_irqs<R>(f: impl FnOnce() -> R) -> R {
     kcore::irq::enable();
     let result = f();
     kcore::irq::disable();
@@ -956,7 +1021,8 @@ fn with_irqs<R>(f: impl FnOnce() -> R) -> R {
 fn sys_spawn(path: u64, len: u64, args: u64, args_len: u64) -> Result<i64, i64> {
     let (name, args) = program_args(path, len, args, args_len)?;
     let parent = current_pid().ok_or(sys::EINVAL)?;
-    with_irqs(|| spawn_child(Some(parent), &name, &args, next_cpu()))
+    let files = with_files(|files| files.try_clone_first(STANDARD)).map_err(crate::files::errno)?;
+    with_irqs(|| spawn_child(Some(parent), &name, &args, next_cpu(), files))
         .map(|pid| pid as i64)
         .map_err(SpawnError::errno)
 }
@@ -1305,30 +1371,19 @@ fn status_word(status: Status) -> u32 {
     }
 }
 
-/// write(fd, buf, len): fd 1 or 2 = console. Copies through the checked user-copy path.
+/// The `write` call, counted for `ps` and the tests.
 fn write(fd: u64, buf: u64, len: u64) -> i64 {
-    if fd != 1 && fd != 2 {
-        return sys::EINVAL;
-    }
-    let len = len.min(4096) as usize;
-    let mut chunk = [0u8; 256];
-    let mut done = 0;
-    while done < len {
-        let n = (len - done).min(chunk.len());
-        if kcore::user::copy_from_user(&mut chunk[..n], buf + done as u64).is_err() {
-            return if done == 0 { sys::EFAULT } else { done as i64 };
-        }
-        crate::console::write_bytes(&chunk[..n]);
-        done += n;
-    }
-    if let Some(pid) = current_pid() {
+    let written = crate::files::write(fd, buf, len);
+    if written > 0
+        && let Some(pid) = current_pid()
+    {
         PROCS.with(|p| {
             if let Some(proc_) = p.get_mut(pid) {
-                proc_.bytes_written += done as u64;
+                proc_.bytes_written += written as u64;
             }
         });
     }
-    done as i64
+    written
 }
 
 fn read_input(buf: u64, max: u64) -> i64 {
