@@ -71,5 +71,11 @@ path = "src/bin/touch.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "mapper"
+path = "src/bin/mapper.rs"
+test = false
+bench = false
+
 [dependencies]
 ulib = { path = "../ulib" }

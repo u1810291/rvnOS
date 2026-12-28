@@ -168,11 +168,12 @@ fs_rows() { # reads $log
     wait-race tpidr icache exec-basic exec-state exec-files exec-errors exec-chain exec-kill \
     exec-threads-of-others fork-basic fork-isolation fork-kernel-writes fork-files fork-exec-wait \
     fork-churn fork-oom fork-storm fork-tlb fork-cross-page kill-at-start \
-    spawn-heap spawn-large fs-unbind; do
+    spawn-heap spawn-large map-basic map-errors map-partial map-fork map-exec map-faults \
+    map-churn map-oom map-freed-at-wait fs-unbind; do
     grep -q "TEST $test: PASS" "$log" || return 1
   done
   # Without a display these say they were skipped.
-  for test in exec-framebuffer fork-framebuffer; do
+  for test in exec-framebuffer fork-framebuffer map-framebuffer; do
     if [[ $args == *--devices* ]]; then
       grep -q "TEST $test: PASS" "$log" || return 1
     else

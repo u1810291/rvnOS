@@ -16,6 +16,11 @@
 //! `exec` replaces the program of a running process: the new address space is built completely
 //! first, so a failure leaves the caller as it was.
 //!
+//! `map` and `unmap` give a program more pages and take them back (`kcore::mm`). Each process
+//! has a sleeping lock, held by the calls that change its address space (`fork`, `exec` for the
+//! switch, `map`, `unmap`, `fb_map`), so that nothing changes in between. Memory safety does
+//! not depend on it.
+//!
 //! A process is a child of the process that spawned it, or of the kernel. A parent takes its
 //! child's status with `wait`; the kernel's own callers with [`reap`] (`crates/proctable`).
 //!
@@ -32,8 +37,9 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use kcore::exception::{Esr, TrapFrame, UserFault};
-use kcore::mm::{AddressSpace, USER_BASE, USER_TOP, UserMapError};
+use kcore::mm::{AddressSpace, MAP_BASE, MAP_END, STACK_PAGES, STACK_TOP, USER_BASE, UserMapError};
 use kcore::sync::IrqCell;
+use kcore::try_arc::TryArc;
 use mm::paging::Attributes;
 use proc::{ArgBlock, ArgError, Name};
 use proctable::{InsertError, Table, Wait};
@@ -42,6 +48,7 @@ use vfs::{Descriptors, OpenFile, PATH_MAX};
 use crate::fs::File;
 use crate::memory;
 use crate::sched::{self, Tid};
+use crate::wait::SleepLock;
 
 /// The first user program (user/init), built and embedded by kernel/build.rs.
 pub static INIT_ELF: &[u8] = include_bytes!(env!("USER_INIT_ELF"));
@@ -57,9 +64,6 @@ pub type Pid = u64;
 /// also the size of the disk reads: loading `/bin/large` (6 MiB) under QEMU TCG took about
 /// 360 ms with 4 KiB, 106 ms with 16 KiB and 42 ms with 64 KiB (`spawn-large`).
 const LOAD_BUFFER: usize = 64 << 10;
-const STACK_PAGES: usize = 16;
-/// Top of every user stack, with an unmapped guard region above it.
-const STACK_TOP: u64 = USER_TOP - 0x10_0000;
 /// How long [`wait_reap`] gives a process it has to kill.
 const KILL_MS: u64 = 1000;
 
@@ -116,6 +120,16 @@ pub mod sys {
     /// the caller's (memory, registers, open files and their offsets); returns its pid to the
     /// caller. A mapped framebuffer is not inherited.
     pub const FORK: u64 = 20;
+    /// map(len): `len` bytes, rounded up to pages, of new zeroed memory, readable and writable
+    /// and not executable; returns its address, which the kernel chooses inside
+    /// `kcore::mm::MAP_BASE..MAP_END`, with an unmapped page on both sides. `EINVAL` for 0,
+    /// `ENOMEM` past `kcore::mm::MAP_LIMIT` (32 MiB) per process, without room or memory.
+    pub const MAP: u64 = 21;
+    /// unmap(addr, len): takes back pages of `map`, the whole of a mapping or any part of it.
+    /// `addr` is page aligned and `len` rounded up to pages. `EINVAL` if not all of the range
+    /// is mapped by `map`, `ENOMEM` without memory to record a mapping split in two; then
+    /// nothing is unmapped.
+    pub const UNMAP: u64 = 22;
     /// pan_probe(addr): self-test only (refused unless the self-test enabled it). Makes the
     /// kernel read `addr` with an ordinary load; returns 1 if that faulted (PAN working), 0
     /// if it succeeded.
@@ -172,6 +186,10 @@ struct Process {
     tid: Option<Tid>,
     bytes_written: u64,
     files: Descriptors<Arc<File>>,
+    /// Held while the address space is changed. Counted, so that it is taken with no lock on
+    /// the table. Its queue of sleepers allocates without a way to be refused, from the heap
+    /// reserve.
+    lock: TryArc<SleepLock<()>>,
 }
 
 type Procs = Table<Process, Status, Tid>;
@@ -356,10 +374,10 @@ where
     } else {
         0
     };
-    // One unmapped page at least stays below the stack.
+    // Images stay below the window of `map`, with an unmapped page between.
     let stack_base = STACK_TOP - (STACK_PAGES as u64) * mm::PAGE_SIZE;
     image
-        .check_range(base, USER_BASE, stack_base - mm::PAGE_SIZE)
+        .check_range(base, USER_BASE, MAP_BASE - mm::PAGE_SIZE)
         .map_err(|_| SpawnError::OutsideUserSpace)?;
     // Asked again: the load buffer and plan have been taken since the caller asked.
     heap_reserve()?;
@@ -430,12 +448,16 @@ fn start(
     cpu: usize,
 ) -> Result<Pid, SpawnError> {
     let forked = matches!(start, Start::Forked(_));
+    let lock = SleepLock::new();
+    lock.install(());
+    let lock = TryArc::try_new(lock).map_err(|_| SpawnError::NoMemory)?;
     let process = Process {
         name,
         start: Some(start),
         tid: None,
         bytes_written: 0,
         files,
+        lock,
     };
     let pid = PROCS
         .with(|p| p.insert(parent, process))
@@ -647,16 +669,20 @@ pub(crate) fn remove_file(fd: u32) -> Result<Arc<File>, vfs::Error> {
     })
 }
 
+/// The sleeping lock of process `pid`, to lock once the table's lock is free.
+fn address_space_lock(pid: Pid) -> Option<TryArc<SleepLock<()>>> {
+    PROCS.with(|p| p.get(pid).map(|proc_| proc_.lock.clone()))
+}
+
 /// Records the final status of the current process and ends its thread.
 fn finish(status: Status) -> ! {
     if let Some(pid) = current_pid() {
-        // Before the address space, which still maps the framebuffer, is dropped: the display
-        // may be removed and its frames freed from here on. Safe only because a process has one
-        // thread, this one, which never returns to EL0. Dropping the address space later
-        // leaves shared frames alone and invalidates its ASID before the ASID is used again.
-        // Threads in one process (plan step P3) break this: ownership must then be released
-        // when the address space goes.
-        release_framebuffer(pid);
+        // The address space goes before the status says the process ended, so that whoever
+        // waits finds its memory free and, as dropping it releases the framebuffer, the display
+        // too. Nothing below touches user memory.
+        if let Ok(aspace) = kcore::thread::leave_address_space() {
+            drop(aspace);
+        }
         // Open files close before the status says the process ended, outside the lock.
         let files = PROCS.with(|p| {
             p.get_mut(pid)
@@ -731,6 +757,8 @@ fn syscall(frame: &mut TrapFrame) {
             Err(errno) => errno,
         },
         sys::WAIT => sys_wait(a0, a1, a2).unwrap_or_else(|errno| errno),
+        sys::MAP => sys_map(a0).unwrap_or_else(|errno| errno),
+        sys::UNMAP => sys_unmap(a0, a1).unwrap_or_else(|errno| errno),
         sys::PAN_PROBE if PAN_PROBE_ENABLED.load(Ordering::Relaxed) => {
             i64::from(kcore::user::privileged_read_faults(a0))
         }
@@ -811,10 +839,14 @@ fn sys_fork(frame: &TrapFrame) -> Result<i64, i64> {
     registers.push(*frame);
     registers[0].x[0] = 0;
     let registers = registers.into_boxed_slice(); // no reallocation: it is full
+    let lock = address_space_lock(parent).ok_or(sys::EINVAL)?;
     // The tables of a large program take long to copy.
     with_irqs(|| {
         admit(Some(parent)).map_err(SpawnError::errno)?;
-        let child = aspace.fork().map_err(|e| SpawnError::from(e).errno())?;
+        let child = {
+            let _unchanging = lock.lock();
+            aspace.fork().map_err(|e| SpawnError::from(e).errno())?
+        };
         let (name, files, killed) = PROCS.with(|p| {
             let proc_ = p.get(parent).ok_or(sys::EINVAL)?;
             let files = proc_.files.try_clone().map_err(crate::files::errno)?;
@@ -848,12 +880,14 @@ fn sys_exec(frame: &mut TrapFrame) -> Result<(), i64> {
     if PROCS.with(|p| p.killed(pid)) {
         return Err(sys::EINTR); // it ends on the way back to EL0
     }
-    let old = kcore::thread::replace_address_space(aspace).map_err(|_| sys::EINVAL)?;
-    // Nothing below can fail. The old tables are out of use on this CPU; dropping them removes
-    // their translations and frees their frames.
-    drop(old);
-    // Only now is the old mapping of a framebuffer gone, so the display may be removed.
-    release_framebuffer(pid);
+    let lock = address_space_lock(pid).ok_or(sys::EINVAL)?;
+    {
+        let _unchanging = lock.lock();
+        let old = kcore::thread::replace_address_space(aspace).map_err(|_| sys::EINVAL)?;
+        // Nothing below can fail. The old tables are out of use on this CPU; dropping them
+        // removes their translations, releases a framebuffer they mapped and frees their frames.
+        drop(old);
+    }
     let name = Name::of_path(&path);
     PROCS.with(|p| {
         if let Some(proc_) = p.get_mut(pid) {
@@ -864,6 +898,49 @@ fn sys_exec(frame: &mut TrapFrame) -> Result<(), i64> {
     kcore::thread::reset_user_registers();
     frame.start_user(start.entry, start.sp, start.argc, start.argv);
     Ok(())
+}
+
+/// The calling process's address space and its lock.
+fn own_memory() -> Result<(Arc<AddressSpace>, TryArc<SleepLock<()>>), i64> {
+    let lock = current_pid()
+        .and_then(address_space_lock)
+        .ok_or(sys::EINVAL)?;
+    let aspace = kcore::thread::current()
+        .and_then(|t| t.address_space())
+        .ok_or(sys::EINVAL)?;
+    Ok((aspace, lock))
+}
+
+/// The errno of `map` and `unmap`. Exhaustive on purpose: a new variant must be given one.
+fn map_errno(e: UserMapError) -> i64 {
+    match e {
+        UserMapError::TooLarge | UserMapError::OutOfMemory | UserMapError::NoRoom => sys::ENOMEM,
+        UserMapError::BadRange
+        | UserMapError::NotMapped
+        | UserMapError::Conflict
+        | UserMapError::Unmapped
+        | UserMapError::Shared
+        | UserMapError::TooManyShared
+        | UserMapError::NoAsid => sys::EINVAL,
+    }
+}
+
+/// The `map` call.
+fn sys_map(len: u64) -> Result<i64, i64> {
+    let (aspace, lock) = own_memory()?;
+    with_irqs(|| {
+        let _unchanging = lock.lock();
+        aspace.map(len).map(|va| va as i64).map_err(map_errno)
+    })
+}
+
+/// The `unmap` call.
+fn sys_unmap(addr: u64, len: u64) -> Result<i64, i64> {
+    let (aspace, lock) = own_memory()?;
+    with_irqs(|| {
+        let _unchanging = lock.lock();
+        aspace.unmap(addr, len).map(|()| 0).map_err(map_errno)
+    })
 }
 
 /// The `wait` call. It sleeps until a child it may take has finished or it is killed.
@@ -998,26 +1075,37 @@ fn release_framebuffer(pid: Pid) {
     crate::displays::release(pid);
 }
 
+/// The `fb_map` call. The claim is given up when the address space that maps the framebuffer is
+/// dropped.
 fn fb_map(va: u64) -> i64 {
     let Some(pid) = current_pid() else {
         return sys::EINVAL;
     };
-    let fb = match crate::displays::claim(pid) {
-        Ok(fb) => fb,
-        Err(e) => return display_errno(e),
-    };
-    let pages = fb.bytes.div_ceil(mm::PAGE_SIZE as usize);
-    let mapped = kcore::thread::current()
-        .and_then(|t| t.address_space())
-        .is_some_and(|a| {
-            a.map_shared(va, fb.phys, pages, Attributes::USER_DATA)
-                .is_ok()
-        });
-    if !mapped {
-        release_framebuffer(pid);
+    let Ok((aspace, lock)) = own_memory() else {
         return sys::EINVAL;
-    }
-    i64::from(fb.stride())
+    };
+    with_irqs(|| {
+        let _unchanging = lock.lock();
+        let fb = match crate::displays::claim(pid) {
+            Ok(fb) => fb,
+            Err(e) => return display_errno(e),
+        };
+        let pages = fb.bytes.div_ceil(mm::PAGE_SIZE as usize);
+        // Not into the window of `map`, nor the unmapped page at either of its ends.
+        let clear = va
+            .checked_add(pages as u64 * mm::PAGE_SIZE)
+            .is_some_and(|end| end <= MAP_BASE - mm::PAGE_SIZE || va >= MAP_END + mm::PAGE_SIZE);
+        let release = Some((release_framebuffer as fn(u64), pid));
+        if !clear
+            || aspace
+                .map_shared(va, fb.phys, pages, Attributes::USER_DATA, release)
+                .is_err()
+        {
+            release_framebuffer(pid);
+            return sys::EINVAL;
+        }
+        i64::from(fb.stride())
+    })
 }
 
 /// The errno a display failure becomes at the syscall boundary. Exhaustive on purpose: a new

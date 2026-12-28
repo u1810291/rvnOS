@@ -1,5 +1,6 @@
-//! User-space runtime. The only `unsafe` here is the `svc` instruction, the accesses to the
-//! mapped framebuffer (`fb`) and the reading of argv (`args`).
+//! User-space runtime. The only `unsafe` here is the `svc` instruction, the accesses to mapped
+//! memory (the framebuffer, `fb`, and the pages of `map`, `mem`) and the reading of argv
+//! (`args`).
 //!
 //! Syscall ABI (kernel/src/syscall.rs): `svc #0`, number in x8, arguments in x0..x3, result
 //! in x0 (negative = error, Linux-style errno values). All other registers are preserved.
@@ -31,6 +32,8 @@ pub mod sys {
     pub const WAIT: u64 = 18;
     pub const EXEC: u64 = 19;
     pub const FORK: u64 = 20;
+    pub const MAP: u64 = 21;
+    pub const UNMAP: u64 = 22;
     pub const PAN_PROBE: u64 = 0x100;
 
     pub const ENOENT: i64 = -2;
@@ -269,6 +272,18 @@ pub mod sys {
         syscall(FORK, 0, 0, 0)
     }
 
+    /// `len` bytes, rounded up to pages, of new zeroed memory: its address, or a negative
+    /// error (`EINVAL` for 0, `ENOMEM` past 32 MiB per process or without memory). See
+    /// [`crate::mem::Mapping`] for access to it.
+    pub fn map(len: u64) -> i64 {
+        syscall(MAP, len, 0, 0)
+    }
+
+    /// Takes back pages of [`map`]. `EINVAL` if not all of the range is mapped by it.
+    pub fn unmap(addr: u64, len: u64) -> i64 {
+        syscall(UNMAP, addr, len, 0)
+    }
+
     /// `wait`: any child.
     pub const ANY: i64 = -1;
 
@@ -401,6 +416,68 @@ macro_rules! println {
         use core::fmt::Write as _;
         let _ = writeln!($crate::Console, $($arg)*);
     }};
+}
+
+/// Memory from `map`.
+pub mod mem {
+    use super::sys;
+
+    /// One mapping, seen as 64-bit words. It is read and written only through volatile
+    /// accesses, never through references, so that unmapping it (also in part, with
+    /// [`sys::unmap`]) leaves nothing dangling: a later access kills the process, or finds what
+    /// a newer `map` put there.
+    pub struct Mapping {
+        base: *mut u64,
+        words: usize,
+    }
+
+    impl Mapping {
+        /// Maps `len` bytes, rounded up to pages; `Err` carries the errno.
+        pub fn new(len: u64) -> Result<Self, i64> {
+            let at = sys::map(len);
+            if at < 0 {
+                return Err(at);
+            }
+            Ok(Self {
+                base: at as u64 as *mut u64,
+                // In range: the kernel mapped that much.
+                words: len.next_multiple_of(4096) as usize / 8,
+            })
+        }
+
+        pub fn address(&self) -> u64 {
+            self.base as u64
+        }
+
+        /// The mapped size.
+        pub fn bytes(&self) -> u64 {
+            self.words as u64 * 8
+        }
+
+        pub fn words(&self) -> usize {
+            self.words
+        }
+
+        /// Word `i`; panics outside the mapping.
+        pub fn get(&self, i: usize) -> u64 {
+            assert!(i < self.words);
+            // SAFETY: inside the pages `map` gave this process. Should they have been unmapped
+            // since, the load faults and the kernel ends the process.
+            unsafe { self.base.add(i).read_volatile() }
+        }
+
+        /// Writes word `i`; panics outside the mapping.
+        pub fn set(&self, i: usize, value: u64) {
+            assert!(i < self.words);
+            // SAFETY: as in `get`, and no reference to the memory is ever made.
+            unsafe { self.base.add(i).write_volatile(value) };
+        }
+
+        /// Unmaps all of it: 0 or a negative error.
+        pub fn unmap(self) -> i64 {
+            sys::unmap(self.address(), self.bytes())
+        }
+    }
 }
 
 /// The framebuffer, mapped into this process once it becomes the compositor.

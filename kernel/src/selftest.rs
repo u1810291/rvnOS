@@ -1,5 +1,7 @@
 //! Boot self-tests (`selftest` on the command line). Output lines `TEST <name>: PASS|FAIL`.
 
+mod aspace;
+
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
@@ -118,6 +120,7 @@ pub fn run(fdt: &Fdt, info: Option<&BootInfo>, slow: bool) -> bool {
     idle_wakeup_test(&mut r);
     watchdog_tests(&mut r);
     user_tests(&mut r);
+    aspace::tests(&mut r);
     device_tests(&mut r);
     driver_lifecycle_tests(&mut r);
     pci_graph_test(&mut r);
@@ -854,13 +857,13 @@ fn map_shared_test(r: &mut Results) {
         let mapped = a.map_zeroed(MIDDLE, 1, attrs);
         let written = a.write(MIDDLE, &[MARK]);
         let page = a.translate(MIDDLE);
-        let refused = a.map_shared(USER_BASE, phys, PAGES, attrs);
+        let refused = a.map_shared(USER_BASE, phys, PAGES, attrs, None);
         let others = (0..PAGES as u64)
             .map(|i| USER_BASE + i * PAGE_SIZE)
             .filter(|&va| va != MIDDLE && a.translate(va).is_some())
             .count();
         let intact = a.translate(MIDDLE) == page && a.mapped_pages() == 1;
-        let elsewhere = a.map_shared(ELSEWHERE, phys, PAGES, attrs);
+        let elsewhere = a.map_shared(ELSEWHERE, phys, PAGES, attrs, None);
         let there = a.translate(ELSEWHERE) == Some((phys, attrs));
         (mapped, written, refused, others, intact, elsewhere, there)
     });

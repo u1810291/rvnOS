@@ -101,7 +101,16 @@ without a display), `fork-basic`, `fork-isolation`, `fork-kernel-writes`, `fork-
 `fork-storm`, `fork-tlb`, `fork-cross-page`, `kill-at-start`, `fs-unbind`. `spawn-storm` and
 `fork-storm` also start a program from the kernel while a user program holds every table entry it
 may. The rules of the process
-table are host tests in `crates/proctable`, with a fixed-seed model test. `scripts/test-qemu.sh` adds
+table are host tests in `crates/proctable`, with a fixed-seed model test.
+
+P3.1 adds the `fstest` rows `map-basic`, `map-errors`, `map-partial`, `map-fork`, `map-exec`, `map-faults`,
+`map-churn`, `map-oom`, `map-freed-at-wait` and `map-framebuffer` (`SKIP` without a display)
+(`kernel/src/fstest/map.rs`, `user/progs/src/bin/mapper.rs`), and the self-test rows `map-shared-release`,
+`aspace-cow-threads`, `aspace-map-threads` and `aspace-unmap-reuse` (`kernel/src/selftest/aspace.rs`): kernel
+threads on several CPUs run on one address space. The list of mapped ranges has host tests in
+`crates/mm/src/window.rs`, one against a model.
+
+`scripts/test-qemu.sh` adds
 `files and programs from disk` on three transports and, on Apple Silicon, under HVF; `init` from
 `/sbin/init`; the embedded `init` on a disk without it; a `root=` disk that is not ext2; and
 `ls`/`cat` typed into the shell. Without `mke2fs` the cases that need the image print `SKIP`. See

@@ -199,7 +199,7 @@ extern "C" fn kcore_exception_entry(kind: u64, frame: &mut TrapFrame) {
                 USER_FAULT_HANDLER.get(),
             ) {
                 (EC_SVC64, Some(syscall), _) => syscall(frame),
-                (_, _, Some(fault)) => match crate::user::resolve_write_fault(frame) {
+                (_, _, Some(fault)) => match crate::user::resolve_user_fault(frame) {
                     Resolved::Yes => {}
                     Resolved::NotOurs => fault(frame, UserFault::Exception),
                     Resolved::OutOfMemory => fault(frame, UserFault::OutOfMemory),

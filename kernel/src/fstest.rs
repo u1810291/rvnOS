@@ -5,6 +5,7 @@
 
 mod exec;
 mod fork;
+mod map;
 
 use alloc::format;
 use alloc::string::String;
@@ -72,6 +73,7 @@ pub fn run() -> bool {
     icache(&mut r, other);
     exec::rows(&mut r, other, third);
     fork::rows(&mut r, other, third);
+    map::rows(&mut r, other);
     unbind(&mut r, other); // last: the mount is dead afterwards
     kprintln!("fstest: {}/{} passed", r.passed, r.total);
     r.passed == r.total

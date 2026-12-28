@@ -116,11 +116,11 @@ before the sleep begins.
 Any failure up to there leaves the caller running unchanged. Then, with nothing left that can fail:
 
 1. The thread switches to the new address space (TTBR0, under masked interrupts).
-2. The old one is dropped: its TLB entries go before its frames and ASID are reused.
-3. A framebuffer the process owned is released. Only now, as the old mapping must be gone.
-4. The process and thread take the new program's name; FP/SIMD registers, FPSR, FPCR and
+2. The old one is dropped: its TLB entries go before its frames and ASID are reused. A framebuffer
+   mapped in it is released by that drop, after the mapping is gone (P3.1). Mapped ranges go with it.
+3. The process and thread take the new program's name; FP/SIMD registers, FPSR, FPCR and
    `TPIDR_EL0` are zeroed.
-5. The trap frame is replaced: entry, stack, argc, argv, all other registers zero.
+4. The trap frame is replaced: entry, stack, argc, argv, all other registers zero.
 
 Open files stay open with their offsets; the pid, parent and children stay the same.
 
@@ -154,7 +154,8 @@ Difference from the design above: none in behaviour.
   open files including their offsets. Its descriptor table is its own.
 - A mapped framebuffer is not inherited: shared mappings are not in the page list.
 
-A process still has one thread, so nothing else of the caller runs during `exec` or `fork`.
+A process still has one thread, so nothing else of the caller runs during `exec` or `fork`. Since P3.1
+both also hold the process's sleeping lock ([`threads-pipes-signals.md`](threads-pipes-signals.md)).
 
 As implemented (`crates/kcore/src/mm.rs`, `kernel/src/process.rs`):
 
@@ -169,9 +170,9 @@ As implemented (`crates/kcore/src/mm.rs`, `kernel/src/process.rs`):
   `FAR_EL1` an address in the page that faulted. That the architecture requires it is not
   verified, so a fault on a page already writable also resolves the next page if that one needs
   it; no test reaches this.
-- Removing the TLB invalidation between the invalid and the new entry of a copy shows in no test,
-  as the stale entry is read-only and the next write faults again. With several threads in one
-  address space (P3) another CPU could go on reading the old frame: it matters then.
+- Another CPU running on the same address space could go on reading the old frame if the TLB
+  invalidation between the invalid and the new entry of a copy were missing. The self-test row
+  `aspace-cow-threads` fails without it; no program test does, as a process has one thread.
 - `fork` takes the address space's lock for 16 pages at a time and serves IRQs in between. It
   invalidates the parent's ASID on all CPUs also when it fails; pages left read-only are made
   writable again by the fault path.
@@ -230,7 +231,8 @@ says why first. The `boot: started init ...` line says which one runs.
   `fork-basic`, `fork-isolation`, `fork-kernel-writes`, `fork-files`, `fork-exec-wait`,
   `fork-churn`, `fork-framebuffer` (skipped without a display), `fork-oom`, `fork-storm` and
   `fork-tlb`. A missing TLB invalidation between the invalid and the new entry of a copy shows in
-  no test: the stale entry is read-only, so the next write faults again and is resolved.
+  none of them: the stale entry is read-only, so the next write faults again and is resolved. The
+  self-test row `aspace-cow-threads` catches it (P3.1).
 - QEMU, limits: `spawn-heap` (large files from two CPUs; runs first), `spawn-large` (a 6 MiB
   program that checks its own contents, `user/progs/src/bin/large.rs`; one cut short and one with
   a bad relocation lose nothing), `fork-cross-page` (stores

@@ -189,7 +189,12 @@ routines use `LDTR`/`STTR`, which PAN does not affect.
     with IRQs masked, then the old one is dropped.
   - `fork` maps the parent's frames into the child, read-only in both where writable by
     intent, and invalidates the parent's ASID on all CPUs before the child can run.
-  - Teardown broadcasts `TLBI ASIDE1IS` before anything is reused.
+  - Teardown broadcasts `TLBI ASIDE1IS` before anything is reused. A shared mapping (the
+    framebuffer) carries a function that releases it, called after that.
+  - Page tables and the list of pages change under one lock, so several CPUs can run on one
+    address space. `map` and `unmap` give and take back pages in a window below the stack;
+    translations are invalidated before frames are freed
+    ([`threads-pipes-signals.md`](threads-pipes-signals.md)).
 - **Loader and process start** ([`processes-from-disk.md`](processes-from-disk.md)).
   - A program is an ELF held by the kernel (the embedded `init`) or a file read whole from the
     root filesystem. It is untrusted: `crates/elf` refuses unsafe layouts before anything is
@@ -203,6 +208,8 @@ routines use `LDTR`/`STTR`, which PAN does not affect.
     x0–x3, result in x0).
   - A write refused by the permissions of a page shared after `fork` gives the writer its own
     copy and retries, at EL0 and in `copy_to_user` at EL1 (`AddressSpace::resolve_write`).
+  - A translation fault on a page that is mapped by the time the lock is held (another CPU was
+    changing its entry) is tried again (`AddressSpace::resolve_translation`).
   - Every other synchronous EL0 exception kills only the faulting process, as does a write
     that needs a copy when there is no memory.
   - IRQs from EL0 preempt like any other. A pending kill is applied just before returning to
@@ -276,11 +283,12 @@ routines use `LDTR`/`STTR`, which PAN does not affect.
     stay, and it returns only on failure;
   - `wait(pid, status, flags)`: takes the status of a finished child and removes it
     ([`processes-from-disk.md`](processes-from-disk.md); the table is `crates/proctable`);
+  - `map(len)` and `unmap(addr, len)`: zeroed pages at an address the kernel chooses;
   - `read_input`: blocking, evdev-style events stamped in µs since kernel entry;
   - `display_info`;
   - `fb_map(va)`: maps the framebuffer read-write into the caller, which becomes the
-    compositor (exclusive: `EBUSY` for anyone else; released when the process ends or calls
-    `exec`);
+    compositor (exclusive: `EBUSY` for anyone else; released when the address space that maps it is
+    dropped, at the end of the process or at `exec`);
   - `fb_flush(rect)`: shows a rectangle the compositor has drawn;
   - `fill_rect`: kernel-side fill and flush, kept for processes that are not the compositor
     and refused with `EBUSY` while one exists.

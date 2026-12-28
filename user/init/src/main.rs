@@ -567,7 +567,7 @@ fn sys_sweep(pid: u64) -> i64 {
     // argument set, the special numbers (powers of two and their predecessors, the probe
     // number that must stay refused, the top of the range) with all of them.
     let small = [0, 1, u64::MAX, dots];
-    for nr in 21..=255u64 {
+    for nr in 23..=255u64 {
         for &a0 in &small {
             for &a1 in &small {
                 for &a2 in &small {
@@ -661,6 +661,29 @@ fn sys_sweep(pid: u64) -> i64 {
         if r <= 0 || !kept || !clean {
             s.failures += 1;
             println!("[pid {pid}] sys-sweep FAIL: fork -> {r}, kept {kept}, wait {child:?}");
+        }
+    }
+
+    // unmap: this process has mapped nothing, so no range is its own.
+    for &a0 in &args {
+        for &a1 in &args {
+            for &a2 in &args {
+                s.call(sys::UNMAP, [a0, a1, a2], |r| r == EINVAL);
+            }
+        }
+    }
+    // map: only a length from 1 to the limit of 32 MiB maps, and that is given back.
+    for &len in &args {
+        let (r, kept) = raw_call(sys::MAP, len, len, len);
+        let right = match len {
+            0 => r == EINVAL,
+            1..=0x200_0000 => r > 0 && sys::unmap(r as u64, len) == 0,
+            _ => r == sys::ENOMEM,
+        };
+        s.calls += 1;
+        if !kept || !right {
+            s.failures += 1;
+            println!("[pid {pid}] sys-sweep FAIL: map {len:#x} -> {r}, kept {kept}");
         }
     }
 

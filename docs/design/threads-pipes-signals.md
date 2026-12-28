@@ -56,8 +56,45 @@ The changes of the table above in `kcore::mm`, and two calls, as thread stacks a
 
 - `map(len)`: zeroed, private, writable, not executable pages. The kernel chooses the address and
   leaves an unmapped page on both sides. At most 32 MiB per process: records of the pages take kernel heap.
-- `unmap(addr, len)`: whole pages of such mappings. Translations go on all CPUs before the
-  frames are freed.
+- `unmap(addr, len)`: whole pages of such mappings, else `EINVAL` with nothing changed. Translations go on
+  all CPUs before the frames are freed.
+
+How:
+
+- **One lock for tables and list.** Every change of a page table happens under the lock of the page list.
+- **The list is always sorted** while the lock is free, so that a fault of another thread finds a page that is
+  there. Pages are prepared outside the lock and put in their place in batches of 16, together with their table
+  entries.
+- **Copy on write:** allocate, make the entry invalid, invalidate it on all CPUs, copy, new entry.
+- **Translation faults** of data accesses, from EL0 and in the kernel's user copies: if the page is in the list and its
+  entry is valid once the lock is held, the access is tried again. Otherwise it is a fault as today.
+- **`fork`** walks by address, not by index, so a list that changes in between cannot make it panic. That
+  nothing changes in between is the job of a sleeping lock per process, taken by `fork`, `exec`, `map`, `unmap` and
+  `fb_map`.
+- **Mapping window:** 256 MiB below the stack, kept free of images and of the framebuffer. A sorted list of ranges
+  (pure code in `crates/mm`, tested on the host) finds gaps. The window's size bounds the page tables, which are not
+  freed before the address space.
+- **Framebuffer:** the address space carries a release function for its shared mapping, called when it is dropped, after
+  its translations are gone. The thread that ends a process leaves the address space before the status is published, so
+  the display is free, and the memory too, when `wait` returns.
+
+Tested before threads exist for programs: kernel threads on several CPUs can run on one address space and use the
+user copies.
+
+Done (`crates/kcore/src/mm.rs`, `crates/mm/src/window.rs`, `kernel/src/process.rs`; system calls 21 `map` and
+22 `unmap`; tests in `kernel/src/selftest/aspace.rs` and `kernel/src/fstest/map.rs`). What differs or was found:
+
+- `fb_map` also refuses the unmapped page on each side of the window.
+- `map(0)` is `EINVAL`; over the limit, without a gap or without memory it is `ENOMEM`.
+- An address space takes at most 4 shared mappings.
+- The user copies are byte by byte, so another thread can see a word half written.
+- A translation fault is resolved by trying again only if `FAR_EL1` is in the page that faulted. For an access
+  that crosses into an unmapped page this was seen under TCG and HVF; that the architecture requires it is not
+  verified.
+- The release token of the framebuffer is the pid. P3.2 has to keep that right if an old address space can
+  outlive `exec`.
+- With the invalidation of `unmap` moved after the frames are freed, only `aspace-unmap-reuse` fails: the frame
+  allocator goes round all free memory before it gives a frame out again, so the row leaves next to none free.
 
 ## P3.2: threads
 
