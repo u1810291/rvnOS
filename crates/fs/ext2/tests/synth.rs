@@ -425,11 +425,11 @@ fn a_read_takes_a_bounded_number_of_requests() {
     // triple indirect ones, so that one data block more than the length fills is read, a part
     // of the last of them twice, and five indirect blocks. The kernel reads 4 KiB at a time.
     let triple = 12 + 256 + 256 * 256;
-    let blocks: Vec<(u64, bool)> = (triple - 40..triple + 40).map(|i| (i, false)).collect();
-    let file = File::new(1024, (triple + 40) * 1024, &blocks);
-    for (length, requests) in [(4096, 11), (64 * 1024, 71)] {
+    let blocks: Vec<(u64, bool)> = (triple - 300..triple + 300).map(|i| (i, false)).collect();
+    let file = File::new(1024, (triple + 300) * 1024, &blocks);
+    for (length, requests) in [(4096, 11), (64 * 1024, 71), (256 * 1024, 263)] {
         let mut most = 0;
-        for start in triple - 70..triple {
+        for start in triple - 270..triple {
             for inside in [0, 1, 511, 512, 1023] {
                 let offset = start * 1024 + inside;
                 let (_, reads) = file.disk.count(1000, || file.check(offset, length));

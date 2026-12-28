@@ -83,7 +83,7 @@ Checks, each with a test on a damaged image:
 - The mount remembers where the inode table of each group is, for the first 1024 groups
   (`TABLES_MAX`, 4 KiB), once the number has passed the checks. Mounting does not read them.
 - Whole sectors are read straight into the caller's buffer, and blocks that follow each other on
-  the disk go into one request of at most 64 KiB.
+  the disk go into one request of at most 256 KiB.
 - `read_dir` walks its first block from the start, so any cookie is safe. One read of a block
   serves all its entries in the call; the next call reads the block its cookie is in again.
 
@@ -99,8 +99,9 @@ The most requests of one call, with 1 KiB blocks, which give the largest numbers
 | loading an inode (also `root()`) | 1, and 1 more the first time in its block group | measured in `tests/read.rs` |
 | `read_at` of 4 KiB by a new reader | 11: 6 of data, 5 indirect blocks | measured in `tests/synth.rs` |
 | `read_at` of 64 KiB by a new reader | 71: 66 of data, 5 indirect blocks | measured in `tests/synth.rs` |
-| `read` system call of 64 KiB in one piece | 71 | the row above |
-| the same in 4 KiB pieces, when the heap is short | 101 if the reader keeps its pointer blocks, else 176 | computed |
+| `read_at` of 256 KiB by a new reader | 263: 258 of data, 5 indirect blocks | measured in `tests/synth.rs` |
+| `read` system call of 64 or 256 KiB in one piece | 71 or 263 | the rows above |
+| `read` of 64 KiB in 4 KiB pieces, when the heap is short | 101 if the reader keeps its pointer blocks, else 176 | computed |
 | `lookup` of a missing name, `read_dir` | 1029: 1024 blocks of the directory, 5 indirect blocks | measured in `tests/synth.rs` |
 | `lookup` of a name that is there | 1030, and 1 more the first time in the group: the above and its inode | computed |
 | `walk` | 131841, and 1 more for each group met the first time (at most 129): the root and 128 lookups of 1030 | computed; the 128 is tested in `crates/vfs` |
@@ -150,7 +151,7 @@ Usual work, also with 1 KiB blocks and measured in the same tests:
 | Number | Call | Result |
 |---|---|---|
 | 11 | `open(path, len, flags)` | descriptor; flags must be 0 (read-only) or `EROFS` |
-| 12 | `read(fd, buf, len)` | bytes, at most 64 KiB per call; 0 at the end; `EISDIR` on a directory |
+| 12 | `read(fd, buf, len)` | bytes, at most 256 KiB per call; 0 at the end; `EISDIR` on a directory |
 | 13 | `close(fd)` | 0 or `EBADF` |
 | 14 | `lseek(fd, offset, whence)` | new offset; before the start is `EINVAL` |
 | 15 | `fstat(fd, buf)` | fixed 32-byte little-endian record |
@@ -159,7 +160,8 @@ Usual work, also with 1 KiB blocks and measured in the same tests:
 - A descriptor number above `u32::MAX` is `EBADF`, never cut short. 0 to 2 are `EBADF` for these
   calls.
 - `open`: a length of 0 is `ENOENT`, over 4096 `ENAMETOOLONG`, both before the path is read.
-- `read` and `getdents` take at most 64 KiB; `getdents` fills at most 4 KiB per call, so it may
+- `read` and `getdents` take at most 256 KiB. `read` uses a kernel buffer of at most what is left of the
+  file, and a smaller one when the heap is short (`memory::piece_buffer`). `getdents` fills at most 4 KiB per call, so it may
   return fewer entries than would fit.
 - `fstat` record: u64 inode, u64 size, u32 mode, u32 links, u64 reserved (0).
 - Directory records have the `linux_dirent64` layout of the Linux man-page `getdents64(2)`: u64

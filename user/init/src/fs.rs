@@ -223,6 +223,51 @@ fn large_reads(fd: u64) -> i64 {
     expect!(101, sys::unmap(pages, 2 * STEP), 0);
     expect!(102, sys::unmap(pages + 3 * STEP, STEP), 0);
     expect!(103, sys::lseek(fd, 200, sys::SEEK_SET), 200);
+    largest_reads(fd)
+}
+
+/// Reads of as much as one call gives: up to the end of a smaller file, and from the middle of a
+/// large one the same bytes as in small steps. The offset of `fd` is 200 before and after.
+fn largest_reads(fd: u64) -> i64 {
+    const MOST: u64 = 256 * 1024;
+    const STEP: u64 = 4096;
+    let (Ok(whole), Ok(steps)) = (Mapping::new(MOST + STEP), Mapping::new(MOST)) else {
+        return 104;
+    };
+    let left = PATTERN_LEN as i64 - 200;
+    expect!(105, sys::read_raw(fd, whole.address(), MOST), left);
+    expect!(106, sys::read_raw(fd, whole.address(), MOST), 0);
+    let right =
+        (0..left as usize / 8).all(|i| is_pattern(&whole.get(i).to_le_bytes(), 200 + 8 * i));
+    expect!(107, right, true);
+    expect!(108, sys::lseek(fd, 200, sys::SEEK_SET), 200);
+
+    let large = sys::open("/bin/large");
+    expect!(109, large > 0, true);
+    let large = large as u64;
+    // Not at a block, so the parts of blocks at both ends are read as well.
+    let from = (1 << 20) + 100;
+    expect!(110, sys::lseek(large, from, sys::SEEK_SET), from);
+    expect!(
+        111,
+        sys::read_raw(large, whole.address(), MOST + STEP),
+        MOST as i64
+    );
+    expect!(112, sys::lseek(large, from, sys::SEEK_SET), from);
+    for at in (0..MOST).step_by(STEP as usize) {
+        expect!(
+            113,
+            sys::read_raw(large, steps.address() + at, STEP),
+            STEP as i64
+        );
+    }
+    expect!(
+        114,
+        (0..steps.words()).all(|i| whole.get(i) == steps.get(i)),
+        true
+    );
+    expect!(115, sys::close(large), 0);
+    expect!(116, whole.unmap() | steps.unmap(), 0);
     0
 }
 

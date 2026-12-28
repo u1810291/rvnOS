@@ -190,6 +190,39 @@ boots each in turn, medians in ns per call. Both addresses are multiples of 8.
 The same loops as a program on the Mac: unaligned addresses cost the same at 4 KiB, and copies of 1 to 7 bytes take about
 0.5 ns longer than before. The effect on whole programs was not measured.
 
+### Reading 1 MiB, 2026-12-28
+
+**Cause.** A request cost about the same whatever its size, and this kernel sent 16 of 64 KiB one after another where Linux
+sends one. Time for 1 MiB by the size of a request, HVF, one CPU, 3 boots of each system in turn, medians of 9 (temporary code
+in both; `O_DIRECT` and `mitigations=off` on Linux; the number of requests is from its `/sys/block/vda/stat`):
+
+| Request | Ours | of it waiting | copying | Linux | requests on Linux |
+|---:|---:|---:|---:|---:|---:|
+| 64 KiB | 921 us | 793 | 70 | 3,432 us | 16 |
+| 128 KiB | 539 us | 438 | 69 | 1,738 us | 8 |
+| 256 KiB | 336 us | 252 | 68 | 922 us | 4 |
+| 512 KiB | 244 us | 167 | 69 | 513 us | 2 |
+| 1 MiB | 198 us | 125 | 68 | 301 us | 1 |
+
+Waiting for the interrupt by spinning instead of sleeping was not faster. This table reads data that the host has read
+before; the benchmark `blk_read_1m` reads it for the first time, so its numbers are higher.
+
+**Change.** A request, a read of the file system and one `read` call now carry up to 256 KiB instead of 64. The buffer of
+each disk grows by 192 KiB; 1 MiB would have cost 960 KiB for less further gain. HVF, one CPU, before and after in turn:
+
+| What | Boots | Before | After |
+|---|---:|---:|---:|
+| `blk_read_1m` | 12 | 1,132 us | 576 us |
+| `blk_read_4k` | 12 | 165.5 us | 166.7 us |
+| `blk_write_4k` | 12 | 59.1 us | 61.6 us |
+| a program reads 6.2 MiB, asking for 256 KiB at a time | 5 | 9.7 ms | 6.1 ms |
+| the same, 64 KiB at a time | 5 | 9.9 ms | 9.8 ms |
+| the same, 4 KiB at a time | 5 | 94.3 ms | 93.8 ms |
+
+Linux took 481 to 536 us for `blk_read_1m` in the 3 boots above, against 509 to 584 us here now: about equal. They were
+not run in turn with the final version. The 4 KiB write is about 4% slower; the cause is not known. Nothing was measured on a
+phone.
+
 ## Sleep sweep (TMR-001)
 
 Why: the v1 benchmark `sleep_10ms` reported 19.7 ms for a 10 ms sleep (ratio 1.87 against
@@ -364,8 +397,8 @@ divided by Linux's. "Overlap" means that the ranges of the samples overlap: no e
 - **A faulting process costs 422 us on HVF because the kernel prints a line about it.** Without that
   line the same benchmark took 62 to 66 us (5 boots, a build made only for this test): the rest is 72
   characters on the emulated serial port. Linux prints nothing.
-- **Reading 1 MiB at once is slower than on Linux.** This is the one real gap left in the table. Its
-  cause is not measured.
+- **Reading 1 MiB at once is slower than on Linux.** This is the one real gap left in the table. Closed
+  since: see "Reading 1 MiB".
 - Linux as shipped (not in the table) differs little on HVF and is much slower under TCG, for the
   reason given in "Linux twice, and why".
 - What the older sections say about different work on the two systems still holds.

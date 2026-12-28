@@ -22,7 +22,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use kcore::sync::IrqCell;
 pub use virtio_blk::SECTOR_SIZE;
-use virtio_blk::{Kind, MAX_SECTORS, VirtioBlk};
+use virtio_blk::{Kind, VirtioBlk};
 
 use crate::devices::{Driver, LifecycleError};
 use crate::dma::{self, Buffer};
@@ -280,9 +280,10 @@ impl Disk {
             return Err(BlockError::NotWholeSectors);
         }
         let mut disk = self.driver.lock().ok_or(BlockError::NotBound)?;
-        for (i, chunk) in buf.chunks_mut(MAX_SECTORS * SECTOR_SIZE).enumerate() {
+        let most = disk.max_sectors();
+        for (i, chunk) in buf.chunks_mut(most * SECTOR_SIZE).enumerate() {
             self.waiter.arm();
-            let at = sector + (i * MAX_SECTORS) as u64;
+            let at = sector + (i * most) as u64;
             disk.start_read(at, chunk.len() / SECTOR_SIZE)?;
             self.finish(&mut disk)?;
             disk.read_data(chunk)?;
@@ -315,9 +316,10 @@ impl Disk {
             return Err(BlockError::NotWholeSectors);
         }
         let mut disk = self.driver.lock().ok_or(BlockError::NotBound)?;
-        for (i, chunk) in data.chunks(MAX_SECTORS * SECTOR_SIZE).enumerate() {
+        let most = disk.max_sectors();
+        for (i, chunk) in data.chunks(most * SECTOR_SIZE).enumerate() {
             self.waiter.arm();
-            let at = sector + (i * MAX_SECTORS) as u64;
+            let at = sector + (i * most) as u64;
             disk.start_write(at, chunk)?;
             self.finish(&mut disk)?;
         }

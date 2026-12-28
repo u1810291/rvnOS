@@ -12,7 +12,7 @@ use crate::memory;
 use crate::process::{self, sys};
 
 /// Most bytes of one `read` or `getdents` call.
-const CALL_MAX: u64 = 64 * 1024;
+const CALL_MAX: u64 = 256 * 1024;
 /// Size of the kernel buffer the bytes pass through.
 const CHUNK: usize = 4096;
 
@@ -84,7 +84,12 @@ fn try_read(fd: u64, buf: u64, len: u64) -> Result<i64, i64> {
     if len == 0 {
         return Ok(0);
     }
-    let len = len.min(CALL_MAX) as usize;
+    // Held for the whole call, so two readers never get the same bytes.
+    let mut open = file.lock().map_err(errno)?;
+    // No more than the file has left, so that a small one does not cost a large buffer. At its end
+    // and for a directory, `peek` below has the answer.
+    let left = open.metadata().size.saturating_sub(open.offset());
+    let len = len.min(CALL_MAX).min(left.max(1)) as usize;
     // A larger piece needs fewer disk requests; the small one always does.
     let mut piece = match memory::piece_buffer(len) {
         Some(mut piece) => {
@@ -93,8 +98,6 @@ fn try_read(fd: u64, buf: u64, len: u64) -> Result<i64, i64> {
         }
         None => buffer(len.min(CHUNK))?,
     };
-    // Held for the whole call, so two readers never get the same bytes.
-    let mut open = file.lock().map_err(errno)?;
     let mut most = piece.len();
     let mut done = 0;
     // An error after some bytes were delivered is left for the next call to report.

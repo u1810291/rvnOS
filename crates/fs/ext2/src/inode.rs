@@ -13,8 +13,8 @@ use crate::{Volume, buffer, le16, le32};
 /// Spec, "i_block": 12 direct blocks, then single, double and triple indirect.
 const DIRECT: u64 = 12;
 const POINTERS: usize = 15;
-/// The most bytes of one disk request.
-const REQUEST_MAX: usize = 64 * 1024;
+/// The most bytes of one disk request, as many as the disk driver takes at once.
+const REQUEST_MAX: usize = 256 * 1024;
 /// The most bytes of a directory. A lookup reads the whole of it, and a damaged one may hold
 /// nothing anywhere, so this bounds the work of the call.
 const DIRECTORY_MAX: u64 = 1 << 20;

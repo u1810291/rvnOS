@@ -23,8 +23,11 @@ use virtio::{Buffer, Transport, Virtqueue};
 
 pub const DEVICE_ID: u32 = 2;
 pub const SECTOR_SIZE: usize = 512;
-/// Largest transfer one request carries (size of the bounce buffer).
-pub const MAX_SECTORS: usize = 128;
+/// Most sectors one request carries (256 KiB): the size of the bounce buffer. A request costs about
+/// the same whatever its size (docs/testing/benchmarks.md, "Reading 1 MiB").
+pub const MAX_SECTORS: usize = 512;
+/// The size taken when memory has no contiguous run for [`MAX_SECTORS`].
+pub const FALLBACK_SECTORS: usize = 128;
 
 const F_RO: u64 = 1 << 5;
 const F_FLUSH: u64 = 1 << 9;
@@ -52,7 +55,7 @@ pub enum Error {
     NotABlockDevice(u32),
     /// Sector range beyond the end of the disk.
     OutOfRange,
-    /// Zero sectors, more than [`MAX_SECTORS`], or a length that is not whole sectors.
+    /// Zero sectors, more than [`VirtioBlk::max_sectors`], or a length that is not whole sectors.
     BadLength,
     ReadOnly,
     /// The device does not support flushing.
@@ -119,6 +122,8 @@ pub struct VirtioBlk<T: Transport, M: DmaMemory> {
     buf: M,
     /// A caller's buffer lent to the device by [`Self::start_read_into`].
     target: Option<M>,
+    /// Sectors `buf` has room for.
+    max_sectors: usize,
     capacity: u64,
     read_only: bool,
     can_flush: bool,
@@ -137,8 +142,9 @@ impl<T: Transport, M: DmaMemory> VirtioBlk<T, M> {
         let features = transport.negotiate(F_RO | F_FLUSH)?;
         let size = transport.queue_size(0, QUEUE_SIZE)?;
         let queue = Virtqueue::new(alloc, size)?;
-        let buf = alloc
-            .alloc(DATA + MAX_SECTORS * SECTOR_SIZE)
+        let (buf, max_sectors) = [MAX_SECTORS, FALLBACK_SECTORS]
+            .into_iter()
+            .find_map(|n| Some((alloc.alloc(DATA + n * SECTOR_SIZE)?, n)))
             .ok_or(virtio::Error::OutOfMemory)?;
         // From here an error drops `blk`, which resets the device before freeing the queue.
         let mut blk = Self {
@@ -146,6 +152,7 @@ impl<T: Transport, M: DmaMemory> VirtioBlk<T, M> {
             queue,
             buf,
             target: None,
+            max_sectors,
             capacity: 0,
             read_only: features & F_RO != 0,
             can_flush: features & F_FLUSH != 0,
@@ -174,6 +181,11 @@ impl<T: Transport, M: DmaMemory> VirtioBlk<T, M> {
         self.capacity
     }
 
+    /// Most sectors of one request.
+    pub fn max_sectors(&self) -> usize {
+        self.max_sectors
+    }
+
     pub fn read_only(&self) -> bool {
         self.read_only
     }
@@ -193,7 +205,7 @@ impl<T: Transport, M: DmaMemory> VirtioBlk<T, M> {
         if self.inflight.is_some() {
             return Err(Error::Busy);
         }
-        if sectors == 0 || sectors > MAX_SECTORS {
+        if sectors == 0 || sectors > self.max_sectors {
             return Err(Error::BadLength);
         }
         let end = sector
@@ -253,7 +265,7 @@ impl<T: Transport, M: DmaMemory> VirtioBlk<T, M> {
         self.submit(Kind::Read, sector, sectors, None)
     }
 
-    /// Starts reading into `target` (whole sectors, at most [`MAX_SECTORS`]) directly, with
+    /// Starts reading into `target` (whole sectors, at most [`Self::max_sectors`]) directly, with
     /// no bounce copy. The driver keeps `target` until [`Self::poll`] reports the result;
     /// [`Self::take_target`] then returns it. On refusal it is handed straight back.
     pub fn start_read_into(&mut self, sector: u64, target: M) -> Result<(), (Error, M)> {
@@ -463,6 +475,37 @@ mod tests {
         assert_eq!(blk.start_write(0, &[0; 100]), Err(Error::BadLength));
         assert_eq!(blk.start_flush(), Err(Error::NoFlush), "FLUSH not offered");
         assert_eq!(dev.notifies(), notifies);
+    }
+
+    /// Memory without a contiguous run of more than so many bytes.
+    struct Fragmented<'a>(&'a mmio::mock::MockRam, usize);
+
+    impl DmaAllocator for Fragmented<'_> {
+        type Memory = mmio::mock::MockDma;
+
+        fn alloc(&self, size: usize) -> Option<Self::Memory> {
+            (size <= self.1).then(|| self.0.alloc(size))?
+        }
+    }
+
+    #[test]
+    fn a_smaller_buffer_does_when_memory_is_fragmented() {
+        let (dev, _) = disk(0);
+        let limit = DATA + (MAX_SECTORS - 1) * SECTOR_SIZE;
+        let mut blk = VirtioBlk::new(dev.transport(), &Fragmented(&dev.ram, limit)).unwrap();
+        assert_eq!(blk.max_sectors(), FALLBACK_SECTORS);
+        assert_eq!(
+            blk.start_read(0, FALLBACK_SECTORS + 1),
+            Err(Error::BadLength)
+        );
+        blk.start_read(1, 1).unwrap();
+        assert_eq!(wait(&mut blk), Ok(Kind::Read));
+        let limit = DATA + (FALLBACK_SECTORS - 1) * SECTOR_SIZE;
+        let none = VirtioBlk::new(dev.transport(), &Fragmented(&dev.ram, limit));
+        assert_eq!(
+            none.err(),
+            Some(Error::Transport(virtio::Error::OutOfMemory))
+        );
     }
 
     #[test]

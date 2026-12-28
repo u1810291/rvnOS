@@ -307,6 +307,8 @@ Symbols: E entries in a directory, e entries per block, T threads (≤ 512), P m
 
 ### F9 to F12, shorter form
 
+**Update, 2026-12-28.** F11 is fixed with F4. For F12, requests now carry up to 256 KiB, which halves the time to read 1 MiB; there is still one in flight. Results in [`benchmarks.md`](../testing/benchmarks.md), "Reading 1 MiB". The table below describes the state before.
+
 | Item | F9 barriers and memory loops | F10 relocations | F11 release | F12 block queue depth |
 |---|---|---|---|---|
 | **Source** | `mm.rs:869-875`, `:1145-1147`; `:213-221`; compiler-provided functions | `process.rs:482-485` | `bitmap.rs:66-74` | virtio-blk (queue 16, 64 KiB per request) |
