@@ -3,7 +3,52 @@
 What is done, what is left and how to continue. **Start here when picking the work up again**, and update this file
 whenever a step ends. Details are in the linked documents.
 
-**Last updated:** 2026-12-28. **Development is frozen** at the owner's request, after step P3.3. No work is running.
+**Last updated:** 2026-12-28. **Now:** faster folder listing and file reads (next section). P3 stays frozen after step P3.3,
+at the owner's request.
+
+## Now: faster folder listing and file reads
+
+Branch `perf/ext2-read-requests`, started from `feat/p3-threads`. It fixes findings F1 and F2 of the
+[performance audit](../research/algorithm-and-performance-audit.md): the kernel asks the disk for the same blocks again
+and again.
+
+| # | Step | State |
+|---|---|---|
+| 1 | Design | Done |
+| 2 | List all entries of a folder block with one disk request | Done |
+| 3 | Keep the block tables of an open file between reads | Done |
+| 4 | Remember where each inode table is, so opening a path asks less | Done |
+| 5 | Read up to 64 KiB at a time when a program asks for that much | Done |
+| 6 | Tests that count disk requests, and tests of the error cases | Done |
+| 7 | Review, QEMU tests, measurements before and after | Done |
+| 8 | Commit | Done |
+| 9 | Push, after the owner's approval | **Waiting for the owner** |
+
+**Results.** Old is `2b31d8d`. Both versions gave the same bytes in every case. The disk has 1 KiB blocks. Times are
+medians of 10 boots with one CPU on the Mac's own cores (HVF), alternating old and new; the ranges never overlap.
+
+| Operation | Requests, old | Requests, new | Time, old | Time, new | Faster |
+|---|---|---|---|---|---|
+| List 12 entries | 12 | 1 | 0.78 ms | 0.07 ms | 11 times |
+| List 102 entries | 102 | 2 | 6.5 ms | 0.13 ms | 49 times |
+| List 1,002 entries | 1,245 | 24 | 78.7 ms | 1.6 ms | 50 times |
+| Read 6 MiB, 4 KiB at a time | 4,538 | 1,561 | 292 ms | 106 ms | 2.8 times |
+| Read 6 MiB, 64 KiB at a time | 4,538 | 145 | 287 ms | 14.4 ms | 20 times |
+| Open `/a/b/c/d/leaf` | 17 | 11 (12 the first time) | 1.07 ms | 0.70 ms | 1.5 times |
+
+Under QEMU's emulator (TCG, 5 boots each) the same work was 1.5 to 44 times faster. Nothing was measured on the Pixel.
+
+**Checks:** 397 host tests, format and lint; the 88 disk and program checks on virtio-mmio with one CPU, on PCI behind the
+SMMU and on HVF with four CPUs; `ls` and `cat` in the shell. The full `scripts/test-qemu.sh` was not run.
+
+**Decisions**
+
+- File data and folder contents are never kept between calls, so a removed disk still gives an error at once. Only the
+  tables that say where the blocks are stay in memory.
+- At most 16 open files keep such tables (at most 192 KiB of the heap). The others work as before, only slower.
+- No general disk cache yet: measure first.
+
+**Still open from the audit:** the two benchmark faults (D1, D2), the slower context switch (F3), then F4 and F5.
 
 ## Where we are
 
@@ -117,6 +162,8 @@ D3.1, reading the device tree and bindings, needs no phone.
 ## Known limits and debts
 
 - Files are read-only. There is no disk cache.
+- The check `thread-kill` failed once on the old kernel (`2b31d8d`, HVF, four CPUs: "threads 7 -> 6"), so it is not always
+  reliable. The cause is not known.
 - Threads stay on the CPU they start on. `exec` beside busy threads can take seconds with one CPU.
 - What a sleeping lock does when its queue is refused memory is not tested.
 - That one load or store of `LDTR`/`STTR` is seen whole, and that `FAR_EL1` names the faulting page of an access across two

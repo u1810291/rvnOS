@@ -8,17 +8,33 @@ use common::*;
 use ext2::{Ext2, MountError};
 use vfs::{Error, FileSystem, Inode, Kind, OpenFile, Whence};
 
-/// Reads `length` bytes at `offset` in calls of at most `step`, against `expected(position)`.
-fn check(file: &dyn Inode, offset: u64, length: usize, step: usize, expected: fn(u64) -> u8) {
+/// Reads `length` bytes at `offset` in calls of at most `step`, against `expected(position)`:
+/// with a fresh reader for each call, and with one for all.
+fn check(file: &Arc<dyn Inode>, offset: u64, length: usize, step: usize, expected: fn(u64) -> u8) {
+    let mut reader = file.clone().reader();
+    check_by(file, offset, length, step, expected, |at, buf| {
+        read_at(file, at, buf)
+    });
+    check_by(file, offset, length, step, expected, |at, buf| {
+        reader.read_at(at, buf)
+    });
+}
+
+fn check_by(
+    file: &Arc<dyn Inode>,
+    offset: u64,
+    length: usize,
+    step: usize,
+    expected: fn(u64) -> u8,
+    mut read: impl FnMut(u64, &mut [u8]) -> Result<usize, Error>,
+) {
     let size = file.metadata().size;
     let want = size.saturating_sub(offset).min(length as u64) as usize;
     let mut got = vec![0xAA; length];
     let mut done = 0;
     while done < length {
         let end = (done + step).min(length);
-        let n = file
-            .read_at(offset + done as u64, &mut got[done..end])
-            .unwrap();
+        let n = read(offset + done as u64, &mut got[done..end]).unwrap();
         if n == 0 {
             break;
         }
@@ -40,8 +56,8 @@ fn every_byte_of_the_small_files() {
     for (name, _) in IMAGES {
         let fs = mount(name);
         let hello = find(&fs, "/hello.txt").unwrap();
-        check(&*hello, 0, 100, 100, |i| HELLO[i as usize]);
-        check(&*hello, 3, 5, 2, |i| HELLO[i as usize]);
+        check(&hello, 0, 100, 100, |i| HELLO[i as usize]);
+        check(&hello, 3, 5, 2, |i| HELLO[i as usize]);
         assert_eq!(hello.metadata().size, HELLO.len() as u64);
         assert_eq!(hello.metadata().kind, Kind::File);
         assert_eq!(hello.metadata().mode, 0o100644);
@@ -49,10 +65,10 @@ fn every_byte_of_the_small_files() {
 
         let empty = find(&fs, "/empty").unwrap();
         assert_eq!(empty.metadata().size, 0);
-        assert_eq!(empty.read_at(0, &mut [0; 8]), Ok(0));
+        assert_eq!(read_at(&empty, 0, &mut [0; 8]), Ok(0));
 
         let deep = find(&fs, "/nested/a/b/deep.txt").unwrap();
-        check(&*deep, 0, 16, 16, |i| b"deep\n"[i as usize]);
+        check(&deep, 0, 16, 16, |i| b"deep\n"[i as usize]);
     }
 }
 
@@ -64,7 +80,7 @@ fn the_pattern_file_at_odd_offsets_and_sizes() {
         let file = find(&fs, "/pattern.bin").unwrap();
         assert_eq!(file.metadata().size, PATTERN_LEN as u64);
         for step in [1 << 20, 70_000, 4096, 1023, 513, 512, 7] {
-            check(&*file, 0, PATTERN_LEN + 10, step, expected);
+            check(&file, 0, PATTERN_LEN + 10, step, expected);
         }
         let edges = [
             0,
@@ -84,7 +100,7 @@ fn the_pattern_file_at_odd_offsets_and_sizes() {
         ];
         for offset in edges {
             for length in [0, 1, 3, 512, 1000, 1025, 5000, 66_000] {
-                check(&*file, offset, length, length.max(1), expected);
+                check(&file, offset, length, length.max(1), expected);
             }
         }
     }
@@ -101,7 +117,7 @@ fn the_sparse_file_reads_holes_as_zeros() {
         let mut want = vec![0; got.len()];
         let mut at = 0;
         while at < SPARSE_LEN {
-            let n = read_full(&*file, at, &mut got).unwrap();
+            let n = read_full(&file, at, &mut got).unwrap();
             assert_eq!(n as u64, (SPARSE_LEN - at).min(got.len() as u64));
             want.fill(0);
             for start in SPARSE_AT {
@@ -129,7 +145,7 @@ fn the_sparse_file_reads_holes_as_zeros() {
             for before in [0, 1, 513, 2000] {
                 let offset = edge.saturating_sub(before);
                 for length in [1, 1023, 4097] {
-                    check(&*file, offset, length, length, sparse);
+                    check(&file, offset, length, length, sparse);
                 }
             }
         }
@@ -143,21 +159,21 @@ fn directories_list_completely_and_in_cookie_order() {
         let typed = name != "ext2-rev0.img";
         let names = |path: &str| {
             let dir = find(&fs, path).unwrap();
-            let entries = list(&*dir).unwrap();
+            let entries = list(&dir).unwrap();
             assert_eq!(entries[0].name, b".");
             assert_eq!(entries[1].name, b"..");
             assert_eq!(entries[0].inode, dir.metadata().inode);
             // Each cookie gives its entry again, and so does one inside the previous entry.
             let mut cookie = 0;
             for entry in &entries {
-                assert_eq!(dir.read_dir(cookie).unwrap().as_ref(), Some(entry));
+                assert_eq!(read_dir(&dir, cookie).unwrap().as_ref(), Some(entry));
                 if cookie > 0 {
-                    assert_eq!(dir.read_dir(cookie - 1).unwrap().as_ref(), Some(entry));
+                    assert_eq!(read_dir(&dir, cookie - 1).unwrap().as_ref(), Some(entry));
                 }
                 cookie = entry.next;
             }
-            assert_eq!(dir.read_dir(cookie), Ok(None));
-            assert_eq!(dir.read_dir(u64::MAX), Ok(None));
+            assert_eq!(read_dir(&dir, cookie), Ok(None));
+            assert_eq!(read_dir(&dir, u64::MAX), Ok(None));
             for entry in &entries {
                 let inode = dir.lookup(&entry.name).unwrap();
                 assert_eq!(inode.metadata().inode, entry.inode);
@@ -221,14 +237,14 @@ fn symlinks_and_wrong_kinds_are_refused() {
         assert_eq!(find(&fs, "/link").err(), Some(Error::Unsupported));
         let link = root(&fs).lookup(b"link").unwrap();
         assert_eq!(link.metadata().kind, Kind::Symlink);
-        assert_eq!(link.read_at(0, &mut [0; 8]), Err(Error::Unsupported));
-        assert_eq!(link.read_dir(0), Err(Error::NotDirectory));
+        assert_eq!(read_at(&link, 0, &mut [0; 8]), Err(Error::Unsupported));
+        assert_eq!(read_dir(&link, 0), Err(Error::NotDirectory));
         assert_eq!(OpenFile::open(link).err(), Some(Error::Unsupported));
         let dir = find(&fs, "/dir").unwrap();
-        assert_eq!(dir.read_at(0, &mut [0; 8]), Err(Error::IsDirectory));
+        assert_eq!(read_at(&dir, 0, &mut [0; 8]), Err(Error::IsDirectory));
         let hello = find(&fs, "/hello.txt").unwrap();
         assert_eq!(hello.lookup(b"x").err(), Some(Error::NotDirectory));
-        assert_eq!(hello.read_dir(0), Err(Error::NotDirectory));
+        assert_eq!(read_dir(&hello, 0), Err(Error::NotDirectory));
         assert_eq!(dir.lookup(b"").err(), Some(Error::NotFound));
     }
 }
@@ -251,7 +267,7 @@ fn a_sequential_read_joins_blocks_and_keeps_pointer_blocks() {
     let file = find(&fs, "/pattern.bin").unwrap();
     let before = disk.reads();
     let mut buf = vec![0; PATTERN_LEN];
-    assert_eq!(file.read_at(0, &mut buf), Ok(PATTERN_LEN));
+    assert_eq!(read_at(&file, 0, &mut buf), Ok(PATTERN_LEN));
     // 98 blocks: two runs split by the indirect block, its own read, the partial last block,
     // and the request cap.
     let reads = disk.reads() - before;
@@ -265,7 +281,7 @@ fn readers_share_one_mount() {
     std::thread::scope(|scope| {
         for t in 0..4 {
             let file = &file;
-            scope.spawn(move || check(&**file, t * 1000, 50_000, 333, |i| pattern(i as usize)));
+            scope.spawn(move || check(file, t * 1000, 50_000, 333, |i| pattern(i as usize)));
         }
     });
 }
@@ -304,7 +320,7 @@ fn a_failing_disk_is_an_io_error() {
     let file = find(&fs, "/pattern.bin").unwrap();
     disk.fail_from
         .store(disk.reads(), std::sync::atomic::Ordering::Relaxed);
-    assert_eq!(file.read_at(0, &mut [0; 8]), Err(Error::Io));
+    assert_eq!(read_at(&file, 0, &mut [0; 8]), Err(Error::Io));
     assert_eq!(fs.root().err(), Some(Error::Io));
 }
 
@@ -348,10 +364,10 @@ fn an_error_after_some_bytes_returns_those_bytes() {
         let file = pattern_file(&disk);
         disk.fail_from.store(disk.reads() + fails_from, Relaxed);
         let mut buf = vec![0; 20_000];
-        let n = file.read_at(offset, &mut buf).unwrap();
+        let n = read_at(&file, offset, &mut buf).unwrap();
         assert_eq!(n, got, "offset {offset}");
         assert!((0..n).all(|i| buf[i] == pattern(offset as usize + i)));
-        assert_eq!(file.read_at(offset + n as u64, &mut buf), Err(Error::Io));
+        assert_eq!(read_at(&file, offset + n as u64, &mut buf), Err(Error::Io));
     }
 }
 
@@ -363,6 +379,73 @@ fn a_failed_look_ahead_loses_nothing() {
     // Only the look ahead into the indirect block fails; the next step reads it again.
     disk.fail_only.store(disk.reads(), Relaxed);
     let mut buf = vec![0; 20_000];
-    assert_eq!(file.read_at(0, &mut buf), Ok(20_000));
+    assert_eq!(read_at(&file, 0, &mut buf), Ok(20_000));
     assert!((0..buf.len()).all(|i| buf[i] == pattern(i)));
+}
+
+#[test]
+fn a_path_walk_reads_each_group_descriptor_once() {
+    let disk = TestDisk::new(Arc::new(image("ext2-1k-groups.img")), None);
+    let (fs, requests) = disk.count(|| Ext2::mount(disk.clone()).unwrap());
+    assert_eq!(requests, 1);
+    let path = "/nested/a/b/deep.txt";
+    // The root and four names: an inode each, and a directory block for each name. The first
+    // time also the descriptors of the two groups they are in.
+    for want in [9 + 2, 9] {
+        let (found, requests) = disk.count(|| find(&fs, path).map(|_| ()));
+        assert_eq!((found, requests), (Ok(()), want));
+    }
+}
+
+#[test]
+fn a_bad_group_descriptor_is_not_remembered() {
+    use std::sync::atomic::Ordering::Relaxed;
+    // The high byte of the first group's inode table, in the block after the superblock's.
+    let damage = Some((2 * 1024 + 8 + 3, 0xFF));
+    let disk = TestDisk::new(Arc::new(image("ext2-1k.img")), damage);
+    let fs = Ext2::mount(disk.clone()).unwrap();
+    let root = || disk.count(|| fs.root().map(|_| ()));
+    for _ in 0..2 {
+        assert_eq!(root(), (Err(Error::Corrupt), 1));
+    }
+    disk.change(None);
+    disk.fail_only.store(disk.reads(), Relaxed);
+    assert_eq!(root(), (Err(Error::Io), 1));
+    // Now it is read, and then known.
+    assert_eq!(root(), (Ok(()), 2));
+    assert_eq!(root(), (Ok(()), 1));
+}
+
+#[test]
+fn a_kept_reader_has_no_data_once_the_disk_fails() {
+    use std::sync::atomic::Ordering::Relaxed;
+    for path in ["/hello.txt", "/pattern.bin"] {
+        let disk = TestDisk::new(Arc::new(image("ext2-1k.img")), None);
+        let fs = Ext2::mount(disk.clone()).unwrap();
+        let mut file = OpenFile::open(find(&fs, path).unwrap()).unwrap();
+        // Of the longer file, this leaves the reader its indirect block.
+        assert!(file.read(&mut [0; 20_000]).unwrap() > 0);
+        file.seek(Whence::Start, 0).unwrap();
+        for _ in 0..2 {
+            assert!(file.peek(&mut [0; 64]).unwrap() > 0);
+        }
+        disk.fail_from.store(disk.reads(), Relaxed);
+        for _ in 0..2 {
+            assert_eq!(file.peek(&mut [0; 64]), Err(Error::Io), "{path}");
+        }
+    }
+    let disk = TestDisk::new(Arc::new(image("ext2-1k.img")), None);
+    let fs = Ext2::mount(disk.clone()).unwrap();
+    let mut dir = find(&fs, "/nested").unwrap().reader();
+    for _ in 0..2 {
+        let (found, result) = entries(&mut *dir, 0, usize::MAX);
+        assert_eq!((found.len(), result), (3, Ok(())));
+    }
+    disk.fail_from.store(disk.reads(), Relaxed);
+    for _ in 0..2 {
+        assert_eq!(
+            entries(&mut *dir, 0, usize::MAX),
+            (Vec::new(), Err(Error::Io))
+        );
+    }
 }

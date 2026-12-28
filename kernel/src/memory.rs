@@ -19,11 +19,32 @@ pub const HEAP_RESERVE_FRACTION: u64 = 8;
 /// two large buffers cannot both pass the check. It is taken only here and before the heap's
 /// own lock; nothing that holds the heap's lock comes here.
 pub fn large_buffer(size: usize) -> Option<Vec<u8>> {
+    reserve(size, |total| total / HEAP_RESERVE_FRACTION)
+}
+
+/// An empty buffer for a call that may use a larger one to be faster but does not need it: the
+/// largest of 64, 32, 16 and 8 KiB that is at most `size` and leaves three quarters of the heap
+/// free. `None` if there is none; the caller then takes the small buffer it would have used
+/// anyway, from [`large_buffer`].
+///
+/// The limit is high because the caller holds the buffer while it sleeps on the disk: many
+/// readers at once must not use up the heap, and with the fall-back they fail no earlier than
+/// if this function did not exist.
+pub fn piece_buffer(size: usize) -> Option<Vec<u8>> {
+    [64 << 10, 32 << 10, 16 << 10, 8 << 10]
+        .into_iter()
+        .filter(|&piece| piece <= size)
+        .find_map(|piece| reserve(piece, |total| total - total / 4))
+}
+
+/// An empty buffer with room for `size` bytes, if the heap left after it is at least what
+/// `least` says for the size of the whole heap.
+fn reserve(size: usize, least: impl FnOnce(u64) -> u64) -> Option<Vec<u8>> {
     static RESERVING: IrqCell<()> = IrqCell::new(());
     RESERVING.with(|()| {
         let (free, total) = kcore::mm::heap_stats();
         free.checked_sub(size as u64)
-            .filter(|&rest| rest >= total / HEAP_RESERVE_FRACTION)?;
+            .filter(|&rest| rest >= least(total))?;
         let mut buffer = Vec::new();
         buffer.try_reserve_exact(size).ok()?;
         Some(buffer)

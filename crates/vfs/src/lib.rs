@@ -1,13 +1,15 @@
 //! Files as the kernel sees them (P1 in docs/design/filesystem.md).
 //!
-//! A filesystem implements [`FileSystem`] and [`Inode`]; the system call layer uses [`walk`],
-//! [`OpenFile`] and [`Descriptors`]. Nothing here touches hardware, so it is tested on the host.
+//! A filesystem implements [`FileSystem`], [`Inode`] and [`Reader`]; the system call layer uses
+//! [`walk`], [`OpenFile`] and [`Descriptors`]. Nothing here touches hardware, so it is tested on
+//! the host.
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -88,12 +90,12 @@ pub struct Metadata {
     pub links: u16,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DirEntry {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirEntry<'a> {
     pub inode: u64,
     /// `None` when the directory does not record the type.
     pub kind: Option<Kind>,
-    pub name: Vec<u8>,
+    pub name: &'a [u8],
     /// The cookie of the following entry.
     pub next: u64,
 }
@@ -102,13 +104,27 @@ pub struct DirEntry {
 /// callers may read at once.
 pub trait Inode: Send + Sync {
     fn metadata(&self) -> Metadata;
+    fn lookup(&self, name: &[u8]) -> Result<Arc<dyn Inode>, Error>;
+    /// Starts reading a file or directory. For another kind the calls of the reader fail.
+    fn reader(self: Arc<Self>) -> Box<dyn Reader>;
+}
+
+/// One reader of an inode. It may remember between calls where things are on the disk, so it
+/// belongs to one caller; an inode can have any number of them.
+pub trait Reader: Send {
+    fn metadata(&self) -> Metadata;
     /// Reads at `offset`, returning the bytes read. May be short; 0 only at or past the end,
     /// or for an empty `buf`. An error after some bytes were read is left for the next call,
     /// which starts after them.
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, Error>;
-    fn lookup(&self, name: &[u8]) -> Result<Arc<dyn Inode>, Error>;
-    /// The first entry at or after `cookie` (0 is the start), or `None` at the end.
-    fn read_dir(&self, cookie: u64) -> Result<Option<DirEntry>, Error>;
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<usize, Error>;
+    /// Calls `visit` with each entry at or after `cookie` (0 is the start), in order, until it
+    /// returns `Ok(false)` or an error, which is returned as it is, or the directory ends. The
+    /// entries before an error of the disk or the format were already visited.
+    fn read_dir(
+        &mut self,
+        cookie: u64,
+        visit: &mut dyn FnMut(&DirEntry<'_>) -> Result<bool, Error>,
+    ) -> Result<(), Error>;
 }
 
 pub trait FileSystem: Send + Sync {

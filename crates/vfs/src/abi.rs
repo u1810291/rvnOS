@@ -41,7 +41,7 @@ fn dirent_type(kind: Option<Kind>) -> u8 {
 /// then the name, a NUL and zero padding.
 ///
 /// Returns `false`, leaving `out` as it was, if `out` would grow beyond `limit` bytes.
-pub fn push_dirent(out: &mut Vec<u8>, limit: usize, entry: &DirEntry) -> Result<bool, Error> {
+pub fn push_dirent(out: &mut Vec<u8>, limit: usize, entry: &DirEntry<'_>) -> Result<bool, Error> {
     let length = (DIRENT_HEADER + entry.name.len() + 1).next_multiple_of(8);
     let record = u16::try_from(length).map_err(|_| Error::NameTooLong)?;
     let end = out.len() + length;
@@ -53,7 +53,7 @@ pub fn push_dirent(out: &mut Vec<u8>, limit: usize, entry: &DirEntry) -> Result<
     out.extend_from_slice(&entry.next.to_le_bytes());
     out.extend_from_slice(&record.to_le_bytes());
     out.push(dirent_type(entry.kind));
-    out.extend_from_slice(&entry.name);
+    out.extend_from_slice(entry.name);
     out.resize(end, 0);
     Ok(true)
 }
@@ -64,11 +64,11 @@ mod tests {
 
     use super::*;
 
-    fn entry(name: &[u8], kind: Option<Kind>) -> DirEntry {
+    fn entry(name: &[u8], kind: Option<Kind>) -> DirEntry<'_> {
         DirEntry {
             inode: 0x0102,
             kind,
-            name: name.to_vec(),
+            name,
             next: 0x0304,
         }
     }

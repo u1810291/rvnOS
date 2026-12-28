@@ -93,11 +93,11 @@ fn corrupt(data: Vec<u8>, path: &str) {
 
 /// The error of reading `path` at `offset`.
 fn read(data: Vec<u8>, path: &str, offset: u64) -> Result<usize, Error> {
-    open(data, path)?.read_at(offset, &mut [0; 16])
+    read_at(&open(data, path)?, offset, &mut [0; 16])
 }
 
 fn listing(data: Vec<u8>, path: &str) -> Result<usize, Error> {
-    Ok(list(&*open(data, path)?)?.len())
+    Ok(list(&open(data, path)?)?.len())
 }
 
 #[test]
@@ -266,7 +266,7 @@ fn a_zero_pointer_is_a_hole() {
         image.put32(at, 0);
         let file = open(image.data, "/pattern.bin").unwrap();
         let mut buf = [0xAA; 2000];
-        assert_eq!(file.read_at(offset, &mut buf), Ok(2000));
+        assert_eq!(read_at(&file, offset, &mut buf), Ok(2000));
         let hole = if i == 0 { 1024 } else { 2000 };
         assert!(buf[..hole].iter().all(|&b| b == 0));
     }
@@ -310,7 +310,7 @@ fn the_high_half_of_a_size_is_used() {
     image.put32(at + 108, 1);
     let file = open(image.data, "/hello.txt").unwrap();
     assert_eq!(file.metadata().size, (1 << 32) + HELLO.len() as u64);
-    assert_eq!(file.read_at(1 << 32, &mut [0; 64]), Ok(HELLO.len()));
+    assert_eq!(read_at(&file, 1 << 32, &mut [0; 64]), Ok(HELLO.len()));
 }
 
 #[test]
@@ -410,9 +410,9 @@ fn a_damaged_pointer_in_the_middle_ends_a_read_there() {
         let file = open(image.data, "/pattern.bin").unwrap();
         let good = (12 + entry) * BLOCK;
         let mut buf = vec![0; 30_000];
-        assert_eq!(file.read_at(0, &mut buf), Ok(good), "entry {entry}");
+        assert_eq!(read_at(&file, 0, &mut buf), Ok(good), "entry {entry}");
         assert!((0..good).all(|i| buf[i] == pattern(i)));
-        assert_eq!(file.read_at(good as u64, &mut buf), Err(Error::Corrupt));
+        assert_eq!(read_at(&file, good as u64, &mut buf), Err(Error::Corrupt));
     }
 }
 

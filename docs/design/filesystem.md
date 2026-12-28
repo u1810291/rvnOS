@@ -21,9 +21,12 @@ Both crates are `no_std` + `alloc` and `#![forbid(unsafe_code)]`.
   `Unsupported`, `NoMemory`, `BadDescriptor`, `TooManyFiles`, `Invalid`, `ReadOnly`. The system call layer
   maps each to an errno in one exhaustive match; `Corrupt` becomes `EIO`.
 - `trait Inode: Send + Sync`: `metadata()` (inode number, kind, size, mode, links),
-  `read_at(offset, buf) -> n` (may be short; 0 only at or past the end, or for an empty buffer;
-  an error after some bytes were read is left for the next call), `lookup(name)`,
-  `read_dir(cookie)` (the first entry at or after the cookie, with the cookie of the one after it).
+  `lookup(name)`, `reader()` (starts reading a file or directory).
+- `trait Reader: Send`, for one caller, so it may remember between calls where things are on the
+  disk: `metadata()`, `read_at(offset, buf) -> n` (may be short; 0 only at or past the end, or for
+  an empty buffer; an error after some bytes were read is left for the next call),
+  `read_dir(cookie, visit)` (calls `visit` with each entry at or after the cookie, and the cookie
+  of the one after it, until `visit` says stop; an error may follow entries already visited).
 - `trait FileSystem: Send + Sync`: `root()`.
 - `walk(fs, path)`: absolute paths only (a process has no working directory yet). `.` and empty
   components are skipped, `..` at the root stays at the root. A component is at most 255 bytes, a
@@ -33,10 +36,10 @@ Both crates are `no_std` + `alloc` and `#![forbid(unsafe_code)]`.
   under another name, so a walk looks up at most 128 names (`LOOKUPS_MAX`);
   needing more is `NameTooLong`. Symbolic links are not followed: one
   on the way or at the end is `Unsupported`.
-- `OpenFile { inode, offset }` and `Descriptors` (at most 64; 0 to 2 are the console and
+- `OpenFile { reader, offset }` and `Descriptors` (at most 64; 0 to 2 are the console and
   cannot be closed or replaced yet; the lowest free number is given out).
-- An open file can be read without moving its offset (`peek`, then `advance`), and a directory
-  entry taken without moving its cookie (`next_entry`, then `advance_to`). A file may be moved past
+- An open file can be read without moving its offset (`peek`, then `advance`), and directory
+  entries taken without moving its cookie (`entries`, then `advance_to`). A file may be moved past
   its end, not before 0 or beyond `i64::MAX`. A directory can only be moved back to the start.
 
 ## crates/fs/ext2
@@ -70,12 +73,19 @@ Checks, each with a test on a damaged image:
   request there.
 - A call allocates at most four block buffers (the last pointer block of each indirect level,
   and one for partial blocks and directories), reserved with `try_reserve`; no size from the
-  disk is used as an allocation size before it is checked. Nothing is kept between calls, so any
+  disk is used as an allocation size before it is checked. Nothing is ever written, so any
   number of readers may run at once.
+- Between calls a reader keeps its pointer blocks, at most three, and nothing else: data and
+  directory blocks are dropped at the end of each call. So once the disk is gone, the next call
+  that needs data or entries fails (a hole needs none and still reads as zeros). At most 16 readers
+  of a mount (`KEEP_MAX`) keep pointer blocks, 192 KiB with 4 KiB blocks; the others read them
+  again in each call, until a place is free. A file with only direct blocks takes no place.
+- The mount remembers where the inode table of each group is, for the first 1024 groups
+  (`TABLES_MAX`, 4 KiB), once the number has passed the checks. Mounting does not read them.
 - Whole sectors are read straight into the caller's buffer, and blocks that follow each other on
   the disk go into one request of at most 64 KiB.
-- `read_dir` walks its block from the start, so any cookie is safe. Listing a directory therefore
-  reads a block for each entry.
+- `read_dir` walks its first block from the start, so any cookie is safe. One read of a block
+  serves all its entries in the call; the next call reads the block its cookie is in again.
 
 Symbolic links, devices and sockets are listed but opening one gives `Unsupported`.
 
@@ -86,16 +96,30 @@ The most requests of one call, with 1 KiB blocks, which give the largest numbers
 | Call | Requests | How it is known |
 |---|---|---|
 | mount | 1 | the code |
-| loading an inode (also `root()`) | 2 | the code |
-| `read_at` of 4 KiB, what the kernel asks for at a time | 11: 6 of data, 5 indirect blocks | measured in `tests/synth.rs` |
-| `read` system call of 64 KiB (16 such calls) | at most 176 | computed |
-| `read_at` of 64 KiB | 71: 66 of data, 5 indirect blocks | measured in `tests/synth.rs` |
+| loading an inode (also `root()`) | 1, and 1 more the first time in its block group | measured in `tests/read.rs` |
+| `read_at` of 4 KiB by a new reader | 11: 6 of data, 5 indirect blocks | measured in `tests/synth.rs` |
+| `read_at` of 64 KiB by a new reader | 71: 66 of data, 5 indirect blocks | measured in `tests/synth.rs` |
+| `read` system call of 64 KiB in one piece | 71 | the row above |
+| the same in 4 KiB pieces, when the heap is short | 101 if the reader keeps its pointer blocks, else 176 | computed |
 | `lookup` of a missing name, `read_dir` | 1029: 1024 blocks of the directory, 5 indirect blocks | measured in `tests/synth.rs` |
-| `lookup` of a name that is there | 1031: the above and its inode | computed |
-| `walk` | 131970: the root and 128 lookups of 1031 | computed; the 128 is tested in `crates/vfs` |
+| `lookup` of a name that is there | 1030, and 1 more the first time in the group: the above and its inode | computed |
+| `walk` | 131841, and 1 more for each group met the first time (at most 129): the root and 128 lookups of 1030 | computed; the 128 is tested in `crates/vfs` |
 
-The last row needs a disk made for it, with directories of 1 MiB whose wanted entry is at the
-end. Nothing limits the time of a `walk` further.
+In a filesystem of more than 1024 groups, an inode in a later group always takes 2 requests. The
+numbers are for a disk that does not fail: `read` asks again for less after an error. The `walk`
+row needs a disk made for it, with directories of 1 MiB whose wanted entry is at the end. Nothing
+limits the time of a `walk` further.
+
+Usual work, also with 1 KiB blocks and measured in the same tests:
+
+| Work | Requests |
+|---|---|
+| listing 1500 entries in 300 blocks, in one call | 303 |
+| the same, one entry in each call, by one reader | 1503 |
+| the same, by a new reader for each entry | 3100 |
+| 52 reads of 4 KiB where pointer blocks change, no two blocks joined, by one reader | 216: 208 of data |
+| the same, by a new reader for each read | 303 |
+| `walk` of `/nested/a/b/deep.txt` on the image with several groups | 11, then 9 |
 
 ## Kernel
 
@@ -107,8 +131,14 @@ end. Nothing limits the time of a `walk` further.
   remount is a later step.
 - Disk reads sleep. No `IrqCell` lock is held across one: a system call clones the `Arc` of the
   open file out of the table, reads, then stores the offset. An open file has its own sleeping lock for the offset.
-- Reads copy through a 4 KiB kernel buffer with `copy_to_user`; no user pointer is dereferenced. If the copy
-  faults, the offset does not move.
+- Reads copy through a kernel buffer with `copy_to_user`; no user pointer is dereferenced. The
+  buffer is the largest of 64, 32, 16 and 8 KiB that is not more than the caller asks for and
+  leaves three quarters of the heap free, else 4 KiB: many readers sleeping on the disk must not
+  use up the heap. The copy goes in steps of 4 KiB, and the offset moves after each, so after a
+  fault the call returns the steps before it, or `EFAULT` if there is none.
+- One request may hold many blocks, and one bad block fails all of it. If a piece above 4 KiB
+  fails, the rest of the call goes in pieces of 4 KiB, so the bytes before the bad block's piece
+  are still delivered.
 - Descriptors close when the process ends, on exit, fault and kill alike, before its status
   says it ended.
 - The shell has `ls [PATH]` and `cat PATH`. Names from the disk are shown with every byte that is

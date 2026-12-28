@@ -1,8 +1,6 @@
 //! Directory entries (spec, "Linked Directory Entry Structure"). An indexed directory keeps
 //! this linear view, so it is read the same way. A cookie is a byte offset in the directory.
 
-use alloc::vec::Vec;
-
 use vfs::{DirEntry, Error, Kind};
 
 use crate::inode::{Cursor, Inode};
@@ -75,19 +73,17 @@ impl Inode {
     /// harmless.
     fn scan<R>(
         &self,
+        cursor: &mut Cursor,
         from: u64,
         mut visit: impl FnMut(u64, u64, &Entry<'_>) -> Option<Result<R, Error>>,
     ) -> Result<Option<R>, Error> {
         let volume = self.volume().clone();
         let block_size = u64::from(volume.block_size);
-        let mut cursor = Cursor::default();
         let mut base = from - from % block_size;
         while base < self.size() {
             // A directory has no holes.
-            let block = self
-                .map(&mut cursor, base / block_size)?
-                .ok_or(Error::Corrupt)?;
-            self.load_block(&mut cursor, block)?;
+            let block = self.map(cursor, base / block_size)?.ok_or(Error::Corrupt)?;
+            self.load_block(cursor, block)?;
             let mut at = 0;
             while at < cursor.data.len() {
                 let entry = parse(&volume, &cursor.data, at)?;
@@ -107,28 +103,37 @@ impl Inode {
 
     /// The inode number of the entry called `name`.
     pub(crate) fn find(&self, name: &[u8]) -> Result<Option<u32>, Error> {
-        self.scan(0, |_, _, entry| {
+        self.scan(&mut Cursor::default(), 0, |_, _, entry| {
             (entry.name == name).then_some(Ok(entry.inode))
         })
     }
 
-    pub(crate) fn entry_from(&self, cookie: u64) -> Result<Option<DirEntry>, Error> {
+    /// See [`vfs::Reader::read_dir`]. One read of a block serves all its entries.
+    pub(crate) fn entries_from(
+        &self,
+        cursor: &mut Cursor,
+        cookie: u64,
+        visit: &mut dyn FnMut(&DirEntry<'_>) -> Result<bool, Error>,
+    ) -> Result<(), Error> {
         if cookie >= self.size() {
-            return Ok(None);
+            return Ok(());
         }
-        self.scan(cookie, |here, end, entry| {
-            (here >= cookie).then(|| {
-                let mut name = Vec::new();
-                name.try_reserve_exact(entry.name.len())
-                    .map_err(|_| Error::NoMemory)?;
-                name.extend_from_slice(entry.name);
-                Ok(DirEntry {
-                    inode: u64::from(entry.inode),
-                    kind: entry.kind,
-                    name,
-                    next: end,
-                })
-            })
+        self.scan(cursor, cookie, |here, end, entry| {
+            if here < cookie {
+                return None;
+            }
+            let entry = DirEntry {
+                inode: u64::from(entry.inode),
+                kind: entry.kind,
+                name: entry.name,
+                next: end,
+            };
+            match visit(&entry) {
+                Ok(true) => None,
+                Ok(false) => Some(Ok(())),
+                Err(e) => Some(Err(e)),
+            }
         })
+        .map(|_| ())
     }
 }

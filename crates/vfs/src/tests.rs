@@ -1,3 +1,4 @@
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec;
@@ -28,13 +29,6 @@ impl Inode for Handle {
         }
     }
 
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, Error> {
-        let data = self.0.data.get(offset as usize..).unwrap_or(&[]);
-        let n = data.len().min(buf.len());
-        buf[..n].copy_from_slice(&data[..n]);
-        Ok(n)
-    }
-
     fn lookup(&self, name: &[u8]) -> Result<Arc<dyn Inode>, Error> {
         if self.0.kind != Kind::Directory {
             return Err(Error::NotDirectory);
@@ -48,20 +42,43 @@ impl Inode for Handle {
         Ok(Arc::new(Handle(child.clone())))
     }
 
-    fn read_dir(&self, cookie: u64) -> Result<Option<DirEntry>, Error> {
+    fn reader(self: Arc<Self>) -> Box<dyn Reader> {
+        Box::new((*self).clone())
+    }
+}
+
+impl Reader for Handle {
+    fn metadata(&self) -> Metadata {
+        Inode::metadata(self)
+    }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<usize, Error> {
+        let data = self.0.data.get(offset as usize..).unwrap_or(&[]);
+        let n = data.len().min(buf.len());
+        buf[..n].copy_from_slice(&data[..n]);
+        Ok(n)
+    }
+
+    fn read_dir(
+        &mut self,
+        cookie: u64,
+        visit: &mut dyn FnMut(&DirEntry<'_>) -> Result<bool, Error>,
+    ) -> Result<(), Error> {
         if self.0.kind != Kind::Directory {
             return Err(Error::NotDirectory);
         }
-        Ok(self
-            .0
-            .children
-            .get(cookie as usize)
-            .map(|(name, c)| DirEntry {
+        for (i, (name, c)) in self.0.children.iter().enumerate().skip(cookie as usize) {
+            let entry = DirEntry {
                 inode: c.id,
                 kind: Some(c.kind),
-                name: name.to_vec(),
-                next: cookie + 1,
-            }))
+                name,
+                next: i as u64 + 1,
+            };
+            if !visit(&entry)? {
+                break;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -159,6 +176,23 @@ fn open(path: &[u8]) -> OpenFile {
     OpenFile::open(walk(&tree(), path).unwrap()).unwrap()
 }
 
+/// The name and the cookie after it of the entry at the offset, which does not move.
+fn next_entry(d: &mut OpenFile) -> Result<Option<(Vec<u8>, u64)>, Error> {
+    let mut found = None;
+    d.entries(&mut |entry| {
+        assert!(found.is_none(), "went on after `false`");
+        found = Some((entry.name.to_vec(), entry.next));
+        Ok(false)
+    })?;
+    Ok(found)
+}
+
+#[test]
+fn an_open_file_can_move_to_another_thread() {
+    fn check<T: Send>() {}
+    check::<OpenFile>();
+}
+
 #[test]
 fn open_refuses_links_and_devices() {
     let dev = walk(&tree(), b"/dev").unwrap();
@@ -206,17 +240,17 @@ fn a_directory_is_listed_and_rewound_only() {
     let mut d = open(b"/");
     assert_eq!(d.read(&mut [0; 4]), Err(Error::IsDirectory));
     let mut names = Vec::new();
-    while let Some(entry) = d.next_entry().unwrap() {
-        d.advance_to(entry.next);
-        names.push(entry.name);
+    while let Some((name, next)) = next_entry(&mut d).unwrap() {
+        d.advance_to(next);
+        names.push(name);
     }
     assert_eq!(names.len(), 4);
     assert_eq!(d.seek(Whence::Current, 0), Err(Error::Invalid));
     assert_eq!(d.seek(Whence::End, 0), Err(Error::Invalid));
     assert_eq!(d.seek(Whence::Start, 1), Err(Error::Invalid));
     assert_eq!(d.seek(Whence::Start, 0), Ok(0));
-    assert_eq!(d.next_entry().unwrap().unwrap().name, b"dir");
-    assert_eq!(open(b"/file").next_entry(), Err(Error::NotDirectory));
+    assert_eq!(next_entry(&mut d).unwrap().unwrap().0, b"dir");
+    assert_eq!(next_entry(&mut open(b"/file")), Err(Error::NotDirectory));
 }
 
 #[test]
@@ -270,17 +304,13 @@ impl Inode for SelfLoop {
         }
     }
 
-    fn read_at(&self, _: u64, _: &mut [u8]) -> Result<usize, Error> {
-        Err(Error::IsDirectory)
-    }
-
     fn lookup(&self, _: &[u8]) -> Result<Arc<dyn Inode>, Error> {
         self.0.fetch_add(1, Ordering::Relaxed);
         Ok(Arc::new(self.clone()))
     }
 
-    fn read_dir(&self, _: u64) -> Result<Option<DirEntry>, Error> {
-        Ok(None)
+    fn reader(self: Arc<Self>) -> Box<dyn Reader> {
+        unreachable!("a walk reads nothing")
     }
 }
 
@@ -317,11 +347,72 @@ fn walk_stops_at_the_lookup_limit() {
 #[test]
 fn an_entry_is_not_passed_until_the_cookie_moves() {
     let mut d = open(b"/");
-    let first = d.next_entry().unwrap().unwrap();
-    assert_eq!(d.next_entry().unwrap().unwrap(), first);
+    let first = next_entry(&mut d).unwrap().unwrap();
+    assert_eq!(next_entry(&mut d).unwrap().unwrap(), first);
     assert_eq!(d.offset(), 0);
-    d.advance_to(first.next);
-    assert_ne!(d.next_entry().unwrap().unwrap(), first);
+    d.advance_to(first.1);
+    assert_ne!(next_entry(&mut d).unwrap().unwrap(), first);
+}
+
+/// The names of the entries visited before `visit` ends the call, and the result of the call.
+fn names(
+    d: &mut OpenFile,
+    mut visit: impl FnMut(usize) -> Result<bool, Error>,
+) -> (Vec<Vec<u8>>, Result<(), Error>) {
+    let mut names = Vec::new();
+    let result = d.entries(&mut |entry| {
+        names.push(entry.name.to_vec());
+        visit(names.len())
+    });
+    (names, result)
+}
+
+#[test]
+fn entries_go_on_until_the_visitor_stops_and_move_nothing() {
+    let mut d = open(b"/");
+    let all: [&[u8]; 4] = [b"dir", b"file", b"link", b"dev"];
+    let (seen, result) = names(&mut d, |_| Ok(true));
+    assert_eq!((&seen[..], result), (&all.map(<[u8]>::to_vec)[..], Ok(())));
+    assert_eq!(d.offset(), 0);
+    let (seen, result) = names(&mut d, |n| Ok(n < 2));
+    assert_eq!((seen.len(), result), (2, Ok(())));
+    assert_eq!(d.offset(), 0);
+    // An error of the visitor comes back as it is.
+    let (seen, result) = names(&mut d, |n| if n == 3 { Err(Error::Io) } else { Ok(true) });
+    assert_eq!((seen.len(), result), (3, Err(Error::Io)));
+    assert_eq!(d.offset(), 0);
+    d.advance_to(2);
+    let (seen, result) = names(&mut d, |_| Ok(true));
+    assert_eq!((&seen[..], result), (&all.map(<[u8]>::to_vec)[2..], Ok(())));
+    assert_eq!(d.offset(), 2);
+    // The end.
+    d.advance_to(4);
+    assert_eq!(names(&mut d, |_| Ok(true)), (Vec::new(), Ok(())));
+}
+
+#[test]
+fn records_that_fit_are_taken_and_the_rest_left_for_the_next_call() {
+    let mut d = open(b"/");
+    // Each record of these short names is 24 bytes: two fit.
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        let mut records = Vec::new();
+        let mut next = None;
+        d.entries(&mut |entry| {
+            let fitted = abi::push_dirent(&mut records, 50, entry)?;
+            if fitted {
+                next = Some(entry.next);
+                seen.push(entry.name.to_vec());
+            }
+            Ok(fitted)
+        })
+        .unwrap();
+        assert!(records.len() == 48 || next.is_none());
+        if let Some(cookie) = next {
+            d.advance_to(cookie);
+        }
+    }
+    assert_eq!(seen, [&b"dir"[..], b"file", b"link", b"dev"]);
 }
 
 #[test]

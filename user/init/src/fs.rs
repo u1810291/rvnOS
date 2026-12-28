@@ -1,5 +1,6 @@
 //! The filesystem modes. What is on the disk: tools/make-ext2-images.sh.
 
+use ulib::mem::Mapping;
 use ulib::{println, sys};
 
 const PATTERN_LEN: usize = 100_000;
@@ -188,6 +189,43 @@ fn list_long_names() -> i64 {
     0
 }
 
+/// Reads larger than the kernel's 4 KiB copy step: the contents, and what a page the kernel may
+/// not write leaves. The offset is 200 on return, as before.
+fn large_reads(fd: u64) -> i64 {
+    const LARGE: u64 = 64 * 1024;
+    const STEP: u64 = 4096;
+    let Ok(memory) = Mapping::new(LARGE) else {
+        return 90;
+    };
+    expect!(91, sys::lseek(fd, 200, sys::SEEK_SET), 200);
+    expect!(92, sys::read_raw(fd, memory.address(), LARGE), LARGE as i64);
+    let right = (0..memory.words()).all(|i| is_pattern(&memory.get(i).to_le_bytes(), 200 + 8 * i));
+    expect!(93, right, true);
+    expect!(94, memory.unmap(), 0);
+
+    // Of four pages only the third is missing: the two before it are delivered, and the next
+    // call starts after them.
+    let Ok(memory) = Mapping::new(4 * STEP) else {
+        return 95;
+    };
+    let pages = memory.address();
+    expect!(95, sys::unmap(pages + 2 * STEP, STEP), 0);
+    expect!(96, sys::lseek(fd, 200, sys::SEEK_SET), 200);
+    let two = 2 * STEP as i64;
+    expect!(97, sys::read_raw(fd, pages, 4 * STEP), two);
+    expect!(98, sys::lseek(fd, 0, sys::SEEK_CUR), 200 + two);
+    expect!(
+        99,
+        sys::read_raw(fd, pages + 2 * STEP, 2 * STEP),
+        sys::EFAULT
+    );
+    expect!(100, sys::lseek(fd, 0, sys::SEEK_CUR), 200 + two);
+    expect!(101, sys::unmap(pages, 2 * STEP), 0);
+    expect!(102, sys::unmap(pages + 3 * STEP, STEP), 0);
+    expect!(103, sys::lseek(fd, 200, sys::SEEK_SET), 200);
+    0
+}
+
 pub fn errors() -> i64 {
     let fd = sys::open("/pattern.bin");
     expect!(1, fd, 3);
@@ -256,6 +294,10 @@ pub fn errors() -> i64 {
     }
     expect!(33, sys::read(fd, &mut buf), 100);
     expect!(34, is_pattern(&buf, 100), true);
+    let large = large_reads(fd);
+    if large != 0 {
+        return large;
+    }
     for bad in [UNMAPPED, KERNEL, u64::MAX] {
         expect!(35, sys::fstat_raw(fd, bad), sys::EFAULT);
         expect!(36, sys::getdents_raw(root, bad, 600), sys::EFAULT);
