@@ -912,9 +912,9 @@
     "semantic_hash": ""
   },
   "docs/README.md": {
-    "mtime": 1798401268.3686247,
-    "seen": 1798405430.1374521,
-    "ast_hash": "b0cdb3c94ccfbdff5b832202de205a0c",
+    "mtime": 1798439971.7724552,
+    "seen": 1798440450.849003,
+    "ast_hash": "626859a9699cdb0d596cfe18b36fc635",
     "semantic_hash": ""
   },
   "docs/design/fatal-faults.md": {
@@ -1458,9 +1458,9 @@
     "semantic_hash": ""
   },
   "docs/design/threads-pipes-signals.md": {
-    "mtime": 1798438503.8140192,
-    "seen": 1798439713.038422,
-    "ast_hash": "c2b3222e741522077b6b1a2ab8b04ad2",
+    "mtime": 1798439772.9349682,
+    "seen": 1798440450.84901,
+    "ast_hash": "593057fab3a691dbfb412502172334d0",
     "semantic_hash": ""
   },
   "crates/mm/src/window.rs": {
@@ -1527,6 +1527,12 @@
     "mtime": 1798437505.4666476,
     "seen": 1798439713.038413,
     "ast_hash": "6433fb474a513d7f5f0d8be0b1eab78e",
+    "semantic_hash": ""
+  },
+  "docs/plans/progress.md": {
+    "mtime": 1798439971.618485,
+    "seen": 1798440450.8490171,
+    "ast_hash": "a66eec79669a48d3526b5930804473da",
     "semantic_hash": ""
   }
 }
