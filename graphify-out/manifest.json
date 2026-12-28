@@ -234,16 +234,16 @@
     "semantic_hash": "b5600dd840dc804fe073278c239be83f"
   },
   "crates/mm/src/bitmap.rs": {
-    "mtime": 1797762293.8747995,
-    "seen": 1798405430.1373272,
-    "ast_hash": "b29bac0119698831455536fb8f963a4e",
-    "semantic_hash": "b29bac0119698831455536fb8f963a4e"
+    "mtime": 1798480299.9688728,
+    "seen": 1798482054.7147908,
+    "ast_hash": "8a669a34d6403ec2d7576bf8668a1bb3",
+    "semantic_hash": ""
   },
   "crates/mm/src/heap.rs": {
-    "mtime": 1797762327.053703,
-    "seen": 1798405430.1373289,
-    "ast_hash": "7e47bc61f9d935f0b1dfaa4e57507c51",
-    "semantic_hash": "7e47bc61f9d935f0b1dfaa4e57507c51"
+    "mtime": 1798480320.3087645,
+    "seen": 1798482054.714793,
+    "ast_hash": "da08edd8682025dde4dfa04fc49ae055",
+    "semantic_hash": ""
   },
   "crates/mm/src/lib.rs": {
     "mtime": 1798405723.5632718,
@@ -924,9 +924,9 @@
     "semantic_hash": ""
   },
   "docs/design/kernel-architecture.md": {
-    "mtime": 1798437505.4678059,
-    "seen": 1798439713.0384178,
-    "ast_hash": "cab5035890be713eab4b93f2367cda17",
+    "mtime": 1798480632.5225873,
+    "seen": 1798482054.714944,
+    "ast_hash": "37e0d996a058f81f92716bc113cb7ddb",
     "semantic_hash": ""
   },
   "docs/design/kernel-stack-guards.md": {
@@ -1110,9 +1110,9 @@
     "semantic_hash": ""
   },
   "docs/testing/benchmarks.md": {
-    "mtime": 1798478151.8124926,
-    "seen": 1798478909.804011,
-    "ast_hash": "6c034bc791eb685132a87d0d4515fb62",
+    "mtime": 1798482048.284588,
+    "seen": 1798482054.714988,
+    "ast_hash": "f377d85022f98e1bfee2dcfcbfa49e6f",
     "semantic_hash": ""
   },
   "docs/testing/test-plan.md": {
@@ -1530,15 +1530,15 @@
     "semantic_hash": ""
   },
   "docs/plans/progress.md": {
-    "mtime": 1798478909.9330788,
-    "seen": 1798478913.6463308,
-    "ast_hash": "60bf0f31172f58896c34d2f81eec63a8",
+    "mtime": 1798482048.283317,
+    "seen": 1798482054.7149608,
+    "ast_hash": "cbf76201075fe4c2ce648e28781cb6da",
     "semantic_hash": ""
   },
   "docs/research/algorithm-and-performance-audit.md": {
-    "mtime": 1798478151.8129733,
-    "seen": 1798478909.8039958,
-    "ast_hash": "3ab0da93229cbc532486b5765deb42b5",
+    "mtime": 1798480609.7713273,
+    "seen": 1798482054.714964,
+    "ast_hash": "98c28910501d79f1b1501e7f210be0cf",
     "semantic_hash": ""
   }
 }
