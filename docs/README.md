@@ -47,6 +47,8 @@ One folder per kind of document. If two folders seem to fit, use the question in
 
 - [`driver-framework-gap-analysis.md`](research/driver-framework-gap-analysis.md): our driver model against Linux's
 - [`reliability-and-energy-analysis.md`](research/reliability-and-energy-analysis.md): risks R1 to R15 and techniques compared
+- [`algorithm-and-performance-audit.md`](research/algorithm-and-performance-audit.md): complexity and performance of the
+  whole kernel at `81dfdac`, ranked findings and a proposed order of work
 - `prompts/`, `notes/`, `reports/`: the brief, working notes and final report (in Russian) of
   track 1 (platform survey) and track 2 (boot chain and drivers)
 
