@@ -1,7 +1,8 @@
 //! One address space used from several CPUs at once: kernel threads run on it and reach it
 //! through `copy_to_user` and `copy_from_user`, which fault as a program's own accesses do
-//! (copy on write, and translation faults during break-before-make). The copies move one byte
-//! at a time, so a word that another thread is writing may be read half written.
+//! (copy on write, and translation faults during break-before-make). The copies do
+//! not promise to move a word at once, so one that another thread is writing may be read half
+//! written.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -11,7 +12,7 @@ use kcore::mm::{
     AddressSpace, MAP_END, MAX_SHARED, STACK_PAGES, STACK_TOP, USER_BASE, UserMapError,
 };
 use kcore::sync::IrqCell;
-use kcore::user::{copy_from_user, copy_to_user};
+use kcore::user::{copy_from_user, copy_to_user, load_u32, store_u32};
 use mm::PAGE_SIZE;
 use mm::paging::Attributes;
 use mmio::dma::DmaAllocator;
@@ -28,6 +29,7 @@ pub(super) fn tests(r: &mut Results) {
         r.skip("aspace-threads", "scheduler not running");
         return;
     }
+    copies(r);
     cow(r);
     map(r);
     reuse(r);
@@ -143,6 +145,169 @@ fn resources() -> (u64, usize, usize) {
         .collect::<Vec<_>>()
         .len();
     (kcore::mm::heap_stats().0, kcore::mm::frame_stats().0, asids)
+}
+
+/// Pages the copies of [`copier`] go to and from; the page after them is not mapped.
+const COPY_PAGES: usize = 2;
+const COPY_BYTES: usize = COPY_PAGES * PAGE_SIZE as usize;
+/// What the bytes around a kernel buffer hold.
+const GUARD: u8 = 0xee;
+
+/// Copies that succeeded, and copies that met the unmapped page.
+static COPIES: AtomicU64 = AtomicU64::new(0);
+static FAULTS: AtomicU64 = AtomicU64::new(0);
+
+fn pattern(seed: usize, i: usize) -> u8 {
+    (seed * 31 + i * 7 + i / 251) as u8
+}
+
+fn wrong_if(wrong: bool) {
+    if wrong {
+        WRONG.fetch_add(1, SeqCst);
+    }
+}
+
+/// Reads or writes whole words with single loads and stores, not with the copies under test.
+fn user_words(memory: &mut [u8], from: usize, to: usize, write: bool) {
+    let (from, to) = (from / 4 * 4, to.next_multiple_of(4).min(COPY_BYTES));
+    for (i, word) in memory[from..to]
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        let at = USER_BASE + (from + 4 * i) as u64;
+        let done = if write {
+            store_u32(at, u32::from_le_bytes(*word))
+        } else {
+            load_u32(at).map(|value| *word = value.to_le_bytes())
+        };
+        if done.is_err() {
+            FAILED.fetch_add(1, SeqCst);
+        }
+    }
+}
+
+/// One copy each way of `len` bytes, at user offset `user` and `kernel` bytes into a buffer.
+/// `memory` is what user memory holds. A copy past the mapped pages must fail, and touch nothing
+/// outside its range.
+fn copy_both_ways(memory: &mut [u8], buffer: &mut [u8], user: usize, kernel: usize, len: usize) {
+    let at = USER_BASE + user as u64;
+    let mapped = len.min(COPY_BYTES - user);
+    let faults = mapped < len;
+    let (start, end) = (16 + kernel, 16 + kernel + len);
+
+    let buffer = &mut buffer[..end + 16];
+    buffer.fill(GUARD);
+    let result = copy_from_user(&mut buffer[start..end], at);
+    wrong_if(result.is_err() != faults);
+    let copied = &buffer[start..start + mapped];
+    let expected = &memory[user..user + mapped];
+    wrong_if(if faults {
+        copied
+            .iter()
+            .zip(expected)
+            .any(|(&c, &e)| c != e && c != GUARD)
+    } else {
+        copied != expected
+    });
+    let outside = buffer[..start].iter().chain(&buffer[start + mapped..]);
+    wrong_if(outside.into_iter().any(|&b| b != GUARD));
+
+    let seed = COPIES.load(SeqCst) as usize + len;
+    for (i, byte) in buffer[start..end].iter_mut().enumerate() {
+        *byte = pattern(seed, i);
+    }
+    let result = copy_to_user(at, &buffer[start..end]);
+    wrong_if(result.is_err() != faults);
+    let (from, to) = (user.saturating_sub(16), (user + len + 16).min(COPY_BYTES));
+    let mut seen = alloc::vec![0; COPY_BYTES];
+    user_words(&mut seen, from, to, false);
+    for i in from..to {
+        let new = (user..user + mapped)
+            .contains(&i)
+            .then(|| pattern(seed, i - user));
+        wrong_if(match new {
+            Some(new) if faults => seen[i] != new && seen[i] != memory[i],
+            Some(new) => seen[i] != new,
+            None => seen[i] != memory[i],
+        });
+    }
+    let (from, to) = (from / 4 * 4, to.next_multiple_of(4));
+    memory[from..to].copy_from_slice(&seen[from..to]);
+    let count = if faults { &FAULTS } else { &COPIES };
+    count.fetch_add(2, SeqCst);
+}
+
+/// `fill` writes the pages; otherwise copies at every alignment of both sides, and at every
+/// distance from the unmapped page. The first one writes two pages that `fork` shared.
+fn copier(fill: usize) {
+    let mut memory: Vec<u8> = (0..COPY_BYTES).map(|i| pattern(0, i)).collect();
+    if fill == 1 {
+        user_words(&mut memory, 0, COPY_BYTES, true);
+        return;
+    }
+    let page = PAGE_SIZE as usize;
+    let mut buffer = alloc::vec![0; COPY_BYTES + 64];
+    copy_both_ways(&mut memory, &mut buffer, page / 2 + 3, 5, page);
+    for user in 0..8 {
+        for kernel in 0..8 {
+            for len in (0..=64).chain([page - 1, page, page + 1]) {
+                // The short ones cross into the second page.
+                let at = if len <= 64 { page - 32 + user } else { user };
+                copy_both_ways(&mut memory, &mut buffer, at, kernel, len);
+            }
+        }
+    }
+    for left in 0..=24 {
+        for past in 1..=16 {
+            copy_both_ways(
+                &mut memory,
+                &mut buffer,
+                COPY_BYTES - left,
+                past % 8,
+                left + past,
+            );
+        }
+    }
+}
+
+/// The copies to and from user memory move the right bytes and no others, also when they fault
+/// in the middle.
+fn copies(r: &mut Results) {
+    for count in [&FAILED, &WRONG, &COPIES, &FAULTS] {
+        count.store(0, SeqCst);
+    }
+    let run = || {
+        let aspace = AddressSpace::new()?;
+        aspace
+            .map_zeroed(USER_BASE, COPY_PAGES, Attributes::USER_DATA)
+            .ok()?;
+        let on_thread = |fill| {
+            let space = Some(aspace.clone());
+            let tid = sched::spawn_with(0, PRIO_NORMAL, "copier", copier, fill, space)?;
+            wait_until(60_000, || gone(&[tid])).then_some(())
+        };
+        on_thread(1)?;
+        let child = aspace.fork().ok()?;
+        on_thread(0)?;
+        drop(child);
+        Some(aspace.faults_resolved().0)
+    };
+    let written = run();
+    let (failed, wrong) = (FAILED.load(SeqCst), WRONG.load(SeqCst));
+    let (copies, faults) = (COPIES.load(SeqCst), FAULTS.load(SeqCst));
+    r.check(
+        "user-copy",
+        written == Some(COPY_PAGES as _)
+            && copies == 2 * (1 + 64 * 68)
+            && faults == 2 * 25 * 16
+            && failed == 0
+            && wrong == 0,
+        format_args!(
+            "{copies} copies at every alignment, {faults} into an unmapped page: {wrong} wrong, {failed} word accesses failed; shared pages copied on write {written:?}"
+        ),
+    );
 }
 
 /// Pages the writers hammer, and pages after them that only make `fork`'s walk long: while it

@@ -73,33 +73,72 @@ kcore_resume_user:
     ldp     x0, x1, [x0, #0]
     eret
 
-// Copies use LDTRB/STTRB: the access is checked with EL0 permissions, so a "user" pointer
-// into kernel memory faults exactly as it would from EL0. A data abort anywhere between
+// Copies use LDTR/STTR and LDTRB/STTRB: the access is checked with EL0 permissions, so a "user"
+// pointer into kernel memory faults exactly as it would from EL0. A data abort anywhere between
 // kcore_copy_from_user and kcore_user_copy_fixup resumes at the fixup, which returns the
 // number of bytes not copied (x2).
+//
+// From 8 bytes on they go 8 at a time, once single bytes have brought the user address to a
+// multiple of 8. An aligned word lies in one page, so a fault means that none of it was accessed:
+// x2, which changes only after the user access, stays exact, and trying again is safe. The kernel
+// address may be unaligned: kernel memory is Normal and SCTLR_EL1.A is 0 (entry.s).
 
 // kcore_copy_from_user(kernel_dst, user_src, len) -> bytes not copied
 .global kcore_copy_from_user
 kcore_copy_from_user:
-    cbz     x2, 2f
-1:  ldtrb   w3, [x1]
+    cmp     x2, #8
+    b.lo    4f
+1:  tst     x1, #7
+    b.eq    2f
+    ldtrb   w3, [x1]
+    strb    w3, [x0], #1
+    add     x1, x1, #1
+    sub     x2, x2, #1
+    b       1b
+2:  cmp     x2, #8
+    b.lo    4f
+3:  ldtr    x3, [x1]
+    str     x3, [x0], #8
+    add     x1, x1, #8
+    sub     x2, x2, #8
+    cmp     x2, #8
+    b.hs    3b
+4:  cbz     x2, 6f
+5:  ldtrb   w3, [x1]
     strb    w3, [x0], #1
     add     x1, x1, #1
     subs    x2, x2, #1
-    b.ne    1b
-2:  mov     x0, #0
+    b.ne    5b
+6:  mov     x0, #0
     ret
 
 // kcore_copy_to_user(user_dst, kernel_src, len) -> bytes not copied
 .global kcore_copy_to_user
 kcore_copy_to_user:
-    cbz     x2, 4f
-3:  ldrb    w3, [x1], #1
+    cmp     x2, #8
+    b.lo    4f
+1:  tst     x0, #7
+    b.eq    2f
+    ldrb    w3, [x1], #1
+    sttrb   w3, [x0]
+    add     x0, x0, #1
+    sub     x2, x2, #1
+    b       1b
+2:  cmp     x2, #8
+    b.lo    4f
+3:  ldr     x3, [x1], #8
+    sttr    x3, [x0]
+    add     x0, x0, #8
+    sub     x2, x2, #8
+    cmp     x2, #8
+    b.hs    3b
+4:  cbz     x2, 6f
+5:  ldrb    w3, [x1], #1
     sttrb   w3, [x0]
     add     x0, x0, #1
     subs    x2, x2, #1
-    b.ne    3b
-4:  mov     x0, #0
+    b.ne    5b
+6:  mov     x0, #0
     ret
 
 // kcore_load_user_u32(kernel_dst, user_src) -> 0, or 1 if the load faulted. One LDTR of a W
