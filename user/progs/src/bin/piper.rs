@@ -5,12 +5,20 @@
 //! basic: one process at both ends. dup: `dup` and what closes an end. fork: a child at the other
 //! end, and two that write at once. spawn: what a new program and `exec` find open (they run the
 //! modes given, closed and kept). counts FILE: descriptor 0 has the line `wc` makes of FILE.
+//!
+//! stream: 100 MB from a child. close N: an end closed at every moment of the other side's call.
+//! many N: 3 threads write and 3 read at once. end HOW: `exit` (code 5), `fault`, `exec` (code 9,
+//! from the mode after) or `kill` (by the kernel) while threads sleep at both ends. shared HOW: the
+//! same for a child, whose parent has the other ends, or copies (`exec` runs the mode quit). pair:
+//! the kernel kills one of two children in the middle of a stream. refused: a pipe without memory.
 
 #![no_std]
 #![no_main]
 
+use core::sync::atomic::{AtomicI64, AtomicU32, Ordering};
+
 use ulib::mem::Mapping;
-use ulib::{eprintln, sys};
+use ulib::{eprintln, sys, thread};
 
 ulib::entry!(main);
 
@@ -45,8 +53,21 @@ fn main() -> i64 {
         Some(b"closed") => closed(),
         Some(b"kept") => kept(),
         Some(b"counts") => counts(args.next().unwrap_or_default()),
+        Some(b"stream") => stream(),
+        Some(b"close") => close(number(args.next())),
+        Some(b"many") => many(number(args.next())),
+        Some(b"end") => end(args.next().unwrap_or_default()),
+        Some(b"after") => after(),
+        Some(b"shared") => shared(args.next().unwrap_or_default()),
+        Some(b"quit") => ENDED_BY_EXEC,
+        Some(b"pair") => pair(),
+        Some(b"refused") => refused(),
         _ => 99,
     }
+}
+
+fn number(arg: Option<&[u8]>) -> u32 {
+    arg.and_then(ulib::decimal).unwrap_or(0) as u32
 }
 
 /// The byte at `at` of every long stream here.
@@ -325,13 +346,18 @@ fn dup() -> i64 {
 /// What goes each way between parent and child.
 const STREAM: usize = 1 << 20;
 
-/// Writes the stream in pieces of many sizes, up to more than the pipe holds.
-fn send(fd: u64) -> Result<(), i64> {
-    const SIZES: [usize; 6] = [1, 511, 4096, 4097, 9001, 20_000];
-    let mut buf = [0u8; 20_000];
-    let mut at = 0;
-    for &size in SIZES.iter().cycle() {
-        let len = size.min(STREAM - at);
+/// The most one call here writes: more than the pipe holds.
+const MUCH: usize = 20_000;
+/// What [`send`] writes and [`receive`] asks for at a time, in turn.
+const WRITES: [usize; 6] = [1, 511, 4096, 4097, 9001, MUCH];
+const READS: [usize; 6] = [7, 4096, 513, 9001, 1, 3000];
+
+/// Writes the first `length` bytes of the pattern in pieces of `sizes`. Their checksum.
+fn send(fd: u64, length: usize, sizes: &[usize]) -> Result<u64, i64> {
+    let mut buf = [0u8; MUCH];
+    let (mut at, mut hash) = (0, FNV_OFFSET);
+    for &size in sizes.iter().cycle() {
+        let len = size.min(length - at);
         if len == 0 {
             break;
         }
@@ -341,17 +367,17 @@ fn send(fd: u64) -> Result<(), i64> {
         if n != len as i64 {
             return Err(n);
         }
+        hash = fnv1a(hash, &buf[..len]);
         at += len;
     }
-    Ok(())
+    Ok(hash)
 }
 
 /// Length and checksum of all that comes.
-fn receive(fd: u64) -> Result<(usize, u64), i64> {
-    const SIZES: [usize; 6] = [7, 4096, 513, 9001, 1, 3000];
+fn receive(fd: u64, sizes: &[usize]) -> Result<(usize, u64), i64> {
     let mut buf = [0u8; 9001];
     let (mut total, mut hash) = (0, FNV_OFFSET);
-    for &size in SIZES.iter().cycle() {
+    for &size in sizes.iter().cycle() {
         match sys::read(fd, &mut buf[..size]) {
             0 => break,
             n if n < 0 => return Err(n),
@@ -379,22 +405,56 @@ fn fork() -> i64 {
         // Its copies of the ends it does not use, or the data would never end.
         sys::close(down_w);
         sys::close(up_r);
-        let got = receive(down_r);
-        let sent = send(up_w);
+        let got = receive(down_r, &READS);
+        let sent = send(up_w, STREAM, &WRITES);
         sys::exit(match (got == Ok(want), sent) {
-            (true, Ok(())) => 0,
+            (true, Ok(_)) => 0,
             (false, _) => 1,
             (_, Err(_)) => 2,
         });
     }
     expect!(2, child > 0, true);
     expect!(3, (sys::close(down_r), sys::close(up_w)), (0, 0));
-    expect!(4, send(down_w), Ok(()));
+    expect!(4, send(down_w, STREAM, &WRITES), Ok(want.1));
     expect!(5, sys::close(down_w), 0);
-    expect!(6, receive(up_r), Ok(want));
+    expect!(6, receive(up_r, &READS), Ok(want));
     expect!(7, sys::close(up_r), 0);
     expect!(8, sys::wait(child), Ok((child as u64, 0)));
-    unmixed()
+    match whole() {
+        0 => unmixed(),
+        failed => failed,
+    }
+}
+
+/// A child's piece waits for room while there is some, but not enough: this process's bytes, which
+/// fit, come before all of it.
+fn whole() -> i64 {
+    let mut buf = [0u8; CAPACITY];
+    let Ok((r, w)) = new_pipe() else {
+        return 10;
+    };
+    expect!(11, fill_pipe(w), CAPACITY as i64);
+    let child = sys::fork();
+    if child == 0 {
+        sys::exit((sys::write_to(w, &[b'+'; PIECE]) != PIECE as i64).into());
+    }
+    expect!(12, child > 0, true);
+    // The child has time to sleep, and to put in a part if the kernel lets it. A slower one
+    // changes nothing here.
+    sys::sleep_ms(20);
+    expect!(13, read_full(r, &mut buf[..1000]), 1000);
+    sys::sleep_ms(20);
+    expect!(14, sys::write_to(w, &[b'!'; 500]), 500);
+    expect!(15, sys::close(w), 0);
+    let rest = CAPACITY - 1000;
+    expect!(16, read_full(r, &mut buf[..rest]), rest as i64);
+    expect!(17, is_pattern(&buf[..rest], 1000), true);
+    expect!(18, read_full(r, &mut buf), 500 + PIECE as i64);
+    expect!(19, buf[..500] == [b'!'; 500], true);
+    expect!(20, buf[500..][..PIECE] == [b'+'; PIECE], true);
+    expect!(21, sys::wait(child), Ok((child as u64, 0)));
+    expect!(22, sys::close(r), 0);
+    0
 }
 
 const WRITERS: usize = 2;
@@ -412,7 +472,7 @@ fn record(writer: usize, number: usize) -> [u8; PIECE] {
 /// come in order.
 fn unmixed() -> i64 {
     let Ok((r, w)) = new_pipe() else {
-        return 20;
+        return 30;
     };
     let mut children = [0; WRITERS];
     for (writer, child) in children.iter_mut().enumerate() {
@@ -426,29 +486,29 @@ fn unmixed() -> i64 {
             }
             sys::exit(0);
         }
-        expect!(21, *child > 0, true);
+        expect!(31, *child > 0, true);
     }
-    expect!(22, sys::close(w), 0);
+    expect!(32, sys::close(w), 0);
     let mut next = [0; WRITERS];
     let mut got = [0u8; PIECE];
     for _ in 0..WRITERS * RECORDS {
         // In two odd parts, so that the pieces do not stay on the ring's pages.
         let (first, second) = got.split_at_mut(1001);
-        expect!(23, read_full(r, first), 1001);
-        expect!(24, read_full(r, second), PIECE as i64 - 1001);
+        expect!(33, read_full(r, first), 1001);
+        expect!(34, read_full(r, second), PIECE as i64 - 1001);
         let writer = usize::from(got[PIECE - 1] >> 6);
-        expect!(25, writer < WRITERS, true);
+        expect!(35, writer < WRITERS, true);
         if got != record(writer, next[writer]) {
             eprintln!("piper: record {} of writer {writer} is mixed", next[writer]);
-            return 26;
+            return 36;
         }
         next[writer] += 1;
     }
-    expect!(27, next, [RECORDS; WRITERS]);
-    expect!(28, sys::read(r, &mut got), 0);
-    expect!(29, sys::close(r), 0);
+    expect!(37, next, [RECORDS; WRITERS]);
+    expect!(38, sys::read(r, &mut got), 0);
+    expect!(39, sys::close(r), 0);
     for child in children {
-        expect!(30, sys::wait(child), Ok((child as u64, 0)));
+        expect!(40, sys::wait(child), Ok((child as u64, 0)));
     }
     0
 }
@@ -581,4 +641,589 @@ fn counts(name: &[u8]) -> i64 {
     expect!(6, numbers.next(), Some(Some(bytes)));
     expect!(7, numbers.next(), None);
     0
+}
+
+/// What `stream` sends.
+const LONG: usize = 100_000_000;
+
+/// One child writes, this process reads, and the child says over a second pipe what the checksum
+/// must be. No size is a multiple of a page or of the ring.
+fn stream() -> i64 {
+    let (Ok((r, w)), Ok((sum_r, sum_w))) = (new_pipe(), new_pipe()) else {
+        return 1;
+    };
+    let child = sys::fork();
+    if child == 0 {
+        sys::close(r);
+        sys::close(sum_r);
+        let Ok(hash) = send(w, LONG, &[4095, MUCH, 1, 8193, 511, 12_289]) else {
+            sys::exit(1);
+        };
+        sys::exit((sys::write_to(sum_w, &hash.to_le_bytes()) != 8).into());
+    }
+    expect!(2, child > 0, true);
+    expect!(3, (sys::close(w), sys::close(sum_w)), (0, 0));
+    let got = receive(r, &[9001, 4095, 8191, 513, 7, 5000]);
+    let mut hash = [0; 8];
+    expect!(4, read_full(sum_r, &mut hash), 8);
+    expect!(5, got, Ok((LONG, u64::from_le_bytes(hash))));
+    expect!(6, sys::wait(child), Ok((child as u64, 0)));
+    0
+}
+
+type Entry = extern "C" fn(u64) -> !;
+
+const STACK: u64 = 64 << 10;
+/// Threads one mode has.
+const MOST: usize = 8;
+static IDS: [AtomicU32; MOST] = [const { AtomicU32::new(0) }; MOST];
+
+/// Starts a thread, which `thread::join(&IDS[i])` waits for. Its stack goes with the process.
+fn start(i: usize, entry: Entry, arg: u64) {
+    let started =
+        Mapping::new(STACK).and_then(|stack| thread::spawn_joinable(entry, &stack, arg, &IDS[i]));
+    if let Err(e) = started {
+        fail("no thread", e);
+    }
+}
+
+/// Ends the program from any thread.
+fn fail(what: &str, value: i64) -> ! {
+    eprintln!("piper: {what}: {value}");
+    sys::exit(90)
+}
+
+/// Waits awake until `word` is `value`, so that the caller goes on as soon as it is.
+fn reach(word: &AtomicU32, value: u32) {
+    let mut looks = 0u32;
+    while word.load(Ordering::Acquire) != value {
+        looks += 1;
+        if looks.is_multiple_of(1000) {
+            sys::yield_now(); // the other thread may need this CPU
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// Small numbers without a pattern.
+struct Random(u32);
+
+impl Random {
+    fn below(&mut self, n: u32) -> u32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 17;
+        self.0 ^= self.0 << 5;
+        self.0 % n
+    }
+
+    /// Passes from no time to `1 << longest` turns of a loop, short times as often as long ones.
+    fn delay(&mut self, longest: u32) {
+        let most = 1 << self.below(longest + 1);
+        for _ in 0..self.below(most) {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+/// The numbers `close` gets in every round.
+const R: u64 = 3;
+const W: u64 = 4;
+/// The round the threads of `close` are to do, the last one the closing thread has done, and what
+/// it saw there.
+static ROUND: AtomicU32 = AtomicU32::new(0);
+static DONE: AtomicU32 = AtomicU32::new(0);
+static SEEN: AtomicI64 = AtomicI64::new(0);
+
+/// What a round of `close` closes while the other thread reads or writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Closed {
+    /// The only end to write, with nothing written.
+    Writer,
+    /// The same after more than the pipe holds.
+    WriterAfterData,
+    /// The only end to read.
+    Reader,
+    /// The same after a read.
+    ReaderAfterData,
+    /// The descriptor the other thread reads from.
+    SameReader,
+    /// The descriptor the other thread writes to.
+    SameWriter,
+}
+
+impl Closed {
+    fn of(round: u32) -> Self {
+        match round % 6 {
+            0 => Self::Writer,
+            1 => Self::WriterAfterData,
+            2 => Self::Reader,
+            3 => Self::ReaderAfterData,
+            4 => Self::SameReader,
+            _ => Self::SameWriter,
+        }
+    }
+}
+
+/// The thread that closes.
+extern "C" fn closes(rounds: u64) -> ! {
+    let mut random = Random(0x2545_f491);
+    let mut buf = [0u8; MUCH];
+    for round in 1..=rounds as u32 {
+        reach(&ROUND, round);
+        let closed = Closed::of(round);
+        let before = match closed {
+            Closed::WriterAfterData => {
+                fill(&mut buf, 0);
+                sys::write_to(W, &buf)
+            }
+            Closed::ReaderAfterData => sys::read(R, &mut buf[..3000]),
+            _ => 0,
+        };
+        if round % 64 < 6 {
+            sys::sleep_ms(1); // now and then the other one is surely asleep
+        } else {
+            // Up to much more than a call takes, so that the close falls at every point of it.
+            random.delay(12);
+        }
+        let fd = match closed {
+            Closed::Writer | Closed::WriterAfterData | Closed::SameWriter => W,
+            Closed::Reader | Closed::ReaderAfterData | Closed::SameReader => R,
+        };
+        if sys::close(fd) != 0 {
+            fail("not closed", fd as i64);
+        }
+        let seen = match closed {
+            Closed::SameReader => sys::write_to(W, b"x"),
+            Closed::SameWriter => read_full(R, &mut buf),
+            _ => before,
+        };
+        SEEN.store(seen, Ordering::Relaxed);
+        DONE.store(round, Ordering::Release);
+    }
+    thread::exit()
+}
+
+/// A call holds the end it uses until it returns. So closing the only descriptor of an end while
+/// another thread is in a call on it has one of two results, and no third: the call came later
+/// and finds no descriptor (`EBADF`), and the other side finds the end closed; or the call came
+/// first and goes on as if nothing had been closed, sleep included, the other side finds the end
+/// open, and it closes when the call returns.
+fn close(rounds: u32) -> i64 {
+    const ALL: i64 = MUCH as i64;
+    let mut data = [0u8; MUCH];
+    let mut buf = [0u8; MUCH];
+    fill(&mut data, 0);
+    start(0, closes, rounds.into());
+    let mut random = Random(0x9e37_79b9);
+    let (mut in_call, mut broken) = (0, 0);
+    for round in 1..=rounds {
+        expect!(1, new_pipe(), Ok((R, W)));
+        let closed = Closed::of(round);
+        buf.fill(0);
+        ROUND.store(round, Ordering::Release);
+        random.delay(9); // so that the close sometimes comes first
+        let got = match closed {
+            Closed::Writer | Closed::WriterAfterData => read_full(R, &mut buf),
+            Closed::SameReader => sys::read(R, &mut buf[..9]),
+            _ => sys::write_to(W, &data),
+        };
+        if closed == Closed::WriterAfterData {
+            // The end of the data is still to come, perhaps only now.
+            expect!(2, sys::read(R, &mut buf[..1]), 0);
+        }
+        reach(&DONE, round);
+        let seen = SEEN.load(Ordering::Relaxed);
+        let good = match closed {
+            Closed::Writer => got == 0,
+            Closed::WriterAfterData => got == ALL && seen == ALL && buf == data,
+            // As many whole pieces as there was room for, if any came before the end.
+            Closed::Reader => {
+                broken += u32::from(got == sys::EPIPE);
+                got == sys::EPIPE || matches!(got, 4096 | 8192 | 12_288 | 16_384)
+            }
+            Closed::ReaderAfterData => {
+                (1..=3000).contains(&seen) && matches!(got, 4096 | 8192 | 12_288 | 16_384)
+            }
+            Closed::SameReader => {
+                in_call += u32::from(got == 1);
+                matches!((got, seen), (1, 1) | (sys::EBADF, sys::EPIPE))
+            }
+            Closed::SameWriter => {
+                in_call += u32::from(got == ALL);
+                matches!((got, seen), (ALL, ALL) | (sys::EBADF, 0))
+            }
+        };
+        if !good {
+            eprintln!("piper: round {round}, {closed:?}: got {got}, the other thread {seen}");
+            return 3;
+        }
+        // What is left: the pipe has lost its other end by now, whoever held it.
+        let left = match closed {
+            Closed::Writer | Closed::WriterAfterData | Closed::SameWriter => {
+                expect!(4, sys::read(R, &mut buf), 0);
+                R
+            }
+            Closed::Reader | Closed::ReaderAfterData | Closed::SameReader => {
+                expect!(5, sys::write_to(W, b"x"), sys::EPIPE);
+                W
+            }
+        };
+        expect!(6, sys::close(left), 0);
+    }
+    thread::join(&IDS[0]);
+    eprintln!(
+        "piper: {rounds} closes; {broken} before the first piece, {in_call} of a descriptor in use"
+    );
+    0
+}
+
+/// `many`: this many threads write, and as many read.
+const SIDE: usize = 3;
+/// The most 32-bit numbers each of them writes.
+const NUMBERS: usize = 200_000;
+/// A bit for every number that has arrived.
+static ARRIVED: [AtomicU32; SIDE * NUMBERS / 32] =
+    [const { AtomicU32::new(0) }; SIDE * NUMBERS / 32];
+static NUMBERS_EACH: AtomicU32 = AtomicU32::new(0);
+static TOTAL: AtomicU32 = AtomicU32::new(0);
+
+/// The descriptors of thread `i` of either side.
+fn own_reader(i: usize) -> u64 {
+    10 + i as u64
+}
+
+fn own_writer(i: usize) -> u64 {
+    20 + i as u64
+}
+
+/// Writes its numbers, from one to 5000 at a time.
+extern "C" fn writes_numbers(i: u64) -> ! {
+    let mut random = Random(77 + i as u32);
+    let mut buf = [0u8; MUCH];
+    let each = NUMBERS_EACH.load(Ordering::Relaxed);
+    let (mut next, end) = (i as u32 * each, (i as u32 + 1) * each);
+    while next < end {
+        let count = (1 + random.below(MUCH as u32 / 4)).min(end - next);
+        let part = &mut buf[..4 * count as usize];
+        for (word, number) in part.chunks_exact_mut(4).zip(next..) {
+            word.copy_from_slice(&number.to_le_bytes());
+        }
+        let n = sys::write_to(own_writer(i as usize), part);
+        if n != part.len() as i64 {
+            fail("many: write", n);
+        }
+        next += count;
+    }
+    sys::close(own_writer(i as usize));
+    thread::exit()
+}
+
+/// Reads whole numbers, as only such are ever written, until the last writer has closed.
+extern "C" fn reads_numbers(i: u64) -> ! {
+    let mut random = Random(99 + i as u32);
+    let mut buf = [0u8; MUCH];
+    loop {
+        let len = 4 * (1 + random.below(MUCH as u32 / 4)) as usize;
+        let n = sys::read(own_reader(i as usize), &mut buf[..len]);
+        if n == 0 {
+            break;
+        }
+        if n < 0 || n % 4 != 0 {
+            fail("many: read", n);
+        }
+        for word in buf[..n as usize].chunks_exact(4) {
+            let number = word.iter().rev().fold(0, |n, &b| n << 8 | u32::from(b));
+            let bit = 1 << (number % 32);
+            let Some(bits) = ARRIVED.get(number as usize / 32) else {
+                fail("many: made up", number.into());
+            };
+            if bits.fetch_or(bit, Ordering::Relaxed) & bit != 0 {
+                fail("many: twice", number.into());
+            }
+        }
+        TOTAL.fetch_add(n as u32 / 4, Ordering::Relaxed);
+    }
+    sys::close(own_reader(i as usize));
+    thread::exit()
+}
+
+/// Every number arrives, and once. Each side closes its descriptors one by one.
+fn many(each: u32) -> i64 {
+    let each = each.min(NUMBERS as u32);
+    NUMBERS_EACH.store(each, Ordering::Relaxed);
+    expect!(1, new_pipe(), Ok((R, W)));
+    for i in 0..SIDE {
+        expect!(2, sys::dup(R, own_reader(i)), own_reader(i) as i64);
+        expect!(3, sys::dup(W, own_writer(i)), own_writer(i) as i64);
+    }
+    expect!(4, (sys::close(R), sys::close(W)), (0, 0));
+    for i in 0..SIDE {
+        start(i, reads_numbers, i as u64);
+        start(SIDE + i, writes_numbers, i as u64);
+    }
+    for id in &IDS[..2 * SIDE] {
+        thread::join(id);
+    }
+    // None twice, and this many.
+    expect!(5, TOTAL.load(Ordering::Relaxed), SIDE as u32 * each);
+    0
+}
+
+const ENDED_BY_EXIT: i64 = 5;
+const ENDED_BY_EXEC: i64 = 9;
+
+/// Both only come back when their process is alive and the pipe has changed.
+extern "C" fn reads_forever(fd: u64) -> ! {
+    fail("a read came back", sys::read(fd, &mut [0; 64]))
+}
+
+extern "C" fn writes_forever(fd: u64) -> ! {
+    fail("a write came back", sys::write_to(fd, &[b'!'; PIECE]))
+}
+
+/// Ends the calling process, or waits for the kernel to; `exec` runs `piper NEXT`.
+fn finish(how: &[u8], next: &[u8]) -> i64 {
+    match how {
+        b"exit" => return ENDED_BY_EXIT,
+        b"fault" => {
+            if let Ok(page) = Mapping::new(1) {
+                sys::unmap(page.address(), page.bytes());
+                page.get(0);
+            }
+        }
+        b"exec" => {
+            sys::exec("/bin/piper", next);
+        }
+        _ => loop {
+            sys::sleep_ms(1000);
+        },
+    }
+    3
+}
+
+/// Fills an empty pipe.
+fn fill_pipe(w: u64) -> i64 {
+    let mut data = [0u8; CAPACITY];
+    fill(&mut data, 0);
+    sys::write_to(w, &data)
+}
+
+/// Whether the pipe holds what [`fill_pipe`] wrote, which this reads.
+fn still_full(r: u64) -> bool {
+    let mut buf = [0u8; CAPACITY];
+    read_full(r, &mut buf) == CAPACITY as i64 && is_pattern(&buf, 0)
+}
+
+/// One process with all ends, and two threads asleep at each side.
+fn end(how: &[u8]) -> i64 {
+    expect!(1, new_pipe(), Ok((3, 4)));
+    expect!(2, new_pipe(), Ok((5, 6)));
+    expect!(3, fill_pipe(6), CAPACITY as i64);
+    for i in 0..2 {
+        start(i, reads_forever, 3);
+        start(2 + i, writes_forever, 6);
+    }
+    sys::sleep_ms(50);
+    eprintln!("piper: asleep");
+    finish(how, b"piper\0after\0")
+}
+
+/// The new program in place of `end`: it has the pipes, and nobody else is at them.
+fn after() -> i64 {
+    let mut buf = [0u8; 64];
+    expect!(1, sys::write_to(4, b"alone"), 5);
+    expect!(2, sys::read(3, &mut buf), 5);
+    expect!(3, still_full(5), true);
+    expect!(4, sys::close(6), 0);
+    expect!(5, sys::read(5, &mut buf), 0);
+    ENDED_BY_EXEC
+}
+
+/// Asleep in the parent of `shared` before its child is, on the pipe both have both ends of.
+extern "C" fn survives_reading(fd: u64) -> ! {
+    let mut buf = [0u8; 64];
+    let n = sys::read(fd, &mut buf);
+    if n != 5 || &buf[..5] != b"alive" {
+        fail("the surviving reader got", n);
+    }
+    thread::exit()
+}
+
+extern "C" fn survives_writing(fd: u64) -> ! {
+    let n = sys::write_to(fd, &[b'+'; PIECE]);
+    if n != PIECE as i64 {
+        fail("the surviving writer got", n);
+    }
+    thread::exit()
+}
+
+/// Asleep in the parent until the child, which has the only other end, is gone.
+extern "C" fn reads_to_the_end(fd: u64) -> ! {
+    let n = sys::read(fd, &mut [0; 64]);
+    if n != 0 {
+        fail("no end of the data but", n);
+    }
+    thread::exit()
+}
+
+extern "C" fn writes_to_the_end(fd: u64) -> ! {
+    let n = sys::write_to(fd, &[0; MUCH]);
+    if n != CAPACITY as i64 {
+        fail("a broken write gave", n);
+    }
+    let n = sys::write_to(fd, b"x");
+    if n != sys::EPIPE {
+        fail("no EPIPE but", n);
+    }
+    thread::exit()
+}
+
+/// A child ends while its threads sleep at pipes it shares with this process.
+fn shared(how: &[u8]) -> i64 {
+    // The child has the only end to read of `empty` and of `down`, and the only one to write of
+    // `full` and of `up`. Of the other two both have both.
+    let mut pipes = [(0, 0); 7];
+    for pipe in &mut pipes {
+        let Ok(new) = new_pipe() else { return 1 };
+        *pipe = new;
+    }
+    let [empty, full, up, down, both_empty, both_full, ready] = pipes;
+    expect!(2, fill_pipe(full.1), CAPACITY as i64);
+    expect!(3, fill_pipe(both_full.1), CAPACITY as i64);
+    // First in line at the pipes the child will sleep at too.
+    start(0, survives_reading, both_empty.0);
+    start(1, survives_writing, both_full.1);
+    sys::sleep_ms(20);
+
+    let child = sys::fork();
+    if child == 0 {
+        for fd in [empty.1, full.0, up.0, down.1, ready.0] {
+            sys::close(fd);
+        }
+        start(4, reads_forever, empty.0);
+        start(5, writes_forever, full.1);
+        start(6, reads_forever, both_empty.0);
+        start(7, writes_forever, both_full.1);
+        sys::sleep_ms(50);
+        sys::write_to(ready.1, b"r");
+        if how != b"kill" {
+            sys::sleep_ms(20); // until the parent's threads sleep as well
+        }
+        sys::exit(finish(how, b"piper\0quit\0"));
+    }
+    expect!(4, child > 0, true);
+    for fd in [empty.0, full.1, up.1, down.0, ready.1] {
+        expect!(5, sys::close(fd), 0);
+    }
+    start(2, reads_to_the_end, up.0);
+    start(3, writes_to_the_end, down.1);
+    expect!(6, sys::read(ready.0, &mut [0; 1]), 1);
+    sys::sleep_ms(10);
+    eprintln!("piper: asleep");
+    let Ok((_, status)) = sys::wait(child) else {
+        return 7;
+    };
+    let right = match how {
+        b"exit" => sys::exited(status) == Some(ENDED_BY_EXIT as u8),
+        b"exec" => sys::exited(status) == Some(ENDED_BY_EXEC as u8),
+        _ => sys::killed(status),
+    };
+    expect!(8, (right, status), (true, status));
+    thread::join(&IDS[2]);
+    thread::join(&IDS[3]);
+
+    let mut buf = [0u8; PIECE];
+    expect!(9, sys::write_to(empty.1, b"x"), sys::EPIPE);
+    expect!(10, still_full(full.0), true);
+    expect!(11, sys::read(full.0, &mut buf), 0);
+    // These go on, without anything from the child's threads.
+    expect!(12, sys::write_to(both_empty.1, b"alive"), 5);
+    thread::join(&IDS[0]);
+    expect!(13, still_full(both_full.0), true);
+    expect!(14, read_full(both_full.0, &mut buf), PIECE as i64);
+    expect!(15, buf == [b'+'; PIECE], true);
+    thread::join(&IDS[1]);
+    expect!(16, sys::close(both_full.1), 0);
+    expect!(17, sys::read(both_full.0, &mut buf), 0);
+    0
+}
+
+/// A child writes to another until the kernel kills one of them. The other must notice and end.
+fn pair() -> i64 {
+    let Ok((r, w)) = new_pipe() else { return 1 };
+    let writer = sys::fork();
+    if writer == 0 {
+        sys::close(r);
+        let mut data = [0u8; MUCH];
+        fill(&mut data, 0);
+        loop {
+            match sys::write_to(w, &data) {
+                n if n == MUCH as i64 => {}
+                // Some pieces were in before the reader died.
+                n if n == sys::EPIPE || n > 0 && n % PIECE as i64 == 0 => break,
+                n => fail("pair: write", n),
+            }
+        }
+        expect!(2, sys::write_to(w, b"x"), sys::EPIPE);
+        sys::exit(0);
+    }
+    let reader = sys::fork();
+    if reader == 0 {
+        sys::close(w);
+        let mut buf = [0u8; 5001];
+        let mut at = 0;
+        loop {
+            match sys::read(r, &mut buf) {
+                0 => sys::exit(0),
+                n if n > 0 => {
+                    for &b in &buf[..n as usize] {
+                        if b != pattern(at) {
+                            fail("pair: wrong byte at", at as i64);
+                        }
+                        at = (at + 1) % MUCH;
+                    }
+                }
+                n => fail("pair: read", n),
+            }
+        }
+    }
+    expect!(3, writer > 0 && reader > 0, true);
+    expect!(4, (sys::close(r), sys::close(w)), (0, 0));
+    eprintln!("piper: streaming");
+    let (Ok((_, a)), Ok((_, b))) = (sys::wait(writer), sys::wait(reader)) else {
+        return 5;
+    };
+    let one = sys::killed(a) && b == 0 || sys::killed(b) && a == 0;
+    expect!(6, (one, a, b), (true, a, b));
+    0
+}
+
+/// The kernel takes all memory after the first line, and gives it back after the second.
+fn refused() -> i64 {
+    // The first line's own needs are met now.
+    eprintln!("piper: ready");
+    loop {
+        match new_pipe() {
+            Ok(ends) => expect!(1, (ends, sys::close(3), sys::close(4)), ((3, 4), 0, 0)),
+            Err(e) => {
+                expect!(2, e, sys::ENOMEM);
+                break;
+            }
+        }
+        sys::sleep_ms(1);
+    }
+    for fd in 3..64 {
+        expect!(3, mode(fd), Err(sys::EBADF));
+    }
+    eprintln!("piper: refused");
+    loop {
+        match new_pipe() {
+            Ok(ends) => {
+                expect!(4, ends, (3, 4));
+                return 0;
+            }
+            Err(e) => expect!(5, e, sys::ENOMEM),
+        }
+        sys::sleep_ms(1);
+    }
 }

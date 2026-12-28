@@ -292,6 +292,8 @@ routines use `LDTR`/`STTR`, which PAN does not affect.
   - `futex_wait(address, expected, timeout_ms)` and `futex_wake(address, count)`: sleep until another
     thread of the process has changed a word; `ulib` has a mutex, a condition variable and `join` on
     them;
+  - `pipe(fds)` and `dup(old, new)`: a pipe of 16 KiB with an end to read and one to write, and a
+    second number for an open object. Descriptors 0 to 2 are ordinary and start as the console;
   - `map(len)` and `unmap(addr, len)`: zeroed pages at an address the kernel chooses;
   - `read_input`: blocking, evdev-style events stamped in µs since kernel entry;
   - `display_info`;

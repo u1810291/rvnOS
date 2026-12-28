@@ -3,8 +3,9 @@
 What is done, what is left and how to continue. **Start here when picking the work up again**, and update this file
 whenever a step ends. Details are in the linked documents.
 
-**Last updated:** 2026-12-29. **Now:** P3.4, pipes, on `feat/p3-pipes` (on top of
-`perf/disk-read-size`, #40). Its steps are ticked off under "What is left".
+**Last updated:** 2026-12-29. **Now:** P3.4, pipes, on `feat/p3-pipes` (#40, on which it
+builds, is in `main`). The code and its
+tests are done; the full suite, the push and the pull request are left. After that: the design of P3.5 (signals).
 
 ## Finished: faster large reads
 
@@ -228,7 +229,7 @@ Design: [`threads-pipes-signals.md`](../design/threads-pipes-signals.md).
 | P3.1 | Memory shared safely by several threads; `map`, `unmap` | Done | `bc48695` |
 | P3.2 | Up to 64 threads per program; boot option `threads=N` | Done | `c175467` |
 | P3.3 | Futexes; lock, condition variable and `join` for programs | Done | `19e268d` |
-| P3.4 | Pipes | **Part 1 done, part 2 (proof) in work** | |
+| P3.4 | Pipes | Done, full suite not run | |
 | P3.5 | Signals | Outline approved, needs detail | |
 
 Also on the branch: `1c70494` fixes an idle CPU that could sleep through a call from another CPU.
@@ -242,7 +243,7 @@ Also on the branch: `1c70494` fixes an idle CPU that could sleep through a call 
 
 ## What is left
 
-### 1. P3.4, pipes (in work)
+### 1. P3.4, pipes (done, not pushed)
 
 One program's output becomes another's input, as in `run cat file | wc`. The design is decided. Two parts:
 
@@ -259,15 +260,25 @@ One program's output becomes another's input, as in `run cat file | wc`. The des
 Checked: 414 host tests, `fstest` 95 of 95 with four CPUs and with one, self-test 89 of 89 with and without hardware
 acceleration. The full suite (`scripts/test-qemu.sh`) has not been run on this step.
 
-**Part 2, proof**
+**Part 2, proof** (done 2026-12-29)
 
-- [ ] 100 MB through a pipe with a checksum; ends closed at every moment
-- [ ] Exit, fault, kill and `exec` while a thread sleeps in a pipe
-- [ ] Refused memory: `pipe` without memory, and a sleeper whose place on the list is refused
-- [ ] Deliberate mistakes put into the code, to see which rows catch them
-- [ ] A stronger test for a futex waiter that reads the word before it enters the queue. Today only `futex-fork` caught
-      that mistake, in the second of two runs.
-- [ ] Documents
+- [x] 100 MB through a pipe with a checksum; ends closed at every moment
+- [x] Exit, fault, kill and `exec` while a thread sleeps in a pipe
+- [x] Refused memory: `pipe` without memory, and a sleeper whose place on the list is refused
+- [x] Deliberate mistakes put into the code, to see which rows catch them
+- [x] A stronger test for a futex waiter that reads the word before it enters the queue. The new row
+      `futex-gap` catches that mistake in 5 of 5 boots.
+- [x] Documents
+
+The new tests found no mistake in the pipes, and each of 12 deliberate mistakes was caught
+([test plan](../testing/test-plan.md)). 100 MB go through a pipe in 0.5 s on the Mac's own cores (195 MB/s, with making and
+checking the bytes).
+
+Checked: 414 host tests; `fstest` 100 of 100 with four CPUs and with one on HVF, and with four on TCG. The new rows add
+about 8 s.
+
+- [ ] Full suite (`scripts/test-qemu.sh`), which also covers the disk reads of #40
+- [ ] Push and pull request into `main`
 
 ### 2. P3.5, signals
 

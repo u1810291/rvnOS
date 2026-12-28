@@ -1,6 +1,6 @@
 # Threads, futexes, pipes and signals (P3)
 
-Status: approved on 2026-12-27 with the recommendations below; P3.0 to P3.3 implemented. Plan step P3 in
+Status: approved on 2026-12-27 with the recommendations below; P3.0 to P3.4 implemented. Plan step P3 in
 [`driver-and-linux-parity-plan.md`](../plans/driver-and-linux-parity-plan.md). Builds on
 [`processes-from-disk.md`](processes-from-disk.md).
 

@@ -75,8 +75,13 @@ pub(super) fn rows(r: &mut Results, cpu: usize) {
     );
     for (row, args, what) in [
         (
+            "futex-gap",
+            &[&b"gap"[..], b"50000"][..],
+            "2 words change 50000 times each, once and just as a thread goes to sleep there",
+        ),
+        (
             "futex-race",
-            &[&b"race"[..], b"20000"][..],
+            &[b"race", b"20000"],
             "2 threads wake 20000 times each while 4 wait for up to 2 ms at a word that changes: each wake counted is one wait that returned 0",
         ),
         (
