@@ -220,7 +220,7 @@ routines use `LDTR`/`STTR`, which PAN does not affect.
   - The trap frame saves `SP_EL0`, because user threads can be preempted mid-instruction
     stream.
 - **User pointers** are never dereferenced. `copy_from_user`/`copy_to_user` use
-  `LDTRB`/`STTRB`, which are checked with EL0 permissions, with a fault fix-up. A kernel or
+  `LDTR`/`STTR` (8 bytes at a time) and `LDTRB`/`STTRB`, which are checked with EL0 permissions, with a fault fix-up. A kernel or
   unmapped pointer therefore yields `EFAULT` instead of a kernel fault or an information
   leak.
 - **Loading.**

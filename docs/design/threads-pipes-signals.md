@@ -87,7 +87,7 @@ Done (`crates/kcore/src/mm.rs`, `crates/mm/src/window.rs`, `kernel/src/process.r
 - `fb_map` also refuses the unmapped page on each side of the window.
 - `map(0)` is `EINVAL`; over the limit, without a gap or without memory it is `ENOMEM`.
 - An address space takes at most 4 shared mappings.
-- The user copies are byte by byte, so another thread can see a word half written.
+- The user copies do not promise to move a word at once, so another thread can see a word half written.
 - A translation fault is resolved by trying again only if `FAR_EL1` is in the page that faulted. For an access
   that crosses into an unmapped page this was seen under TCG and HVF; that the architecture requires it is not
   verified.

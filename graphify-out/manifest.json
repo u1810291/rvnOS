@@ -498,9 +498,9 @@
     "semantic_hash": ""
   },
   "crates/kcore/src/user.rs": {
-    "mtime": 1798438503.8142304,
-    "seen": 1798439713.038319,
-    "ast_hash": "80cb35f4e908af0612eaa10e4e3696af",
+    "mtime": 1798482098.3424604,
+    "seen": 1798483130.731959,
+    "ast_hash": "0b8447a241523c7024b27f42ff70df6b",
     "semantic_hash": ""
   },
   "kernel/src/process.rs": {
@@ -924,9 +924,9 @@
     "semantic_hash": ""
   },
   "docs/design/kernel-architecture.md": {
-    "mtime": 1798480632.5225873,
-    "seen": 1798482054.714944,
-    "ast_hash": "37e0d996a058f81f92716bc113cb7ddb",
+    "mtime": 1798482098.343875,
+    "seen": 1798483130.732117,
+    "ast_hash": "1805e6fd7ebbb61d734ea82523113c8d",
     "semantic_hash": ""
   },
   "docs/design/kernel-stack-guards.md": {
@@ -990,9 +990,9 @@
     "semantic_hash": ""
   },
   "docs/plans/kernel-and-pixel-roadmap.md": {
-    "mtime": 1798432254.3023214,
-    "seen": 1798436475.089497,
-    "ast_hash": "8c2965c7e56cbc1dda89f6099f045d3b",
+    "mtime": 1798482098.3444917,
+    "seen": 1798483130.7321322,
+    "ast_hash": "da86b802ede48e078023c5c639b2cf5a",
     "semantic_hash": ""
   },
   "docs/plans/reliability-and-energy-roadmap.md": {
@@ -1110,9 +1110,9 @@
     "semantic_hash": ""
   },
   "docs/testing/benchmarks.md": {
-    "mtime": 1798482048.284588,
-    "seen": 1798482054.714988,
-    "ast_hash": "f377d85022f98e1bfee2dcfcbfa49e6f",
+    "mtime": 1798483080.6605697,
+    "seen": 1798483130.732159,
+    "ast_hash": "96fa0b8a144dc0b2d7e0d8d99c11aceb",
     "semantic_hash": ""
   },
   "docs/testing/test-plan.md": {
@@ -1458,9 +1458,9 @@
     "semantic_hash": ""
   },
   "docs/design/threads-pipes-signals.md": {
-    "mtime": 1798439772.9349682,
-    "seen": 1798440450.84901,
-    "ast_hash": "593057fab3a691dbfb412502172334d0",
+    "mtime": 1798482098.3453963,
+    "seen": 1798483130.732123,
+    "ast_hash": "315695b649529c8a40a7e0bd55c02e8b",
     "semantic_hash": ""
   },
   "crates/mm/src/window.rs": {
@@ -1476,9 +1476,9 @@
     "semantic_hash": ""
   },
   "kernel/src/selftest/aspace.rs": {
-    "mtime": 1798411488.971124,
-    "seen": 1798429712.6921878,
-    "ast_hash": "7bef235641963852f62e2550b3cd48a9",
+    "mtime": 1798482704.3434923,
+    "seen": 1798483130.7320452,
+    "ast_hash": "4f2afd7bf97dd3ed114920630c95eb1a",
     "semantic_hash": ""
   },
   "user/progs/src/bin/mapper.rs": {
@@ -1530,15 +1530,15 @@
     "semantic_hash": ""
   },
   "docs/plans/progress.md": {
-    "mtime": 1798482048.283317,
-    "seen": 1798482054.7149608,
-    "ast_hash": "cbf76201075fe4c2ce648e28781cb6da",
+    "mtime": 1798483080.6631107,
+    "seen": 1798483130.7321339,
+    "ast_hash": "0e7d466c9a94adece327700aef8d2eef",
     "semantic_hash": ""
   },
   "docs/research/algorithm-and-performance-audit.md": {
-    "mtime": 1798480609.7713273,
-    "seen": 1798482054.714964,
-    "ast_hash": "98c28910501d79f1b1501e7f210be0cf",
+    "mtime": 1798483080.661709,
+    "seen": 1798483130.732136,
+    "ast_hash": "2b6f3292c4ddf4589a098d6776701881",
     "semantic_hash": ""
   }
 }

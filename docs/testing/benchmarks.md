@@ -174,6 +174,22 @@ With 3,145,728 units (12 GiB of 4 KiB frames) the searches take 12 times as long
 In the kernel (HVF, 5 boots each, in turn) the system call, yield and compute rows did not move. Starting a process went
 from 112.0 to 106.9 us, but the ranges of the two overlap.
 
+### F5 (copies to and from programs), 2026-12-28
+
+`copy_from_user` and `copy_to_user` before and after, timed inside the kernel by a temporary patch of the self-test: HVF, 5
+boots each in turn, medians in ns per call. Both addresses are multiples of 8.
+
+| Bytes | From user: before | After | To user: before | After |
+|---:|---:|---:|---:|---:|
+| 4 | 5.9 | 5.6 | 5.1 | 5.6 |
+| 16 | 11.2 | 4.7 | 11.2 | 3.1 |
+| 64 | 35.8 | 7.2 | 35.8 | 7.2 |
+| 256 | 150 | 19.4 | 150 | 19.4 |
+| 4,096 | 2,115 | 300 | 2,114 | 300 |
+
+The same loops as a program on the Mac: unaligned addresses cost the same at 4 KiB, and copies of 1 to 7 bytes take about
+0.5 ns longer than before. The effect on whole programs was not measured.
+
 ## Sleep sweep (TMR-001)
 
 Why: the v1 benchmark `sleep_10ms` reported 19.7 ms for a 10 ms sleep (ratio 1.87 against

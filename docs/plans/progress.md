@@ -3,10 +3,40 @@
 What is done, what is left and how to continue. **Start here when picking the work up again**, and update this file
 whenever a step ends. Details are in the linked documents.
 
-**Last updated:** 2026-12-28. **Now:** faster search for free memory (next section). P3 stays frozen after
+**Last updated:** 2026-12-28. **Now:** faster copies to and from programs (next section). P3 stays frozen after
 step P3.3, at the owner's request.
 
-## Now: faster search for free memory
+## Now: faster copies to and from programs
+
+Branch `perf/user-copy`, on top of `perf/memory-search`. It fixes F5 of the
+[performance audit](../research/algorithm-and-performance-audit.md): the kernel copied data to and from programs one byte at
+a time.
+
+| # | Step | State |
+|---|---|---|
+| 1 | Copy 8 bytes at a time | Done |
+| 2 | Kernel test `user-copy`: every alignment, and copies that run into an unmapped page | Done |
+| 3 | Measurements inside the kernel | Done |
+| 4 | Commit | Done |
+| 5 | Push and pull request | Next |
+
+**Results** inside the kernel on the Mac's own cores (HVF), medians of 5 boots:
+
+| Copy | Before | Now |
+|---|---|---|
+| 4 KiB | 2,115 ns | 300 ns |
+| 64 bytes | 35.8 ns | 7.2 ns |
+| 4 bytes, to a program | 5.1 ns | 5.6 ns |
+
+How much faster whole programs become was not measured.
+
+**Checks:** 404 host tests, format and lint; the self-test with four CPUs on HVF (twice) and TCG; the disk and program checks
+on HVF with four CPUs and with one. The new test fails when a mistake is put into the copy on purpose. The full suite was
+not run on this change.
+
+**Next, from the audit:** why reading 1 MiB at once is slower than on Linux.
+
+## Finished: faster search for free memory
 
 Branch `perf/memory-search`, on top of `perf/context-switch`. It fixes F4 and F11 of the
 [performance audit](../research/algorithm-and-performance-audit.md): with memory nearly full, a search looked at used units
@@ -18,7 +48,7 @@ one by one, with interrupts off.
 | 2 | Look for double frees 64 units at a time | Done |
 | 3 | Tests against a plain one-by-one search; measurements | Done |
 | 4 | Commit | Done |
-| 5 | Push and pull request into `main` | Next |
+| 5 | Push and pull request | Done |
 
 **Results** for the allocator alone on the Mac, with the size of the 4 MiB heap:
 
@@ -35,9 +65,6 @@ one by one, with interrupts off.
 
 **Checks:** 404 host tests, format and lint; the self-test with four CPUs on HVF (twice) and TCG; the disk and program
 checks on HVF. The full suite was run on the branch below this one, not on this change.
-
-**Next, from the audit:** F5 (copying to and from programs 8 bytes at a time); then why reading 1 MiB at once is slower than
-on Linux.
 
 ## Finished: faster context switch
 
