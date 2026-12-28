@@ -18,7 +18,7 @@ request costs about the same whatever its size, and this kernel sent 16 small on
 | 3 | Smaller buffers when memory is short, and for small files | Done |
 | 4 | Tests and measurements | Done |
 | 5 | Commit | Done |
-| 6 | Push and pull request | Next |
+| 6 | Push and pull request into `main`, with the copies of the next section | Done |
 | 7 | Full test suite | **Not started** |
 
 **Results** on the Mac's own cores (HVF):
@@ -52,7 +52,7 @@ a time.
 | 2 | Kernel test `user-copy`: every alignment, and copies that run into an unmapped page | Done |
 | 3 | Measurements inside the kernel | Done |
 | 4 | Commit | Done |
-| 5 | Push and pull request (#39, on top of #38) | Done |
+| 5 | Push and pull request | Done, but #39 went into `perf/memory-search` after that was merged; it reaches `main` with `perf/disk-read-size` |
 
 **Results** inside the kernel on the Mac's own cores (HVF), medians of 5 boots:
 
