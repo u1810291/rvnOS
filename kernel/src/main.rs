@@ -148,6 +148,7 @@ fn boot(info: &'static BootInfo) -> ! {
             Err(e) => kprintln!("boot: scheduler not started: {e}"),
         }
         process::init();
+        process::set_thread_limit(cmdline.value("threads"));
     }
     if interrupts::is_ready() && !cmdline.has("nosmp") {
         smp::start(&fdt);

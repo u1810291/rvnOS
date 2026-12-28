@@ -8,7 +8,7 @@ use core::sync::atomic::Ordering;
 
 use super::exec::resources;
 use super::{exited, free, run_disk, spawn_disk, storm_round};
-use crate::process::{self, FORK_CPU, Pid, Status};
+use crate::process::{self, FORK_CPU, Pid, SpawnError, Status};
 use crate::sched;
 use crate::selftest::{Results, wait_until};
 
@@ -79,7 +79,7 @@ fn run_forker(cpu: usize, args: &[&[u8]]) -> Result<(), String> {
 
 /// Runs `warm_up`, then `measured`, which must lose no heap bytes, frames, ASIDs or process
 /// entries. Returns what the measured run took, in milliseconds.
-fn lossless(
+pub(super) fn lossless(
     warm_up: impl FnOnce() -> Result<(), String>,
     measured: impl FnOnce() -> Result<(), String>,
 ) -> Result<u64, String> {
@@ -287,7 +287,7 @@ fn cross_page(r: &mut Results, cpu: usize) {
 /// Kills of processes that have only just been made.
 const KILLS: usize = 200;
 
-fn killed(status: Option<Status>) -> bool {
+pub(super) fn killed(status: Option<Status>) -> bool {
     matches!(
         status,
         Some(Status::Killed {
@@ -383,19 +383,19 @@ fn load_at_once(cpus: [usize; 2]) -> Result<u64, String> {
     Ok(least)
 }
 
-/// Runs before every other row: a large file needs a run of free heap, which what earlier
-/// programs made the kernel's tables grow into may have cut up.
+/// Runs before every other row, on a heap not yet cut up: what it loads alone must also load
+/// after loads from two CPUs have run.
 pub(super) fn spawn_heap(r: &mut Results, first: usize, second: usize) {
     let mut least = u64::MAX;
+    let alone = || run_forker(first, &[b"heap", b"1"]);
     let outcome = lossless(
         || {
-            // Alone: the program that is nearly all relocations loads.
-            run_forker(first, &[b"heap", b"strict"])?;
+            alone()?;
             load_at_once([first, second]).map(|_| ())
         },
         || {
             least = load_at_once([first, second])?;
-            Ok(())
+            alone()
         },
     );
     let total = kcore::mm::heap_stats().1;
@@ -405,7 +405,49 @@ pub(super) fn spawn_heap(r: &mut Results, first: usize, second: usize) {
         "spawn-heap",
         outcome.is_ok() && least >= floor,
         format_args!(
-            "files of 4 MiB, 2.5 MiB and 3 MiB of relocations spawned and execed from cpu{first} and cpu{second} at once: ENOMEM or ENOEXEC, nothing lost; least free heap seen {least} of {total} (floor {floor}); ms {outcome:?}"
+            "3 MiB of relocations loaded, and files of 4 MiB and 2.5 MiB refused as no ELF, spawned and execed from cpu{first} and cpu{second} at once, then alone; nothing lost; least free heap seen {least} of {total} (floor {floor}); ms {outcome:?}"
+        ),
+    );
+}
+
+/// Programs larger than the kernel's heap (user/progs/src/bin/large.rs), and large ones that
+/// fail: one cut short, one with a bad relocation that is found when its pages are mapped.
+pub(super) fn spawn_large(r: &mut Results, cpu: usize) {
+    let load = || {
+        let start = kcore::timer::counter();
+        let pid = spawn_disk(cpu, &[b"/bin/large"]).map_err(|e| format!("{e}"))?;
+        let ms = (kcore::timer::counter() - start) * 1000 / kcore::timer::frequency().max(1);
+        match process::wait_reap(pid, 60_000) {
+            Some(Status::Exited(0)) => Ok(ms),
+            other => Err(format!("large: {other:?}")),
+        }
+    };
+    let refused = |path: &[u8]| match spawn_disk(cpu, &[path]) {
+        Err(SpawnError::BadSegment) => Ok(()),
+        other => {
+            if let Ok(pid) = other {
+                process::wait_reap(pid, 5000);
+            }
+            let name = proc::Name::of_path(path);
+            Err(format!("{name}: {other:?}"))
+        }
+    };
+    let mut took = [0; 3];
+    let round = |took: &mut [u64]| {
+        for ms in took {
+            *ms = load()?;
+        }
+        refused(b"/bin/large-cut")?;
+        refused(b"/bin/bad-reloc")
+    };
+    let outcome = lossless(|| round(&mut [0]), || round(&mut took));
+    let open = crate::fs::open_files();
+    r.check(
+        "spawn-large",
+        outcome.is_ok() && open == 0,
+        format_args!(
+            "6 MiB of program checked by itself, spawn took {took:?} ms; cut short and with a bad last relocation refused; nothing lost, files left open {open}: {:?}",
+            outcome.map(|_| ())
         ),
     );
 }

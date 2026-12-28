@@ -152,8 +152,15 @@ pub fn secondary_main(cpu: usize) -> ! {
     kcore::irq::enable();
     loop {
         run_mailbox(cpu);
-        crate::tick::idle_enter();
-        kcore::cpu::wait_for_interrupt();
+        // Masked from the look at the mailbox to the WFI, which a pending interrupt ends all the
+        // same (Arm ARM, WFI wake-up events). Unmasked, a call that came in between would be
+        // handled before the WFI, and with the tick stopped nothing would end that.
+        kcore::irq::without_interrupts(|| {
+            if !has_call(cpu) {
+                crate::tick::idle_enter();
+                kcore::cpu::wait_for_interrupt();
+            }
+        });
     }
 }
 
@@ -161,6 +168,10 @@ fn on_call() {} // wake-up only: the idle loop runs the mailbox
 
 fn on_ping() {
     PONG[kcore::cpu::id()].store(PING.load(Ordering::Acquire), Ordering::Release);
+}
+
+fn has_call(cpu: usize) -> bool {
+    MAILBOX[cpu].with(|m| m.seq != m.done)
 }
 
 fn run_mailbox(cpu: usize) {

@@ -52,9 +52,10 @@ pub struct Thread {
     /// `None` for a context adopted from boot (it runs on the CPU's boot stack).
     _stack: Option<KernelStack>,
     /// User address space (`None`: kernel thread, runs on the empty kernel TTBR0).
-    /// Holding the `Arc` keeps the tables alive while the thread can still run. A user thread
-    /// stays one: only the thread itself replaces the `Arc` ([`replace_address_space`], with
-    /// IRQs masked, together with TTBR0). Other CPUs read it in [`switch_to`] and through
+    /// Holding the `Arc` keeps the tables alive while the thread can still run. Only the thread
+    /// itself replaces the `Arc` ([`replace_address_space`], with IRQs masked, together with
+    /// TTBR0) or gives it up ([`leave_address_space`], on its way out; it keeps its FP state
+    /// and stays on the kernel's TTBR0). Other CPUs read it in [`switch_to`] and through
     /// [`Thread::address_space`], hence the lock.
     aspace: IrqCell<Option<Arc<AddressSpace>>>,
     id: usize,
@@ -276,10 +277,9 @@ pub enum ReplaceError {
 ///
 /// With IRQs masked the thread's reference and TTBR0_EL1 (root table and ASID in one write)
 /// change together, so no switch sees one without the other; the ISB makes what follows use
-/// the new tables. From then on nothing on this CPU uses the old ones: the thread was their
-/// only user (a process has one thread), and no other CPU runs it. Translations under the old
-/// ASID may still be in TLBs; [`AddressSpace`]'s drop removes them from every CPU before its
-/// frames and its ASID can be used again.
+/// the new tables. From then on this thread uses the old ones no more. Translations under the
+/// old ASID may still be in TLBs; [`AddressSpace`]'s drop, once no thread holds it, removes
+/// them from every CPU before its frames and its ASID can be used again.
 pub fn replace_address_space(new: Arc<AddressSpace>) -> Result<Arc<AddressSpace>, ReplaceError> {
     crate::irq::without_interrupts(|| {
         let thread = current().ok_or(ReplaceError::NoCurrentThread)?;
@@ -291,6 +291,19 @@ pub fn replace_address_space(new: Arc<AddressSpace>) -> Result<Arc<AddressSpace>
         let old = thread.aspace.with(|a| a.replace(new));
         set_ttbr0(ttbr0);
         old.ok_or(ReplaceError::KernelThread)
+    })
+}
+
+/// Takes the calling user thread off its address space, onto the kernel's TTBR0, and returns it
+/// for the caller to drop: a thread that ends lets go of the memory before anyone is told that
+/// it has ended. It must not return to EL0 or touch user memory afterwards.
+pub fn leave_address_space() -> Result<Arc<AddressSpace>, ReplaceError> {
+    crate::irq::without_interrupts(|| {
+        let thread = current().ok_or(ReplaceError::NoCurrentThread)?;
+        let old = thread.aspace.with(Option::take);
+        let old = old.ok_or(ReplaceError::KernelThread)?;
+        set_ttbr0(crate::mm::kernel_ttbr0());
+        Ok(old)
     })
 }
 
@@ -315,6 +328,15 @@ pub fn reset_user_registers() {
         unsafe { kcore_fp_load(state) };
         write_sysreg!("tpidr_el0", 0);
     })
+}
+
+/// Gives the running user thread `value` in TPIDR_EL0, as it starts. EL0 can write any value
+/// there and the kernel does not use it.
+pub fn set_user_tls(value: u64) {
+    // One instruction, before or after which a switch saves and restores the register.
+    if current().is_some_and(|t| t.fp.is_some()) {
+        write_sysreg!("tpidr_el0", value);
+    }
 }
 
 /// Runs on the thread that was just switched in: releases the previous thread.

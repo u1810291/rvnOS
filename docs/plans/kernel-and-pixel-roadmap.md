@@ -339,6 +339,8 @@ passes; numbers are recorded, never estimated.
   - **PAN** (Privileged Access Never) is not enabled yet. User copies already use unprivileged
     instructions, so enabling it is mostly a guard against kernel bugs.
   - **One thread per process.** No `fork`/`exec` or file system yet; programs are embedded.
+    (Since then: file system, `fork`, `exec` and threads, steps P1 to P3 of
+    [`driver-and-linux-parity-plan.md`](driver-and-linux-parity-plan.md).)
   - **No user FP/SIMD.** User code is built soft-float, like the kernel. Adding FP context
     switching is required before ordinary applications.
 

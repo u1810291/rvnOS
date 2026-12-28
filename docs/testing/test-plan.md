@@ -91,7 +91,7 @@ scheduler lock held; the cost grows with the thread count).
 
 Boot argument `fstest` with `root=0` on a copy of an image made by `scripts/make-root-image.sh`
 (the files of the ext2 test images, the user programs and some that must be refused)
-(`kernel/src/fstest.rs`, `kernel/src/fstest/exec.rs`, `kernel/src/fstest/fork.rs`); it ends with `FSTEST: PASS` or `FAIL`. Rows: `spawn-heap` (first, on a heap not yet cut up), `fs-read`, `fs-errors`,
+(`kernel/src/fstest.rs`, `kernel/src/fstest/exec.rs`, `kernel/src/fstest/fork.rs`); it ends with `FSTEST: PASS` or `FAIL`. Rows: `spawn-heap` (first, on a heap not yet cut up), `spawn-large`, `fs-read`, `fs-errors`,
 `fs-concurrent`, `fs-close-on-exit`, `spawn-path`, `spawn-errors`, `spawn-from-user`,
 `spawn-leak`, `wait-status`, `wait-sleep`, `wait-errors`, `wait-kill`, `orphans`, `spawn-storm`,
 `wait-race`, `tpidr`, `icache` (cannot fail under TCG), `exec-basic`, `exec-state`, `exec-files`,
@@ -101,8 +101,34 @@ without a display), `fork-basic`, `fork-isolation`, `fork-kernel-writes`, `fork-
 `fork-storm`, `fork-tlb`, `fork-cross-page`, `kill-at-start`, `fs-unbind`. `spawn-storm` and
 `fork-storm` also start a program from the kernel while a user program holds every table entry it
 may. The rules of the process
-table are host tests in `crates/proctable`, with a fixed-seed model test. `scripts/test-qemu.sh` adds
-`files and programs from disk` on three transports and, on Apple Silicon, under HVF; `init` from
+table are host tests in `crates/proctable`, with a fixed-seed model test.
+
+P3.1 adds the `fstest` rows `map-basic`, `map-errors`, `map-partial`, `map-fork`, `map-exec`, `map-faults`,
+`map-churn`, `map-oom`, `map-freed-at-wait` and `map-framebuffer` (`SKIP` without a display)
+(`kernel/src/fstest/map.rs`, `user/progs/src/bin/mapper.rs`), and the self-test rows `map-shared-release`,
+`aspace-cow-threads`, `aspace-map-threads` and `aspace-unmap-reuse` (`kernel/src/selftest/aspace.rs`): kernel
+threads on several CPUs run on one address space. The list of mapped ranges has host tests in
+`crates/mm/src/window.rs`, one against a model.
+
+P3.2 adds the `fstest` rows `thread-basic`, `thread-memory`, `thread-tid`, `thread-causes`, `thread-wait`,
+`thread-limits`, `thread-errors`, `thread-fork`, `thread-exit-first`, `thread-exit-last`, `thread-end-exit`,
+`thread-end-fault`, `thread-end-kill`, `thread-exec-main`, `thread-exec-other`, `thread-exec-race`,
+`thread-end-left`, `thread-kill`, `thread-churn`, `thread-system-limit` and `thread-framebuffer` (`SKIP` without a
+display) (`kernel/src/fstest/thread.rs`, `user/progs/src/bin/threader.rs`). With `threads=1` they are replaced by
+`thread-off`. The rules (first cause, who must leave, `exec`, a child taken once) have host tests in
+`crates/proctable`, among them random interleavings (`interleaving_tests.rs`).
+
+P3.3 adds the `fstest` rows `futex-errors`, `futex-huge`, `futex-order`, `futex-apart`, `futex-hand-over`,
+`futex-one-cpu`, `futex-race`, `futex-mutex`, `futex-condvar`, `futex-join`, `futex-fork`, `futex-end-exit`,
+`futex-end-fault`, `futex-end-exec`, `futex-end-kill`, `futex-last` and `futex-churn`
+(`kernel/src/fstest/futex.rs`, `user/progs/src/bin/futexer.rs`). With `threads=1` they are replaced by `futex-off`.
+Sleeps there have no time limit: a lost wake-up makes the row fail after 30 s. The programs also print the time of one
+hand-over between two CPUs and of locking a free mutex, for information. The queue has host tests and a part in the random
+interleavings of `crates/proctable`.
+
+`scripts/test-qemu.sh` adds
+`files and programs from disk` on three transports, with one CPU, with `threads=1` and, on Apple
+Silicon, under HVF; `init` from
 `/sbin/init`; the embedded `init` on a disk without it; a `root=` disk that is not ext2; and
 `ls`/`cat` typed into the shell. Without `mke2fs` the cases that need the image print `SKIP`. See
 [`filesystem.md`](../design/filesystem.md) and

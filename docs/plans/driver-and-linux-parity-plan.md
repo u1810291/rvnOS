@@ -127,7 +127,13 @@ mapping is not inherited.
 
 ## P3: threads, futexes, pipes, signals (size L)
 
-Order: threads in one process (today a process is one thread), futex wait and wake, pipes (they need
+Design, approved on 2026-12-27: [`threads-pipes-signals.md`](../design/threads-pipes-signals.md).
+
+Status: P3.0 done (programs are loaded piece by piece), P3.1 (address spaces shared by CPUs, `map`,
+`unmap`), P3.2 (threads: `thread_create`, `thread_exit`, `gettid`) and P3.3 (futexes: `futex_wait`,
+`futex_wake`; mutex, condition variable and `join` in `ulib`). Next: P3.4, pipes.
+
+Order: threads in one process, futex wait and wake, pipes (they need
 P1's descriptors), then signals limited to kill, terminate, interrupt and child-exit. Detailed when
 P2 is done, because `exec` and `fork` fix the process structure it builds on. Threads also require framebuffer ownership to end with the
 address space, not with the first thread to finish (`process::finish`).
@@ -149,7 +155,7 @@ that is half done, and P1 and P2 are what let the kernel run real programs from 
 
 ## How each step is done
 
-1. One branch per step. The orchestrator (Opus) writes the design; `implementer` agents (Sonnet)
+1. One branch per step. The orchestrator (Opus) writes the design; `implementer` agents (Opus)
    do the tasks one at a time, since they share a working tree.
 2. The orchestrator reviews each diff and reruns the checks: `cargo test`, `cargo kclippy`,
    `scripts/test-qemu.sh`.

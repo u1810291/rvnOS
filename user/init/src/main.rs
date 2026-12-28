@@ -567,7 +567,7 @@ fn sys_sweep(pid: u64) -> i64 {
     // argument set, the special numbers (powers of two and their predecessors, the probe
     // number that must stay refused, the top of the range) with all of them.
     let small = [0, 1, u64::MAX, dots];
-    for nr in 21..=255u64 {
+    for nr in 28..=255u64 {
         for &a0 in &small {
             for &a1 in &small {
                 for &a2 in &small {
@@ -661,6 +661,111 @@ fn sys_sweep(pid: u64) -> i64 {
         if r <= 0 || !kept || !clean {
             s.failures += 1;
             println!("[pid {pid}] sys-sweep FAIL: fork -> {r}, kept {kept}, wait {child:?}");
+        }
+    }
+
+    // thread_create. raw_call puts patterns in x3 and x4, and the one in x4 is no aligned address.
+    // A call with everything right would start a thread that runs data: every one here has
+    // something wrong. thread_exit ends its process, so a child calls it.
+    for &a0 in &args {
+        for &a1 in &args {
+            for &a2 in &args {
+                s.call(sys::THREAD_CREATE, [a0, a1, a2], |r| r == EINVAL);
+                s.call(sys::GETTID, [a0, a1, a2], |r| {
+                    r == i64::from(ulib::thread::id())
+                });
+            }
+        }
+    }
+    for &at in &args {
+        for &other in &args {
+            for (entry, stack, tid, want) in [
+                (at, other | 8, 0, EINVAL),
+                (kernel, at, other & !3, EINVAL),
+                (at, kernel, other & !3, EINVAL),
+                (dots, stack_top, at | 2, EINVAL),
+                (dots, stack_top, kernel, EFAULT),
+                (dots, stack_top, 1 << 63, EFAULT),
+                (dots, stack_top, stack_top, EFAULT),
+            ] {
+                let r = sys::thread_create(entry, stack, at, other, tid);
+                s.calls += 1;
+                // With `threads=1` nothing gets as far as the address.
+                if r != want && !(want == EFAULT && r == sys::EAGAIN) {
+                    s.failures += 1;
+                    println!(
+                        "[pid {pid}] sys-sweep FAIL: thread_create ({entry:#x}, {stack:#x}, {at:#x}, {other:#x}, {tid:#x}) -> {r}"
+                    );
+                }
+            }
+        }
+    }
+    for &a in &args {
+        let child = sys::fork();
+        if child == 0 {
+            raw_call(sys::THREAD_EXIT, a, a, a);
+            sys::exit(1); // it came back
+        }
+        s.calls += 1;
+        let end = sys::wait(child);
+        if end != Ok((child as u64, 0)) {
+            s.failures += 1;
+            println!("[pid {pid}] sys-sweep FAIL: thread_exit({a:#x}) -> {end:?}");
+        }
+    }
+
+    // Futexes. The only address here with a word that can be read is in DOTS, and no expected value
+    // is what that holds, so nothing sleeps, whatever the time limit. Nobody waits to be woken.
+    let dotted = dots.next_multiple_of(4);
+    let value = u64::from(u32::from_le_bytes([b'.'; 4]));
+    let addresses = || args.iter().chain([&dotted]);
+    for &a0 in addresses() {
+        let user = (0x80_0000_0000..0x100_0000_0000).contains(&a0);
+        for &a1 in &args {
+            for &a2 in &args {
+                let want = if !a0.is_multiple_of(4) || a1 > u64::from(u32::MAX) {
+                    EINVAL
+                } else if (dots..dots + 4096).contains(&a0) {
+                    sys::EAGAIN
+                } else {
+                    EFAULT
+                };
+                s.call(sys::FUTEX_WAIT, [a0, a1, a2], |r| r == want);
+                let want = match a0.is_multiple_of(4) {
+                    false => EINVAL,
+                    true if user => 0,
+                    true => EFAULT,
+                };
+                s.call(sys::FUTEX_WAKE, [a0, a1, a2], |r| r == want);
+            }
+        }
+    }
+    for ms in [0, 1, 2] {
+        s.call(sys::FUTEX_WAIT, [dotted, value, ms], |r| {
+            r == sys::ETIMEDOUT
+        });
+    }
+
+    // unmap: this process has mapped nothing, so no range is its own.
+    for &a0 in &args {
+        for &a1 in &args {
+            for &a2 in &args {
+                s.call(sys::UNMAP, [a0, a1, a2], |r| r == EINVAL);
+            }
+        }
+    }
+    // map: only a length from 1 to the limit of 32 MiB maps, and that is given back.
+    for &len in &args {
+        let (r, kept) = raw_call(sys::MAP, len, len, len);
+        let right = match len {
+            0 => r == EINVAL,
+            1..=0x200_0000 => r > 0 && sys::unmap(r as u64, len) == 0,
+            _ => r == sys::ENOMEM,
+        };
+        s.calls += 1;
+        if !kept || !right {
+            s.failures += 1;
+            println!("[pid {pid}] sys-sweep FAIL: map {len:#x} -> {r}, kept {kept}");
         }
     }
 

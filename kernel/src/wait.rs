@@ -56,35 +56,77 @@ impl<T> SleepLock<T> {
 
     /// Takes the value, sleeping while another thread holds it. `None` if nothing was
     /// installed.
+    ///
+    /// Threads get it in the order they came: one that takes it again and again, as a program
+    /// that reads a file in a loop does, cannot keep the others from it for ever.
     pub fn lock(&self) -> Option<Guard<'_, T>> {
+        let me = sched::current();
         loop {
-            let me = sched::current();
-            let taken = self
-                .state
-                .with(|s| match core::mem::replace(&mut s.slot, Slot::Held) {
-                    Slot::Free(v) => Some(Some(v)),
-                    Slot::Absent => {
-                        s.slot = Slot::Absent;
-                        Some(None)
-                    }
-                    Slot::Held => {
-                        if let Some(tid) = me {
-                            s.waiters.push_back(tid);
-                        }
-                        None
-                    }
-                });
-            match taken {
-                Some(value) => {
-                    return value.map(|v| Guard {
+            match self.state.with(|s| s.attempt(me)) {
+                Attempt::Taken(value) => {
+                    return Some(Guard {
                         lock: self,
-                        value: Some(v),
+                        value: Some(value),
                     });
                 }
-                None if me.is_none() => panic!("SleepLock contended before the scheduler runs"),
-                // Woken by the holder's unlock; the timeout only bounds a missed hand-off.
-                None => sched::park_timeout(100),
+                Attempt::Absent(next) => {
+                    // The others in the queue find out too.
+                    if let Some(tid) = next {
+                        sched::unpark(tid);
+                    }
+                    return None;
+                }
+                _ if me.is_none() => panic!("SleepLock contended before the scheduler runs"),
+                // Woken by the holder's unlock; the timeout only bounds a missed hand-off. A
+                // wake-up meant for something else ends the sleep too: hence the loop.
+                Attempt::Queued => sched::park_timeout(100),
+                // Nobody will wake it.
+                Attempt::NoMemory => sched::park_timeout(1),
             }
+        }
+    }
+}
+
+/// What came of one attempt to take the lock.
+enum Attempt<T> {
+    Taken(T),
+    /// Nothing is installed; the thread to tell next.
+    Absent(Option<Tid>),
+    Queued,
+    /// As many threads wait as programs make, so the queue may be refused memory.
+    NoMemory,
+}
+
+impl<T> State<T> {
+    fn attempt(&mut self, me: Option<Tid>) -> Attempt<T> {
+        let queued = me.is_some_and(|tid| self.waiters.contains(&tid));
+        let first = self.waiters.front().copied();
+        // A free lock with a queue belongs to the first in it, which its last holder has woken.
+        let mine = first.is_none() || first == me;
+        let attempt = match core::mem::replace(&mut self.slot, Slot::Held) {
+            Slot::Free(value) if mine => Attempt::Taken(value),
+            Slot::Absent => {
+                self.slot = Slot::Absent;
+                Attempt::Absent(None)
+            }
+            other => {
+                self.slot = other;
+                // Once each, however often it wakes.
+                if !queued && let Some(tid) = me {
+                    if self.waiters.try_reserve(1).is_err() {
+                        return Attempt::NoMemory;
+                    }
+                    self.waiters.push_back(tid);
+                }
+                return Attempt::Queued;
+            }
+        };
+        if queued {
+            self.waiters.retain(|&tid| Some(tid) != me);
+        }
+        match attempt {
+            Attempt::Absent(_) => Attempt::Absent(self.waiters.front().copied()),
+            taken => taken,
         }
     }
 }
@@ -126,7 +168,8 @@ impl<T> Drop for Guard<'_, T> {
         let value = self.value.take();
         let next = self.lock.state.with(|s| {
             s.slot = value.map_or(Slot::Absent, Slot::Free);
-            s.waiters.pop_front()
+            // It leaves the queue when it takes the lock.
+            s.waiters.front().copied()
         });
         if let Some(tid) = next {
             sched::unpark(tid);

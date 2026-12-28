@@ -69,7 +69,8 @@ struct Cpu {
 }
 
 pub struct Scheduler {
-    /// Sorted by ID: IDs only grow, and a new thread goes to the end.
+    /// Sorted by ID. IDs only grow, so a new thread goes to the end, or near it if its ID was
+    /// claimed before.
     threads: Vec<(Tid, Thread)>,
     /// The ID of the next thread.
     next: Tid,
@@ -131,6 +132,18 @@ impl Scheduler {
         self.next
     }
 
+    /// Threads held, exited ones not yet reaped included.
+    pub fn count(&self) -> usize {
+        self.threads.len()
+    }
+
+    /// An ID for a thread to be added later with [`Self::add_claimed`], or never.
+    pub fn claim_tid(&mut self) -> Tid {
+        let tid = self.next;
+        self.next += 1;
+        tid
+    }
+
     pub fn current(&self, cpu: usize) -> Option<Tid> {
         self.cpus.get(cpu)?.current
     }
@@ -174,6 +187,34 @@ impl Scheduler {
         idle: bool,
         running: bool,
     ) -> Result<Tid, Error> {
+        let tid = self.next;
+        self.place(tid, cpu, priority, idle, running)?;
+        self.next += 1;
+        Ok(tid)
+    }
+
+    /// [`Self::add`] of a runnable thread with an ID from [`Self::claim_tid`].
+    pub fn add_claimed(
+        &mut self,
+        tid: Tid,
+        cpu: usize,
+        priority: u8,
+        idle: bool,
+    ) -> Result<(), Error> {
+        if tid >= self.next || self.index(tid).is_some() {
+            return Err(Error::BadTid);
+        }
+        self.place(tid, cpu, priority, idle, false)
+    }
+
+    fn place(
+        &mut self,
+        tid: Tid,
+        cpu: usize,
+        priority: u8,
+        idle: bool,
+        running: bool,
+    ) -> Result<(), Error> {
         if usize::from(priority) >= PRIORITIES {
             return Err(Error::BadPriority);
         }
@@ -182,9 +223,6 @@ impl Scheduler {
         if running && c.current.is_some() {
             return Err(Error::NotCurrent);
         }
-        let tid = self.next;
-        self.next += 1;
-        let c = self.cpu(cpu)?;
         if idle {
             c.idle = Some(tid);
         }
@@ -207,8 +245,9 @@ impl Scheduler {
             runtime: 0,
             switches: u64::from(running),
         };
-        self.threads.push((tid, thread));
-        Ok(tid)
+        let at = self.threads.partition_point(|&(id, _)| id < tid);
+        self.threads.insert(at, (tid, thread));
+        Ok(())
     }
 
     fn best_queued(&self, cpu: usize) -> Option<(usize, Tid)> {
@@ -593,6 +632,22 @@ mod tests {
         assert_eq!(s.schedule(0).unwrap().next, 1);
         assert!(s.tick(0, 20), "deadline reached without a wake-up");
         assert_eq!(s.schedule(0).unwrap().next, 0);
+    }
+
+    #[test]
+    fn claimed_ids_are_added_in_any_order() {
+        let mut s = one_cpu(1);
+        let (a, b) = (s.claim_tid(), s.claim_tid());
+        let c = s.add(0, 1, false, false).unwrap();
+        assert_eq!((a, b, c), (2, 3, 4));
+        assert_eq!(s.add_claimed(5, 0, 1, false), Err(Error::BadTid));
+        assert_eq!(s.add_claimed(b, 0, 1, false), Ok(()));
+        assert_eq!(s.add_claimed(b, 0, 1, false), Err(Error::BadTid));
+        assert_eq!(s.add_claimed(a, 0, 1, false), Ok(()));
+        assert!(s.threads().map(|(tid, _)| tid).eq(0..5));
+        assert_eq!(s.count(), 5);
+        assert_eq!(s.schedule(0).unwrap().next, c);
+        assert_eq!(s.wake(a), Ok(None));
     }
 
     #[test]

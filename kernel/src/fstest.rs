@@ -5,6 +5,9 @@
 
 mod exec;
 mod fork;
+mod futex;
+mod map;
+mod thread;
 
 use alloc::format;
 use alloc::string::String;
@@ -48,6 +51,7 @@ pub fn run() -> bool {
     let third = if cpus > 2 { 2 } else { 0 };
 
     fork::spawn_heap(&mut r, other, third);
+    fork::spawn_large(&mut r, other);
     let s = run_user("fs-read", other, FS_READ, 0);
     r.check(
         "fs-read",
@@ -71,6 +75,9 @@ pub fn run() -> bool {
     icache(&mut r, other);
     exec::rows(&mut r, other, third);
     fork::rows(&mut r, other, third);
+    map::rows(&mut r, other);
+    thread::rows(&mut r, other);
+    futex::rows(&mut r, other);
     unbind(&mut r, other); // last: the mount is dead afterwards
     kprintln!("fstest: {}/{} passed", r.passed, r.total);
     r.passed == r.total

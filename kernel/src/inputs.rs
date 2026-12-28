@@ -116,7 +116,7 @@ pub fn read(out: &mut Vec<Stamped>, max: usize) -> Result<usize, ReadError> {
             }
             Poll::Sleep { displaced } => {
                 wake(displaced);
-                sched::park();
+                crate::process::park();
             }
         }
     }

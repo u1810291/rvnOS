@@ -13,7 +13,7 @@
 //! * `forker tlb N`: parent and child on the same pages right after N forks.
 //! * `forker cross [lse]`: stores across a page boundary and atomics, on shared pages.
 //! * `forker kill N`: N children that sleep a long time, each killed by the kernel.
-//! * `forker heap N|strict`: N rounds of `spawn` and `exec` of large files.
+//! * `forker heap N`: N rounds of `spawn` and `exec` of large files.
 
 #![no_std]
 #![no_main]
@@ -105,7 +105,7 @@ fn main() -> i64 {
         Some(b"tlb") => tlb(count),
         Some(b"cross") => cross(ulib::args().nth(2) == Some(b"lse")),
         Some(b"kill") => killed_children(count),
-        Some(b"heap") => heap(count, ulib::args().nth(2) == Some(b"strict")),
+        Some(b"heap") => heap(count),
         _ => 2,
     }
 }
@@ -899,59 +899,45 @@ fn killed_children(count: u64) -> i64 {
 }
 
 /// The files of `heap`, and what starting each may answer. The first is a program, which exits
-/// with 33 once its relocations are applied. It is the one that needs the longest run of free
-/// heap (3 MiB), and what is allocated while a large file is held can cut that run.
+/// with [`RELOCATED`] (0: it starts) and is 3 MiB of relocations; the others are no programs,
+/// and as large as the kernel's heap and a large part of it.
 const LARGE: [(&str, i64); 3] = [
     ("/bin/heap-relocs", 0),
     ("/bin/heap-half", sys::ENOEXEC),
-    ("/bin/heap-4m", sys::ENOMEM),
+    ("/bin/heap-4m", sys::ENOEXEC),
 ];
 const RELOCATED: i64 = 33;
 
-/// Whether `error` may refuse the file `path`, which alone gives `alone`. While another does
-/// the same, any of them may find no memory, and then nothing else is in order.
-fn refusal(error: i64, alone: i64, strict: bool) -> bool {
-    error < 0 && (error == alone || !strict && error == sys::ENOMEM)
-}
-
-/// `spawn` and `exec` of files that take much of the kernel's heap. `strict`: nobody else does,
-/// so each file has one answer.
-fn heap(rounds: u64, strict: bool) -> i64 {
-    let (mut loaded, mut refused) = (0, 0);
-    for _ in 0..if strict { 1 } else { rounds } {
-        for (path, alone) in LARGE {
+/// `spawn` and `exec` of large files, `rounds` times. A load takes no more of the kernel's heap
+/// for a larger file, so each file has one answer, whoever else loads at the same time.
+fn heap(rounds: u64) -> i64 {
+    let mut loaded = 0;
+    for _ in 0..rounds {
+        for (path, answer) in LARGE {
             let pid = sys::spawn(path, b"");
-            if pid > 0 {
-                expect!(1, alone, 0);
+            if answer == 0 {
+                expect!(1, pid > 0, true);
                 expect!(2, end_of(pid), RELOCATED);
                 loaded += 1;
             } else {
-                if !refusal(pid, alone, strict) {
-                    println!("forker: heap: spawn {path} gave {pid}, alone {alone}");
-                    return 3;
-                }
-                refused += 1;
+                expect!(3, pid, answer);
             }
             let child = sys::fork();
             if child == 0 {
                 let error = sys::exec(path, b"");
-                sys::exit(if refusal(error, alone, strict) { 0 } else { 1 });
+                sys::exit(if error == answer { 0 } else { 1 });
             }
-            if child > 0 {
-                let code = end_of(child);
-                expect!(4, code == 0 || alone == 0 && code == RELOCATED, true);
-                expect!(5, strict && alone == 0 && code != RELOCATED, false);
-                if code == RELOCATED {
-                    loaded += 1;
-                } else {
-                    refused += 1;
-                }
+            expect!(4, child > 0, true);
+            let code = end_of(child);
+            if answer == 0 {
+                expect!(5, code, RELOCATED);
+                loaded += 1;
             } else {
-                expect!(6, refusal(child, sys::ENOMEM, strict) && !strict, true);
+                expect!(6, code, 0);
             }
         }
     }
-    println!("forker: large files loaded {loaded} times, refused {refused}");
-    expect!(7, refused > 0 && (!strict || loaded == 2), true);
+    println!("forker: large files loaded {loaded} times");
+    expect!(7, loaded, 2 * rounds);
     0
 }

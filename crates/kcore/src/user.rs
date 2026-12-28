@@ -1,9 +1,10 @@
 //! Entering EL0 and copying to and from user memory.
 //!
 //! User pointers are never dereferenced directly. Copies use unprivileged loads/stores
-//! (`LDTRB`/`STTRB`), so a pointer into kernel memory faults as it would from EL0, and an
-//! unmapped one takes a translation fault; either way the exception handler resumes at the
-//! copy's fix-up and the caller gets an error instead of a kernel panic.
+//! (`LDTRB`/`STTRB`, and `LDTR`/`STTR` for one aligned word), so a pointer into kernel memory
+//! faults as it would from EL0, and an unmapped one takes a translation fault; either way the
+//! exception handler resumes at the copy's fix-up and the caller gets an error instead of a
+//! kernel panic.
 
 use crate::exception::{EC_DABT_CURRENT, Esr, SPSR_EL0T, TrapFrame};
 use crate::mm::{Resolved, USER_BASE, USER_TOP};
@@ -13,6 +14,8 @@ unsafe extern "C" {
     fn kcore_copy_from_user(dst: *mut u8, src: u64, len: usize) -> usize;
     fn kcore_copy_to_user(dst: u64, src: *const u8, len: usize) -> usize;
     fn kcore_resume_user(frame: *const TrapFrame, spsr: u64) -> !;
+    fn kcore_load_user_u32(dst: *mut u32, src: u64) -> usize;
+    fn kcore_store_user_u32(dst: u64, value: u32) -> usize;
     fn kcore_probe_read(addr: u64) -> u64;
     fn kcore_user_copy_fixup();
 }
@@ -38,16 +41,25 @@ pub fn resume_user(frame: &TrapFrame) -> ! {
     unsafe { kcore_resume_user(frame, frame.spsr & !SPSR_MODE_AND_MASKS) }
 }
 
-/// Lets the current address space act on a data abort that refused a write (copy on write).
-/// `NotOurs` for every other exception.
-pub(crate) fn resolve_write_fault(frame: &TrapFrame) -> Resolved {
-    if !mm::fault::is_write_permission_fault(frame.esr) {
+/// Lets the current address space act on a data abort that refused a write (copy on write) or
+/// found no translation (another thread was replacing the page). `NotOurs` for every other
+/// exception.
+pub(crate) fn resolve_user_fault(frame: &TrapFrame) -> Resolved {
+    let write = mm::fault::is_write_permission_fault(frame.esr);
+    if !write && !mm::fault::is_translation_fault(frame.esr) {
         return Resolved::NotOurs;
     }
     // TCR_EL1.TBI0 is 0 (entry.s), so a user address has no tag to strip from FAR.
-    crate::thread::current()
-        .and_then(|t| t.address_space())
-        .map_or(Resolved::NotOurs, |a| a.resolve_write(frame.far))
+    let Some(aspace) = crate::thread::current().and_then(|t| t.address_space()) else {
+        return Resolved::NotOurs;
+    };
+    if write {
+        aspace.resolve_write(frame.far)
+    } else if aspace.resolve_translation(frame.far) {
+        Resolved::Yes
+    } else {
+        Resolved::NotOurs
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,19 +93,51 @@ pub fn copy_to_user(dst: u64, src: &[u8]) -> Result<(), Fault> {
     if left == 0 { Ok(()) } else { Err(Fault) }
 }
 
+/// Whether `address` is that of an aligned 32-bit word in user space.
+fn user_word(address: u64) -> bool {
+    address.is_multiple_of(4) && user_range(address, 4)
+}
+
+/// Reads the 32-bit word at user address `address` with one load, so that another thread's store of
+/// a word is seen whole or not at all; the copies above go byte by byte. The Arm ARM (DDI 0487,
+/// B2.2.1) makes an aligned load or store of one general-purpose register single-copy atomic; the
+/// section was read in quotations of it only, and that it covers `LDTR`/`STTR` is not verified. An
+/// unaligned address is a `Fault`.
+pub fn load_u32(address: u64) -> Result<u32, Fault> {
+    if !user_word(address) {
+        return Err(Fault);
+    }
+    let mut value = 0;
+    // SAFETY: `value` is a valid kernel word; user memory is accessed only through one
+    // unprivileged load whose fault is recovered by `fixup_copy_fault`.
+    let failed = unsafe { kcore_load_user_u32(&mut value, address) };
+    if failed == 0 { Ok(value) } else { Err(Fault) }
+}
+
+/// Writes the 32-bit word at user address `address` with one store, as [`load_u32`] reads.
+pub fn store_u32(address: u64, value: u32) -> Result<(), Fault> {
+    if !user_word(address) {
+        return Err(Fault);
+    }
+    // SAFETY: as in `load_u32`, with an unprivileged store and no kernel memory.
+    let failed = unsafe { kcore_store_user_u32(address, value) };
+    if failed == 0 { Ok(()) } else { Err(Fault) }
+}
+
 /// Called first for synchronous exceptions at EL1: a faulting user copy is retried if it wrote
-/// to a page shared copy-on-write, and otherwise (also when there is no memory for the copy)
-/// resumed at its fix-up.
+/// to a page shared copy-on-write or met one that was being replaced, and otherwise (also when
+/// there is no memory for the copy) resumed at its fix-up.
 ///
 /// The fault runs on the kernel stack of the copying thread with IRQs masked. The callers of the
 /// copies hold no spinlock ([`crate::sync::IrqCell`]) across them, so the locks of the address
 /// space, frames and heap taken here are free. The retry cannot loop: after `Yes` the same
-/// store cannot be refused again ([`crate::mm::AddressSpace::resolve_write`]).
+/// access cannot fault again until the address space changes again
+/// ([`crate::mm::AddressSpace::resolve_write`], [`crate::mm::AddressSpace::resolve_translation`]).
 pub(crate) fn fixup_copy_fault(frame: &mut TrapFrame) -> bool {
     let start = kcore_copy_from_user as *const () as u64;
     let fixup = kcore_user_copy_fixup as *const () as u64;
     if Esr(frame.esr).class() == EC_DABT_CURRENT && (start..fixup).contains(&frame.elr) {
-        if resolve_write_fault(frame) != Resolved::Yes {
+        if resolve_user_fault(frame) != Resolved::Yes {
             frame.elr = fixup;
         }
         return true;

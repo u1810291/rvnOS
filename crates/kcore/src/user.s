@@ -102,6 +102,24 @@ kcore_copy_to_user:
 4:  mov     x0, #0
     ret
 
+// kcore_load_user_u32(kernel_dst, user_src) -> 0, or 1 if the load faulted. One LDTR of a W
+// register; x2 is what the fix-up returns.
+.global kcore_load_user_u32
+kcore_load_user_u32:
+    mov     x2, #1
+    ldtr    w3, [x1]
+    str     w3, [x0]
+    mov     x0, #0
+    ret
+
+// kcore_store_user_u32(user_dst, value) -> 0, or 1 if the store faulted. One STTR.
+.global kcore_store_user_u32
+kcore_store_user_u32:
+    mov     x2, #1
+    sttr    w1, [x0]
+    mov     x0, #0
+    ret
+
 // kcore_probe_read(addr) -> 0 if a privileged 32-bit load from addr succeeded, 1 if it
 // faulted. Test hook for PAN: lies between the copy routines and the fix-up, so a fault
 // resumes at the fix-up like a failed copy.
