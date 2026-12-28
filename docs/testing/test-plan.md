@@ -110,8 +110,17 @@ P3.1 adds the `fstest` rows `map-basic`, `map-errors`, `map-partial`, `map-fork`
 threads on several CPUs run on one address space. The list of mapped ranges has host tests in
 `crates/mm/src/window.rs`, one against a model.
 
+P3.2 adds the `fstest` rows `thread-basic`, `thread-memory`, `thread-tid`, `thread-causes`, `thread-wait`,
+`thread-limits`, `thread-errors`, `thread-fork`, `thread-exit-first`, `thread-exit-last`, `thread-end-exit`,
+`thread-end-fault`, `thread-end-kill`, `thread-exec-main`, `thread-exec-other`, `thread-exec-race`,
+`thread-end-left`, `thread-kill`, `thread-churn`, `thread-system-limit` and `thread-framebuffer` (`SKIP` without a
+display) (`kernel/src/fstest/thread.rs`, `user/progs/src/bin/threader.rs`). With `threads=1` they are replaced by
+`thread-off`. The rules (first cause, who must leave, `exec`, a child taken once) have host tests in
+`crates/proctable`, among them random interleavings (`interleaving_tests.rs`).
+
 `scripts/test-qemu.sh` adds
-`files and programs from disk` on three transports and, on Apple Silicon, under HVF; `init` from
+`files and programs from disk` on three transports, with one CPU, with `threads=1` and, on Apple
+Silicon, under HVF; `init` from
 `/sbin/init`; the embedded `init` on a disk without it; a `root=` disk that is not ext2; and
 `ls`/`cat` typed into the shell. Without `mke2fs` the cases that need the image print `SKIP`. See
 [`filesystem.md`](../design/filesystem.md) and

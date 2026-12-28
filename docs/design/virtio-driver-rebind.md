@@ -66,8 +66,8 @@ Two rules this depends on:
 
 - **Mapping is all or nothing.** `AddressSpace::map_shared` takes back what it wrote on an error.
   Otherwise a failed `fb_map` would leave framebuffer pages mapped in a process that does not own them.
-- **A process has one thread.** Ownership ends before the address space is dropped, which is safe only
-  because that thread never returns to EL0. Threads in one process (step P3) must change this.
+- **Ownership ends with the mapping.** The address space that maps the framebuffer releases it when it is
+  dropped, after its translations are gone, and every thread of the process holds that address space (P3.1, P3.2).
 
 ## Input (task C)
 

@@ -1,13 +1,33 @@
 use super::*;
 
-type T = Table<u32, i32, usize>;
+type T = Table<u32, i32, usize, ()>;
 
 fn drain(t: &mut T) -> Vec<u32> {
     core::iter::from_fn(|| t.collect()).collect()
 }
 
+/// A process whose one thread runs, with the pid for its id.
 fn add(t: &mut T, parent: Option<Pid>) -> Pid {
-    t.insert(parent, 0).unwrap()
+    let (pid, key) = t.insert(parent, 0, ()).unwrap();
+    assert_eq!(t.begin(key, pid as usize), Some((pid, ())));
+    pid
+}
+
+/// Ends `pid` as its threads do. Returns who was woken by it.
+fn finish(t: &mut T, pid: Pid, status: i32) -> Vec<usize> {
+    let keys = t.entry(pid).map_or(Vec::new(), |e| e.members.keys());
+    t.end(pid, status, keys.first().copied());
+    for key in keys {
+        t.leave(pid, key, status);
+    }
+    t.finish(pid);
+    core::iter::from_fn(|| t.next_wake()).collect()
+}
+
+/// [`Table::wait`] by the only thread of `pid`.
+fn wait(t: &mut T, pid: Pid, which: Option<Pid>, sleep: bool) -> Wait<i32> {
+    let key = t.entry(pid).and_then(|e| e.members.keys().first().copied());
+    t.wait(pid, key.unwrap_or(0), which, sleep)
 }
 
 fn pids(t: &T) -> Vec<Pid> {
@@ -19,7 +39,7 @@ fn a_kernel_child_stays_until_reaped() {
     let mut t = T::new();
     let a = add(&mut t, None);
     assert!(t.reap(a).is_none(), "still running");
-    assert_eq!(t.finish(a, 3), None);
+    assert!(finish(&mut t, a, 3).is_empty());
     assert!(drain(&mut t).is_empty());
     assert_eq!(t.status(a), Some(Some(3)));
     assert_eq!(t.reap(a), Some((0, 3)));
@@ -32,23 +52,27 @@ fn a_child_is_waited_for_once_and_only_by_its_parent() {
     let mut t = T::new();
     let (p, other) = (add(&mut t, None), add(&mut t, None));
     let c = add(&mut t, Some(p));
-    assert_eq!(t.wait(p, None, None), Wait::Running);
-    assert_eq!(t.wait(other, Some(c), Some(1)), Wait::NoChild);
-    assert_eq!(t.wait(p, Some(other), None), Wait::NoChild);
-    assert_eq!(t.wait(p, Some(p), None), Wait::NoChild);
-    assert_eq!(t.waiter(other), None, "nothing to wait for");
-    t.finish(c, 7);
-    assert_eq!(t.wait(other, Some(c), None), Wait::NoChild);
+    assert_eq!(wait(&mut t, p, None, false), Wait::Running);
+    assert_eq!(wait(&mut t, other, Some(c), true), Wait::NoChild);
+    assert_eq!(wait(&mut t, p, Some(other), false), Wait::NoChild);
+    assert_eq!(wait(&mut t, p, Some(p), false), Wait::NoChild);
+    assert!(!t.is_waiting(other), "nothing to wait for");
+    finish(&mut t, c, 7);
+    assert_eq!(wait(&mut t, other, Some(c), false), Wait::NoChild);
     assert!(t.reap(c).is_none(), "not the kernel's child");
     assert!(t.remove_child(other, c).is_none());
-    assert_eq!(t.wait(p, None, None), Wait::Finished(c, 7));
+    assert_eq!(wait(&mut t, p, None, false), Wait::Finished(c, 7));
     assert_eq!(
-        t.wait(p, Some(c), None),
-        Wait::Finished(c, 7),
-        "still there"
+        wait(&mut t, p, Some(c), false),
+        Wait::Running,
+        "taken: not found twice"
     );
+    t.give_back(other, c);
+    assert_eq!(wait(&mut t, p, None, false), Wait::Running, "not theirs");
+    t.give_back(p, c);
+    assert_eq!(wait(&mut t, p, Some(c), false), Wait::Finished(c, 7));
     assert_eq!(t.remove_child(p, c), Some(0));
-    assert_eq!(t.wait(p, None, None), Wait::NoChild);
+    assert_eq!(wait(&mut t, p, None, false), Wait::NoChild);
     assert!(t.remove_child(p, c).is_none());
 }
 
@@ -57,9 +81,9 @@ fn a_registered_waiter_is_returned_when_a_child_finishes() {
     let mut t = T::new();
     let p = add(&mut t, None);
     let c = add(&mut t, Some(p));
-    assert_eq!(t.wait(p, None, Some(9)), Wait::Running);
-    assert_eq!(t.finish(c, 0), Some(9));
-    assert_eq!(t.waiter(p), None, "woken once");
+    assert_eq!(wait(&mut t, p, None, true), Wait::Running);
+    assert_eq!(finish(&mut t, c, 0), [p as usize]);
+    assert!(!t.is_waiting(p), "woken once");
 }
 
 #[test]
@@ -67,13 +91,13 @@ fn a_waiter_for_one_child_woken_by_another_registers_again() {
     let mut t = T::new();
     let p = add(&mut t, None);
     let (x, y) = (add(&mut t, Some(p)), add(&mut t, Some(p)));
-    assert_eq!(t.wait(p, Some(x), Some(9)), Wait::Running);
-    assert_eq!(t.finish(y, 1), Some(9));
-    assert_eq!(t.wait(p, Some(x), Some(9)), Wait::Running, "not y");
-    assert_eq!(t.waiter(p), Some(9));
-    assert_eq!(t.finish(x, 2), Some(9));
-    assert_eq!(t.wait(p, Some(x), Some(9)), Wait::Finished(x, 2));
-    assert_eq!(t.waiter(p), None);
+    assert_eq!(wait(&mut t, p, Some(x), true), Wait::Running);
+    assert_eq!(finish(&mut t, y, 1), [p as usize]);
+    assert_eq!(wait(&mut t, p, Some(x), true), Wait::Running, "not y");
+    assert!(t.is_waiting(p));
+    assert_eq!(finish(&mut t, x, 2), [p as usize]);
+    assert_eq!(wait(&mut t, p, Some(x), true), Wait::Finished(x, 2));
+    assert!(!t.is_waiting(p));
 }
 
 #[test]
@@ -82,18 +106,18 @@ fn a_parent_that_finishes_takes_its_finished_children_and_orphans_the_rest() {
     let p = add(&mut t, None);
     let (done, running) = (add(&mut t, Some(p)), add(&mut t, Some(p)));
     let grandchild = add(&mut t, Some(running));
-    t.finish(done, 1);
-    assert_eq!(t.wait(p, Some(running), Some(5)), Wait::Running);
-    assert_eq!(t.finish(p, 0), None);
+    finish(&mut t, done, 1);
+    assert_eq!(wait(&mut t, p, Some(running), true), Wait::Running);
+    assert!(finish(&mut t, p, 0).is_empty());
     assert_eq!(t.status(done), None, "invisible before it is collected");
     assert_eq!(drain(&mut t).len(), 1);
     assert_eq!(pids(&t), [p, running, grandchild]);
-    assert_eq!(t.waiter(p), None);
+    assert!(!t.is_waiting(p));
     // The orphan goes when it ends, and takes no one to wake with it.
-    assert_eq!(t.finish(running, 2), None);
+    assert!(finish(&mut t, running, 2).is_empty());
     assert_eq!(drain(&mut t).len(), 1);
     assert_eq!(pids(&t), [p, grandchild]);
-    t.finish(grandchild, 3);
+    finish(&mut t, grandchild, 3);
     drain(&mut t);
     assert_eq!(pids(&t), [p]);
 }
@@ -106,7 +130,7 @@ fn the_child_finishing_first_or_last_leaves_nothing() {
         let c = add(&mut t, Some(p));
         let order = if child_first { [c, p] } else { [p, c] };
         for pid in order {
-            assert_eq!(t.finish(pid, 0), None);
+            assert!(finish(&mut t, pid, 0).is_empty());
             drain(&mut t);
         }
         assert_eq!(pids(&t), [p], "child first {child_first}");
@@ -119,12 +143,15 @@ fn the_child_finishing_first_or_last_leaves_nothing() {
 fn a_finished_process_cannot_finish_or_be_killed_again() {
     let mut t = T::new();
     let a = add(&mut t, None);
-    assert!(t.kill(a).is_some());
-    assert!(t.killed(a));
-    t.finish(a, 1);
-    t.finish(a, 2);
+    assert_eq!(t.end(a, 1, None), Some(true));
+    assert_eq!(t.end(a, 5, None), Some(false));
+    assert!(t.must_leave(a, 1));
+    assert!(!t.finish(a), "its thread has not left");
+    finish(&mut t, a, 1);
+    finish(&mut t, a, 2);
     assert_eq!(t.status(a), Some(Some(1)));
-    assert!(t.kill(a).is_none());
+    assert_eq!(t.end(a, 3, None), None);
+    assert!(!t.finish(a));
 }
 
 #[test]
@@ -136,15 +163,19 @@ fn a_full_table_refuses_and_pids_are_not_reused() {
     }
     // A process gets no more; the kernel does.
     assert!(t.is_full(Some(first)) && !t.is_full(None));
-    assert_eq!(t.insert(Some(first), 41), Err((InsertError::Full, 41)));
+    assert_eq!(
+        t.insert(Some(first), 41, ()),
+        Err((InsertError::Full, 41, ()))
+    );
     for _ in 0..KERNEL_ENTRIES {
         add(&mut t, None);
     }
     assert!(t.is_full(None));
-    assert_eq!(t.insert(None, 42), Err((InsertError::Full, 42)));
+    assert_eq!(t.insert(None, 42, ()), Err((InsertError::Full, 42, ())));
     // A finished one still takes its place until removed.
-    t.finish(2, 0);
+    finish(&mut t, 2, 0);
     assert!(t.is_full(None));
+    assert_eq!(wait(&mut t, first, Some(2), false), Wait::Finished(2, 0));
     t.remove_child(first, 2).unwrap();
     assert_eq!(add(&mut t, None), MAX_ENTRIES as Pid + 1);
 }
@@ -153,8 +184,8 @@ fn a_full_table_refuses_and_pids_are_not_reused() {
 #[derive(Default)]
 struct Model {
     last: Pid,
-    /// (pid, parent: `None` kernel, `Some(None)` nobody; status, killed)
-    live: Vec<(Pid, Option<Option<Pid>>, Option<i32>, bool)>,
+    /// (pid, parent: `None` kernel, `Some(None)` nobody; status, first cause of its end)
+    live: Vec<(Pid, Option<Option<Pid>>, Option<i32>, Option<i32>)>,
 }
 
 impl Model {
@@ -162,7 +193,7 @@ impl Model {
         let Some(at) = self.live.iter().position(|e| e.0 == pid && e.2.is_none()) else {
             return;
         };
-        self.live[at].2 = Some(status);
+        self.live[at].2 = Some(*self.live[at].3.get_or_insert(status));
         self.live
             .retain(|e| !(e.1 == Some(Some(pid)) && e.2.is_some()));
         for e in &mut self.live {
@@ -203,32 +234,35 @@ fn random_sequences_match_a_naive_model() {
                     .iter()
                     .find(|e| e.0 == a && e.2.is_none())
                     .map(|e| e.0);
-                let got = t.insert(parent, 0);
+                let got = t.insert(parent, 0, ()).map(|(pid, _)| pid);
                 let limit = MAX_ENTRIES - parent.map_or(0, |_| KERNEL_ENTRIES);
                 if m.live.len() >= limit {
-                    assert_eq!(got, Err((InsertError::Full, 0)), "step {step}");
+                    assert_eq!(got, Err((InsertError::Full, 0, ())), "step {step}");
                 } else {
                     m.last += 1;
                     assert_eq!(got, Ok(m.last), "step {step}");
-                    m.live.push((m.last, parent.map(Some), None, false));
+                    m.live.push((m.last, parent.map(Some), None, None));
                 }
             }
             2 | 3 => {
-                t.finish(a, step);
+                finish(&mut t, a, step);
                 m.finish(a, step);
                 drain(&mut t);
             }
             4 => {
                 let which = (random(2) == 0).then_some(b);
-                let mine = |e: &&(Pid, Option<Option<Pid>>, Option<i32>, bool)| {
+                let mine = |e: &&(Pid, Option<Option<Pid>>, Option<i32>, Option<i32>)| {
                     e.1 == Some(Some(a)) && which.is_none_or(|w| w == e.0)
                 };
                 let want = match m.live.iter().filter(mine).find(|e| e.2.is_some()) {
+                    _ if m.live.iter().any(|e| e.0 == a && e.3.is_some()) => Wait::Leaving,
                     Some(e) => Wait::Finished(e.0, e.2.unwrap()),
                     None if m.live.iter().any(|e| mine(&e)) => Wait::Running,
-                    None => Wait::NoChild,
+                    None if m.live.iter().any(|e| e.0 == a) => Wait::NoChild,
+                    // Not a process: it has nobody who could ask.
+                    None => Wait::Leaving,
                 };
-                assert_eq!(t.wait(a, which, Some(1)), want, "step {step}");
+                assert_eq!(wait(&mut t, a, which, true), want, "step {step}");
                 if let Wait::Finished(child, _) = want {
                     assert!(t.remove_child(a, child).is_some());
                     m.live.retain(|e| e.0 != child);
@@ -236,9 +270,10 @@ fn random_sequences_match_a_naive_model() {
             }
             5 => {
                 let want = m.live.iter_mut().find(|e| e.0 == a && e.2.is_none());
-                assert_eq!(t.kill(a).is_some(), want.is_some(), "step {step}");
+                let first = want.as_ref().map(|e| e.3.is_none());
+                assert_eq!(t.end(a, step, None), first, "step {step}");
                 if let Some(e) = want {
-                    e.3 = true;
+                    e.3.get_or_insert(step);
                 }
             }
             _ => {
@@ -263,7 +298,8 @@ fn random_sequences_match_a_naive_model() {
         );
         for (e, got) in m.live.iter().zip(t.iter()) {
             assert_eq!((e.0, e.2), (got.0, got.1), "step {step}");
-            assert_eq!(t.killed(e.0), e.3, "step {step}");
+            let ending = t.entry(e.0).and_then(|e| e.members.ending());
+            assert_eq!(ending, e.3, "step {step}");
         }
     }
 }

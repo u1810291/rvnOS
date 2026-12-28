@@ -106,8 +106,8 @@ calls fail with `ENOMEM`. A large buffer needs a run of free heap, not only enou
 Until P3.0 that included the whole program file, so a program that loaded on a fresh boot could be
 refused after large loads.
 
-A kill sent before a new process's thread has run is seen by the thread as it records itself,
-and it ends without entering EL0. `sleep_ms` is cut short by a kill, also by one sent just
+A kill sent before a new process's thread has run is seen by the thread before it would enter EL0,
+and it ends without doing so. `sleep_ms` is cut short by a kill, also by one sent just
 before the sleep begins.
 
 ## exec
@@ -129,7 +129,8 @@ As implemented (`kernel/src/process.rs`, `crates/kcore/src/thread.rs`):
 - A thread's address space is behind a lock. Only the thread itself replaces it
   (`replace_address_space`: reference and TTBR0_EL1, root and ASID in one write, then ISB, with
   IRQs masked). Nothing on the CPU uses the old tables after that, and no other CPU runs them, as
-  a process has one thread; dropping them invalidates the old ASID on all CPUs before reuse.
+  the process's other threads have left by then (P3.2); dropping them invalidates the old ASID on all
+  CPUs before reuse.
 - The file is read and loaded with IRQs enabled. The caller keeps its old address space
   meanwhile, so one more ASID and its frames are needed (`EAGAIN`, `ENOMEM`). No process entry is
   made: a full table does not matter. The kernel heap reserve of `spawn` applies.
@@ -154,8 +155,9 @@ Difference from the design above: none in behaviour.
   open files including their offsets. Its descriptor table is its own.
 - A mapped framebuffer is not inherited: shared mappings are not in the page list.
 
-A process still has one thread, so nothing else of the caller runs during `exec` or `fork`. Since P3.1
-both also hold the process's sleeping lock ([`threads-pipes-signals.md`](threads-pipes-signals.md)).
+Since P3.2 a process can have several threads ([`threads-pipes-signals.md`](threads-pipes-signals.md)).
+`fork` copies only the caller; the others run on, and the process's sleeping lock keeps `map`, `unmap` and
+`fb_map` out meanwhile. `exec` makes them leave before it switches.
 
 As implemented (`crates/kcore/src/mm.rs`, `kernel/src/process.rs`):
 
@@ -172,7 +174,7 @@ As implemented (`crates/kcore/src/mm.rs`, `kernel/src/process.rs`):
   it; no test reaches this.
 - Another CPU running on the same address space could go on reading the old frame if the TLB
   invalidation between the invalid and the new entry of a copy were missing. The self-test row
-  `aspace-cow-threads` fails without it; no program test does, as a process has one thread.
+  `aspace-cow-threads` fails without it.
 - `fork` takes the address space's lock for 16 pages at a time and serves IRQs in between. It
   invalidates the parent's ASID on all CPUs also when it fails; pages left read-only are made
   writable again by the fault path.

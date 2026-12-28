@@ -1,9 +1,16 @@
 //! User processes: loading ELF programs into their own address space, running them at EL0
 //! on a kernel thread, system calls, faults and kills.
 //!
-//! A process is one thread for now. The kernel never dereferences user pointers: syscalls
-//! copy through `kcore::user::copy_*_user`, which check EL0 permissions and turn faults into
-//! `EFAULT`. Any other exception from EL0 kills only the faulting process.
+//! The kernel never dereferences user pointers: syscalls copy through
+//! `kcore::user::copy_*_user`, which check EL0 permissions and turn faults into `EFAULT`. Any
+//! other exception from EL0 kills only the faulting process.
+//!
+//! A process has up to [`MAX_THREADS`] threads in one address space (`thread_create`). `exit`, a
+//! fault or a kill ends all of them, as does the end of the last one; the first cause gives the
+//! status. Every thread leaves by itself, through [`leave`]: at its next return to EL0
+//! ([`before_user_return`]), where interrupts and wake-ups bring it soon ([`wake_flagged`]). So
+//! none is stopped while it holds a lock or waits for a device. A system call that may sleep for
+//! long asks whether to leave before it sleeps and when it wakes.
 //!
 //! A program starts with `x0` = argc and `x1` = argv on its stack (`proc::stack_image`), every
 //! other register zero. It comes from bytes the kernel holds ([`spawn`]) or from a file
@@ -14,12 +21,13 @@
 //! registers, FP state and open files, and a descriptor table of its own.
 //!
 //! `exec` replaces the program of a running process: the new address space is built completely
-//! first, so a failure leaves the caller as it was.
+//! first, so a failure leaves the caller as it was. Then the other threads leave, and the caller
+//! goes on alone.
 //!
 //! `map` and `unmap` give a program more pages and take them back (`kcore::mm`). Each process
-//! has a sleeping lock, held by the calls that change its address space (`fork`, `exec` for the
-//! switch, `map`, `unmap`, `fb_map`), so that nothing changes in between. Memory safety does
-//! not depend on it.
+//! has a sleeping lock, held by the calls that change its address space (`fork`, `map`, `unmap`,
+//! `fb_map`), so that nothing changes in between. `exec` has no other thread to fear by the time
+//! it switches. Memory safety does not depend on the lock.
 //!
 //! A process is a child of the process that spawned it, or of the kernel. A parent takes its
 //! child's status with `wait`; the kernel's own callers with [`reap`] (`crates/proctable`).
@@ -37,12 +45,14 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use kcore::exception::{Esr, TrapFrame, UserFault};
-use kcore::mm::{AddressSpace, MAP_BASE, MAP_END, STACK_PAGES, STACK_TOP, USER_BASE, UserMapError};
+use kcore::mm::{
+    AddressSpace, MAP_BASE, MAP_END, STACK_PAGES, STACK_TOP, USER_BASE, USER_TOP, UserMapError,
+};
 use kcore::sync::IrqCell;
 use kcore::try_arc::TryArc;
 use mm::paging::Attributes;
 use proc::{ArgBlock, ArgError, Name};
-use proctable::{InsertError, Table, Wait};
+use proctable::{AddError, Exec, InsertError, Key, Left, Table, Wait};
 use vfs::{Descriptors, OpenFile, PATH_MAX};
 
 use crate::fs::File;
@@ -66,6 +76,11 @@ pub type Pid = u64;
 const LOAD_BUFFER: usize = 64 << 10;
 /// How long [`wait_reap`] gives a process it has to kill.
 const KILL_MS: u64 = 1000;
+/// Threads of one process at most, and the default of `threads=N`.
+pub const MAX_THREADS: usize = 64;
+/// No program gets another thread while the scheduler holds this many: every timer interrupt
+/// walks them all.
+const MAX_SYSTEM_THREADS: usize = 512;
 
 pub mod sys {
     pub const EXIT: u64 = 0;
@@ -130,6 +145,17 @@ pub mod sys {
     /// is mapped by `map`, `ENOMEM` without memory to record a mapping split in two; then
     /// nothing is unmapped.
     pub const UNMAP: u64 = 22;
+    /// thread_create(entry, stack, arg, tls, tid_address): a new thread of the process, which
+    /// starts at `entry` with stack pointer `stack`, x0 = `arg`, TPIDR_EL0 = `tls` and every
+    /// other register zero. Returns its id. The id, a u32, is also written to `tid_address` (0:
+    /// not wanted) before the thread runs, and 0 when it ends. `EINVAL` for an `entry` or
+    /// `stack` outside user space, a `stack` not 16-byte or a `tid_address` not 4-byte aligned;
+    /// `EFAULT` if the id cannot be written; `EAGAIN` at the limit of threads; `ENOMEM`.
+    pub const THREAD_CREATE: u64 = 23;
+    /// thread_exit(): ends the calling thread; the process, with status 0, if it was the last.
+    pub const THREAD_EXIT: u64 = 24;
+    /// gettid(): the calling thread's id.
+    pub const GETTID: u64 = 25;
     /// pan_probe(addr): self-test only (refused unless the self-test enabled it). Makes the
     /// kernel read `addr` with an ordinary load; returns 1 if that faulted (PAN working), 0
     /// if it succeeded.
@@ -163,6 +189,10 @@ const INPUT_EVENT_SIZE: usize = 16;
 pub static PAN_PROBE_ENABLED: AtomicBool = AtomicBool::new(false);
 /// The CPU `fork` puts the child on, for the tests (`usize::MAX`: the CPUs in turn).
 pub static FORK_CPU: AtomicUsize = AtomicUsize::new(usize::MAX);
+/// The same for `thread_create`.
+pub static THREAD_CPU: AtomicUsize = AtomicUsize::new(usize::MAX);
+/// Threads one process may have (`threads=N`).
+static THREAD_LIMIT: AtomicUsize = AtomicUsize::new(MAX_THREADS);
 static FIRST_USER: AtomicBool = AtomicBool::new(true);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,23 +211,27 @@ pub enum Status {
 /// What the kernel keeps for a process beside its place in the table.
 struct Process {
     name: Name,
-    /// Taken by the process's thread when it first runs.
-    start: Option<Start>,
-    tid: Option<Tid>,
     bytes_written: u64,
     files: Descriptors<Arc<File>>,
     /// Held while the address space is changed. Counted, so that it is taken with no lock on
-    /// the table. Its queue of sleepers allocates without a way to be refused, from the heap
-    /// reserve.
+    /// the table.
     lock: TryArc<SleepLock<()>>,
 }
 
-type Procs = Table<Process, Status, Tid>;
+type Procs = Table<Process, Status, Tid, Start>;
 
-/// Parents, statuses, waiters and kill flags: every change is one call under this lock. What a
-/// call removes is dropped after it.
+/// Parents, statuses, threads and who must leave: every change is one call under this lock. What a
+/// call removes is dropped after it, and whom it flags is woken after it ([`wake_flagged`]). No
+/// other lock but the heap's is taken under it.
 static PROCS: IrqCell<Procs> = IrqCell::new(Table::new());
-static BY_TID: IrqCell<BTreeMap<Tid, Pid>> = IrqCell::new(BTreeMap::new());
+static BY_TID: IrqCell<BTreeMap<Tid, Me>> = IrqCell::new(BTreeMap::new());
+
+/// A user thread's place in the table.
+#[derive(Debug, Clone, Copy)]
+struct Me {
+    pid: Pid,
+    key: Key,
+}
 
 /// Installs the syscall, user-fault and return-to-user handlers. Call before secondary CPUs
 /// start (the hooks are boot-time cells).
@@ -210,6 +244,25 @@ pub fn init() {
     });
 }
 
+/// Reads `threads=N`, the most threads of one process. With 1 no program gets a second one, to
+/// tell whether a fault comes from having several.
+pub fn set_thread_limit(arg: Option<&str>) {
+    let Some(arg) = arg else { return };
+    match arg.parse() {
+        Ok(limit @ 1..=MAX_THREADS) => {
+            THREAD_LIMIT.store(limit, Ordering::Relaxed);
+            kprintln!("  threads    : at most {limit} per process");
+        }
+        _ => kprintln!(
+            "  threads    : bad argument ({arg} is not 1 to {MAX_THREADS}), using {MAX_THREADS}"
+        ),
+    }
+}
+
+pub fn thread_limit() -> usize {
+    THREAD_LIMIT.load(Ordering::Relaxed)
+}
+
 /// Where a new thread enters EL0.
 #[derive(Debug)]
 enum Start {
@@ -218,6 +271,16 @@ enum Start {
     /// Where the parent called `fork`, with these registers: a slice of one, as a `Vec` is what
     /// can be allocated with a way to be refused. It keeps every table entry small.
     Forked(Box<[TrapFrame]>),
+    /// Where `thread_create` said.
+    Thread(ThreadStart),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ThreadStart {
+    entry: u64,
+    sp: u64,
+    arg: u64,
+    tls: u64,
 }
 
 /// The start of a loaded program.
@@ -453,25 +516,24 @@ fn start(
     let lock = TryArc::try_new(lock).map_err(|_| SpawnError::NoMemory)?;
     let process = Process {
         name,
-        start: Some(start),
-        tid: None,
         bytes_written: 0,
         files,
         lock,
     };
-    let pid = PROCS
-        .with(|p| p.insert(parent, process))
-        .map_err(|(e, _)| match e {
-            InsertError::Full => SpawnError::TooManyProcesses,
-            InsertError::NoMemory => SpawnError::NoMemory,
-        })?;
+    let (pid, key) =
+        PROCS
+            .with(|p| p.insert(parent, process, start))
+            .map_err(|(e, ..)| match e {
+                InsertError::Full => SpawnError::TooManyProcesses,
+                InsertError::NoMemory => SpawnError::NoMemory,
+            })?;
     let spawned = if forked {
         sched::spawn_forked(
             cpu,
             sched::PRIO_NORMAL,
             name,
             user_thread,
-            pid as usize,
+            key as usize,
             aspace,
         )
     } else {
@@ -480,11 +542,11 @@ fn start(
             sched::PRIO_NORMAL,
             name,
             user_thread,
-            pid as usize,
+            key as usize,
             Some(aspace),
         )
     };
-    // The thread records its own id in the entry ([`user_thread`]).
+    // The thread finds its place by the key and records its id there ([`user_thread`]).
     if spawned.is_none() {
         drop(PROCS.with(|p| p.remove(pid)));
         return Err(SpawnError::NoThread);
@@ -587,33 +649,18 @@ pub fn next_cpu() -> usize {
         .unwrap_or(0)
 }
 
-/// Kernel side of a process thread: registers itself, then drops to EL0.
-fn user_thread(pid: usize) {
-    let pid = pid as Pid;
-    let tid = sched::current();
-    // The thread records itself, so that `kill` can wake it, and sees a kill sent before it
-    // could be woken, in one step.
-    let Some((Some(start), killed)) = PROCS.with(|p| {
-        let killed = p.killed(pid);
-        p.get_mut(pid).map(|proc_| {
-            proc_.tid = tid;
-            (proc_.start.take(), killed)
-        })
-    }) else {
+/// Kernel side of every user thread: registers itself, then drops to EL0. It may run before its
+/// creator knows its id, so it finds its place in the table by its key.
+fn user_thread(key: usize) {
+    let key = key as Key;
+    let Some(tid) = sched::current() else {
         return;
     };
-    if let Some(tid) = tid {
-        BY_TID.with(|m| m.insert(tid, pid)); // `finish` finds the process through this
-    }
-    if killed {
-        drop(start); // `finish` does not come back
-        finish(Status::Killed {
-            reason: "killed",
-            class: 0,
-            elr: 0,
-            far: 0,
-        });
-    }
+    let Some((pid, start)) = PROCS.with(|p| p.begin(key, tid)) else {
+        return;
+    };
+    let me = Me { pid, key };
+    BY_TID.with(|m| m.insert(tid, me));
     if FIRST_USER.swap(false, Ordering::Relaxed) {
         crate::timeline::mark("first-user");
         kprintln!(
@@ -621,6 +668,13 @@ fn user_thread(pid: usize) {
             PROCS.with(|p| p.get(pid).map_or(Name::UNKNOWN, |p| p.name)),
             crate::timeline::since_entry_us("first-user")
         );
+    }
+    // The end of the process may have come before the thread could be woken for it. From this
+    // look on, masked, an interrupt that is to bring the thread out waits for EL0.
+    kcore::irq::disable();
+    if must_leave(me) {
+        drop(start); // `leave` does not come back
+        leave(None);
     }
     match start {
         Start::Program(at) => kcore::user::enter_user(at.entry, at.sp, at.argc, at.argv),
@@ -631,12 +685,41 @@ fn user_thread(pid: usize) {
             drop(registers); // nothing after the next line runs
             kcore::user::resume_user(&frame)
         }
+        Start::Thread(at) => {
+            kcore::thread::set_user_tls(at.tls);
+            kcore::user::enter_user(at.entry, at.sp, at.arg, 0)
+        }
     }
 }
 
-fn current_pid() -> Option<Pid> {
+/// The calling user thread; `None` for a kernel thread, and for one on its way out.
+fn me() -> Option<Me> {
     let tid = sched::current()?;
     BY_TID.with(|m| m.get(&tid).copied())
+}
+
+fn current_pid() -> Option<Pid> {
+    me().map(|me| me.pid)
+}
+
+fn must_leave(me: Me) -> bool {
+    PROCS.with(|p| p.must_leave(me.pid, me.key))
+}
+
+/// [`sched::park`] in a system call that may sleep for long: not if the thread must leave its
+/// process. Whoever says so later leaves a wake-up behind, which `park` does not sleep over.
+pub(crate) fn park() {
+    if !me().is_some_and(must_leave) {
+        sched::park();
+    }
+}
+
+/// Wakes the threads that a change of the table has flagged. Call after each such change, with
+/// no lock held.
+fn wake_flagged() {
+    while let Some(tid) = PROCS.with(|p| p.next_wake()) {
+        sched::rouse(tid);
+    }
 }
 
 /// The open file behind `fd` of the current process.
@@ -674,53 +757,78 @@ fn address_space_lock(pid: Pid) -> Option<TryArc<SleepLock<()>>> {
     PROCS.with(|p| p.get(pid).map(|proc_| proc_.lock.clone()))
 }
 
-/// Records the final status of the current process and ends its thread.
-fn finish(status: Status) -> ! {
-    if let Some(pid) = current_pid() {
-        // The address space goes before the status says the process ended, so that whoever
-        // waits finds its memory free and, as dropping it releases the framebuffer, the display
-        // too. Nothing below touches user memory.
+/// The one way out of a process for a thread, whatever the reason. With a `cause` it ends the
+/// process, unless that is ending already.
+fn leave(cause: Option<Status>) -> ! {
+    // Freeing a large address space and closing files take long, so IRQs are served meanwhile.
+    // That is safe on all ways here. A system call or fault came from EL0, where they are never
+    // masked, and holds no lock here. After an interrupt from EL0, `before_user_return` runs
+    // when the dispatcher has ended every interrupt it acknowledged and passed its preemption
+    // point: the CPU's running priority is idle again, and nothing of the dispatcher is live on
+    // this stack. What the exception registers held is in the trap frame, not needed any more.
+    // From here on this is a thread in the kernel like any other, also when preempted.
+    kcore::irq::enable();
+    if let Some(me) = me() {
+        if let Some(status) = cause {
+            PROCS.with(|p| p.end(me.pid, status, Some(me.key)));
+            wake_flagged();
+        }
+        let address = PROCS.with(|p| p.tid_address(me.pid, me.key));
+        if address != 0 {
+            // The program may have unmapped it.
+            let _ = kcore::user::copy_to_user(address, &0u32.to_le_bytes());
+        }
+        // The address space goes before the thread is off the list. So whoever learns that the
+        // process has ended, or that `exec` is alone, finds the memory free and, as dropping
+        // it releases the framebuffer, the display too. Nothing below touches user memory.
         if let Ok(aspace) = kcore::thread::leave_address_space() {
             drop(aspace);
-        }
-        // Open files close before the status says the process ended, outside the lock.
-        let files = PROCS.with(|p| {
-            p.get_mut(pid)
-                .map(|proc_| core::mem::take(&mut proc_.files))
-        });
-        drop(files);
-        let (name, waiter) =
-            PROCS.with(|p| (p.get(pid).map(|proc_| proc_.name), p.finish(pid, status)));
-        // Its finished children, and itself if its parent is gone: dropped outside the lock.
-        while let Some(gone) = PROCS.with(|p| p.collect()) {
-            drop(gone);
         }
         if let Some(tid) = sched::current() {
             BY_TID.with(|m| m.remove(&tid));
         }
-        if let Status::Killed {
-            reason, elr, far, ..
-        } = status
-        {
-            kprintln!(
-                "process {pid} ({}) killed: {reason} (ELR {elr:#x}, FAR {far:#x})",
-                name.unwrap_or(Name::UNKNOWN)
-            );
+        let left = PROCS.with(|p| p.leave(me.pid, me.key, Status::Exited(0)));
+        if let Left::Last(status) = left {
+            finish(me.pid, status);
         }
-        // The parent sleeping in `wait`. Should it have left meanwhile, this is one spurious
-        // wake-up, which every sleeper re-checks for.
-        if let Some(waiter) = waiter {
-            sched::unpark(waiter);
-        }
+        wake_flagged(); // the parent's threads, or the one in `exec`
     }
     sched::exit()
+}
+
+/// What the last thread of process `pid` does once it is off the list.
+fn finish(pid: Pid, status: Status) {
+    // Open files close before the status says the process ended, outside the lock.
+    let files = PROCS.with(|p| {
+        p.get_mut(pid)
+            .map(|proc_| core::mem::take(&mut proc_.files))
+    });
+    drop(files);
+    let name = PROCS.with(|p| {
+        let name = p.get(pid).map(|proc_| proc_.name);
+        p.finish(pid);
+        name
+    });
+    // Its finished children, and itself if its parent is gone: dropped outside the lock.
+    while let Some(gone) = PROCS.with(|p| p.collect()) {
+        drop(gone);
+    }
+    if let Status::Killed {
+        reason, elr, far, ..
+    } = status
+    {
+        kprintln!(
+            "process {pid} ({}) killed: {reason} (ELR {elr:#x}, FAR {far:#x})",
+            name.unwrap_or(Name::UNKNOWN)
+        );
+    }
 }
 
 fn syscall(frame: &mut TrapFrame) {
     let (nr, a0, a1, a2, a3) = (frame.x[8], frame.x[0], frame.x[1], frame.x[2], frame.x[3]);
     crate::trace::event(crate::trace::Event::Syscall, nr, a0);
     let result: i64 = match nr {
-        sys::EXIT => finish(Status::Exited(a0 as i64)),
+        sys::EXIT => leave(Some(Status::Exited(a0 as i64))),
         sys::WRITE => write(a0, a1, a2),
         sys::YIELD => {
             sched::yield_now();
@@ -759,6 +867,11 @@ fn syscall(frame: &mut TrapFrame) {
         sys::WAIT => sys_wait(a0, a1, a2).unwrap_or_else(|errno| errno),
         sys::MAP => sys_map(a0).unwrap_or_else(|errno| errno),
         sys::UNMAP => sys_unmap(a0, a1).unwrap_or_else(|errno| errno),
+        sys::THREAD_CREATE => {
+            sys_thread_create(a0, a1, a2, a3, frame.x[4]).unwrap_or_else(|errno| errno)
+        }
+        sys::THREAD_EXIT => leave(None),
+        sys::GETTID => sched::current().map_or(sys::EINVAL, |tid| tid as i64),
         sys::PAN_PROBE if PAN_PROBE_ENABLED.load(Ordering::Relaxed) => {
             i64::from(kcore::user::privileged_read_faults(a0))
         }
@@ -767,16 +880,16 @@ fn syscall(frame: &mut TrapFrame) {
     frame.x[0] = result as u64;
 }
 
-/// The sleep of `sleep_ms`, cut short by `kill`. A kill sent just before the thread sleeps
-/// leaves its wake-up with the thread, which `park_timeout` takes and `sleep_ms` would not.
+/// The sleep of `sleep_ms`, cut short when the thread must leave. A wake-up sent just before the
+/// thread sleeps stays with it: `park_timeout` takes it and `sched::sleep_ms` would not.
 fn sleep(ms: u64) {
-    let Some(pid) = current_pid().filter(|_| ms != 0) else {
+    let Some(me) = me().filter(|_| ms != 0) else {
         sched::yield_now();
         return;
     };
     let freq = kcore::timer::frequency().max(1);
     let until = kcore::timer::counter() + (ms * freq).div_ceil(1000);
-    while !PROCS.with(|p| p.killed(pid)) {
+    while !must_leave(me) {
         let left = until.saturating_sub(kcore::timer::counter());
         if left == 0 {
             break;
@@ -827,10 +940,11 @@ fn sys_spawn(path: u64, len: u64, args: u64, args_len: u64) -> Result<i64, i64> 
         .map_err(SpawnError::errno)
 }
 
-/// The `fork` call. The child is made completely before it can run; a failure leaves the caller
-/// as it was.
+/// The `fork` call. The child has one thread, a copy of the caller. It is made completely before it
+/// can run; a failure leaves the caller as it was.
 fn sys_fork(frame: &TrapFrame) -> Result<i64, i64> {
-    let parent = current_pid().ok_or(sys::EINVAL)?;
+    let me = me().ok_or(sys::EINVAL)?;
+    let parent = me.pid;
     let aspace = kcore::thread::current()
         .and_then(|t| t.address_space())
         .ok_or(sys::EINVAL)?;
@@ -847,12 +961,12 @@ fn sys_fork(frame: &TrapFrame) -> Result<i64, i64> {
             let _unchanging = lock.lock();
             aspace.fork().map_err(|e| SpawnError::from(e).errno())?
         };
-        let (name, files, killed) = PROCS.with(|p| {
+        let (name, files, leaving) = PROCS.with(|p| {
             let proc_ = p.get(parent).ok_or(sys::EINVAL)?;
             let files = proc_.files.try_clone().map_err(crate::files::errno)?;
-            Ok::<_, i64>((proc_.name, files, p.killed(parent)))
+            Ok::<_, i64>((proc_.name, files, p.must_leave(parent, me.key)))
         })?;
-        if killed {
+        if leaving {
             return Err(sys::EINTR); // it ends on the way back to EL0
         }
         let cpu = match FORK_CPU.load(Ordering::Relaxed) {
@@ -866,31 +980,28 @@ fn sys_fork(frame: &TrapFrame) -> Result<i64, i64> {
     })
 }
 
-/// The `exec` call. Everything that can fail happens first, with the caller's program untouched;
-/// then the process moves to the new one. No new process entry is made, so a full table does
-/// not matter; the old and the new address space both exist for a moment.
+/// The `exec` call. Everything that can fail happens first, with the caller's program untouched and
+/// its other threads running; then they leave, and the process moves to the new program with
+/// the caller as its only thread. No new process entry is made, so a full table does not matter;
+/// the old and the new address space both exist for a moment.
 fn sys_exec(frame: &mut TrapFrame) -> Result<(), i64> {
     let (path, args) = program_args(frame.x[0], frame.x[1], frame.x[2], frame.x[3])?;
-    let pid = current_pid().ok_or(sys::EINVAL)?;
-    let (aspace, start) = with_irqs(|| {
-        heap_reserve()?;
-        load_file(&path, &args)
-    })
-    .map_err(SpawnError::errno)?;
-    if PROCS.with(|p| p.killed(pid)) {
-        return Err(sys::EINTR); // it ends on the way back to EL0
-    }
-    let lock = address_space_lock(pid).ok_or(sys::EINVAL)?;
-    {
-        let _unchanging = lock.lock();
+    let me = me().ok_or(sys::EINVAL)?;
+    let start = with_irqs(|| {
+        heap_reserve().map_err(SpawnError::errno)?;
+        let (aspace, start) = load_file(&path, &args).map_err(SpawnError::errno)?;
+        // Without the process's lock: another thread may need it to finish what it does.
+        become_only_thread(me)?;
         let old = kcore::thread::replace_address_space(aspace).map_err(|_| sys::EINVAL)?;
-        // Nothing below can fail. The old tables are out of use on this CPU; dropping them
-        // removes their translations, releases a framebuffer they mapped and frees their frames.
+        // Nothing below can fail. The old tables are out of use, and nobody else holds them:
+        // dropping them removes their translations, releases a framebuffer they mapped before
+        // the new program can ask for it, and frees their frames.
         drop(old);
-    }
+        Ok::<_, i64>(start)
+    })?;
     let name = Name::of_path(&path);
     PROCS.with(|p| {
-        if let Some(proc_) = p.get_mut(pid) {
+        if let Some(proc_) = p.get_mut(me.pid) {
             proc_.name = name;
         }
     });
@@ -898,6 +1009,95 @@ fn sys_exec(frame: &mut TrapFrame) -> Result<(), i64> {
     kcore::thread::reset_user_registers();
     frame.start_user(start.entry, start.sp, start.argc, start.argv);
     Ok(())
+}
+
+/// Makes the other threads of the process leave and waits until they have. `EINTR` if the caller
+/// has to leave instead, which it does on the way back to EL0: the process is ending, or
+/// another thread was first.
+fn become_only_thread(me: Me) -> Result<(), i64> {
+    if !PROCS.with(|p| p.begin_exec(me.pid, me.key)) {
+        return Err(sys::EINTR);
+    }
+    wake_flagged();
+    loop {
+        // The last thread to go and a kill both flag this one under the same lock.
+        match PROCS.with(|p| p.poll_exec(me.pid, me.key)) {
+            Exec::Alone => return Ok(()),
+            Exec::Ended => return Err(sys::EINTR),
+            Exec::Wait => sched::park(),
+        }
+    }
+}
+
+/// The `thread_create` call. The id is claimed and written before the thread is made, so that the
+/// program finds it there whichever thread runs first.
+fn sys_thread_create(
+    entry: u64,
+    sp: u64,
+    arg: u64,
+    tls: u64,
+    tid_address: u64,
+) -> Result<i64, i64> {
+    // A stack may end where user space does.
+    if !(USER_BASE..USER_TOP).contains(&entry)
+        || !(USER_BASE + 1..=USER_TOP).contains(&sp)
+        || !sp.is_multiple_of(16)
+        || !tid_address.is_multiple_of(4)
+    {
+        return Err(sys::EINVAL);
+    }
+    let me = me().ok_or(sys::EINVAL)?;
+    let aspace = kcore::thread::current()
+        .and_then(|t| t.address_space())
+        .ok_or(sys::EINVAL)?;
+    let start = Start::Thread(ThreadStart {
+        entry,
+        sp,
+        arg,
+        tls,
+    });
+    let (key, name) = PROCS.with(|p| {
+        let key = p
+            .add(me.pid, start, tid_address, thread_limit())
+            .map_err(|(e, _)| match e {
+                AddError::Leaving => sys::EINTR, // it ends on the way back to EL0
+                AddError::Limit => sys::EAGAIN,
+                AddError::NoMemory => sys::ENOMEM,
+            })?;
+        Ok::<_, i64>((key, p.get(me.pid).map_or(Name::UNKNOWN, |p| p.name)))
+    })?;
+    let made = make_thread(key, name, aspace, tid_address);
+    if made.is_err() {
+        drop(PROCS.with(|p| p.cancel(me.pid, key)));
+    }
+    made
+}
+
+/// The part of `thread_create` after the new thread has its place in the table, which the caller
+/// takes back on an error.
+fn make_thread(
+    key: Key,
+    name: Name,
+    aspace: Arc<AddressSpace>,
+    tid_address: u64,
+) -> Result<i64, i64> {
+    heap_reserve().map_err(SpawnError::errno)?;
+    let tid = sched::claim_tid(MAX_SYSTEM_THREADS).ok_or(sys::EAGAIN)?;
+    let number = u32::try_from(tid).map_err(|_| sys::EAGAIN)?;
+    let report = |number: u32| match tid_address {
+        0 => Ok(()),
+        at => kcore::user::copy_to_user(at, &number.to_le_bytes()),
+    };
+    report(number).map_err(|_| sys::EFAULT)?;
+    let cpu = match THREAD_CPU.load(Ordering::Relaxed) {
+        usize::MAX => next_cpu(),
+        cpu => cpu,
+    };
+    if sched::spawn_claimed(tid, cpu, name, user_thread, key as usize, aspace).is_none() {
+        let _ = report(0); // no thread will
+        return Err(sys::EAGAIN);
+    }
+    Ok(i64::from(number))
 }
 
 /// The calling process's address space and its lock.
@@ -943,7 +1143,8 @@ fn sys_unmap(addr: u64, len: u64) -> Result<i64, i64> {
     })
 }
 
-/// The `wait` call. It sleeps until a child it may take has finished or it is killed.
+/// The `wait` call. It sleeps until a child it may take has finished or it must leave. A child
+/// that is found is this thread's until its status is copied out, so no two threads report it.
 fn sys_wait(pid: u64, status_ptr: u64, flags: u64) -> Result<i64, i64> {
     if flags & !sys::WNOHANG != 0 {
         return Err(sys::EINVAL);
@@ -953,37 +1154,36 @@ fn sys_wait(pid: u64, status_ptr: u64, flags: u64) -> Result<i64, i64> {
         1.. => Some(pid),
         _ => return Err(sys::EINVAL),
     };
-    let me = current_pid().ok_or(sys::EINVAL)?;
-    let sleeper = if flags & sys::WNOHANG == 0 {
-        Some(sched::current().ok_or(sys::EINVAL)?)
-    } else {
-        None
-    };
+    let me = me().ok_or(sys::EINVAL)?;
+    let sleep = flags & sys::WNOHANG == 0;
     loop {
-        // Looking and registering under one lock, so a child that finishes in between wakes
-        // us; `kill` sets its flag under the same lock. Every way out but the sleep leaves the
-        // waiter slot empty.
-        let found = PROCS.with(|p| {
-            if p.killed(me) {
-                p.clear_waiter(me);
-                return Err(sys::EINTR);
-            }
-            Ok(p.wait(me, which, sleeper))
-        })?;
-        match found {
+        // Looking and asking to be woken is one step, so a child that finishes in between
+        // wakes us, and so does whoever ends the process.
+        match PROCS.with(|p| p.wait(me.pid, me.key, which, sleep)) {
+            Wait::Leaving => return Err(sys::EINTR),
             Wait::NoChild => return Err(sys::ECHILD),
-            Wait::Running if sleeper.is_none() => return Ok(0),
+            Wait::Running if !sleep => return Ok(0),
             Wait::Running => sched::park(),
             Wait::Finished(child, status) => {
-                // Copied out first, with no lock held, so that a bad address leaves the child
-                // waitable. The two steps cannot race: only the parent removes its child, and
-                // a process has one thread, this one.
-                if status_ptr != 0 {
-                    kcore::user::copy_to_user(status_ptr, &status_word(status).to_le_bytes())
-                        .map_err(|_| sys::EFAULT)?;
-                }
-                drop(PROCS.with(|p| p.remove_child(me, child)));
-                return Ok(child as i64);
+                // With no lock held. A bad address leaves the child waitable.
+                let copied = status_ptr == 0
+                    || kcore::user::copy_to_user(status_ptr, &status_word(status).to_le_bytes())
+                        .is_ok();
+                let gone = PROCS.with(|p| {
+                    if copied {
+                        p.remove_child(me.pid, child)
+                    } else {
+                        p.give_back(me.pid, child);
+                        None
+                    }
+                });
+                drop(gone);
+                wake_flagged();
+                return if copied {
+                    Ok(child as i64)
+                } else {
+                    Err(sys::EFAULT)
+                };
             }
         }
     }
@@ -1167,7 +1367,7 @@ fn user_fault(frame: &mut TrapFrame, fault: UserFault) -> ! {
         u64::from(esr.class()),
         frame.far,
     );
-    finish(Status::Killed {
+    leave(Some(Status::Killed {
         reason: match fault {
             UserFault::Exception => esr.class_name(),
             UserFault::OutOfMemory => "out of memory",
@@ -1175,33 +1375,28 @@ fn user_fault(frame: &mut TrapFrame, fault: UserFault) -> ! {
         class: esr.class(),
         elr: frame.elr,
         far: if esr.far_valid() { frame.far } else { 0 },
-    })
+    }))
 }
 
-fn before_user_return(frame: &mut TrapFrame) {
-    let kill = current_pid().is_some_and(|pid| PROCS.with(|p| p.killed(pid)));
-    if kill {
-        finish(Status::Killed {
-            reason: "killed",
-            class: 0,
-            elr: frame.elr,
-            far: 0,
-        });
+/// On every way back to EL0, with IRQs masked: a thread that must leave its process does so here.
+/// What asks it to after this look also sends an interrupt, taken as soon as EL0 is reached.
+fn before_user_return(_: &mut TrapFrame) {
+    if me().is_some_and(must_leave) {
+        leave(None);
     }
 }
 
-/// Asks process `pid` to die; it does so the next time it would return to EL0.
+/// Asks process `pid` to die; its threads do so the next time they would return to EL0.
 pub fn kill(pid: Pid) -> bool {
-    let tid = PROCS.with(|p| p.kill(pid).map(|p| p.tid));
-    match tid {
-        Some(tid) => {
-            if let Some(tid) = tid {
-                sched::unpark(tid); // a sleeping process wakes up to be killed
-            }
-            true
-        }
-        None => false,
-    }
+    let killed = Status::Killed {
+        reason: "killed",
+        class: 0,
+        elr: 0,
+        far: 0,
+    };
+    let running = PROCS.with(|p| p.end(pid, killed, None)).is_some();
+    wake_flagged();
+    running
 }
 
 pub fn status(pid: Pid) -> Option<Status> {
@@ -1212,9 +1407,14 @@ pub fn bytes_written(pid: Pid) -> u64 {
     PROCS.with(|p| p.get(pid).map_or(0, |p| p.bytes_written))
 }
 
-/// Whether `pid` sleeps in the `wait` call, for tests.
+/// Whether a thread of `pid` sleeps in the `wait` call, for tests.
 pub fn is_waiting(pid: Pid) -> bool {
-    PROCS.with(|p| p.waiter(pid).is_some())
+    PROCS.with(|p| p.is_waiting(pid))
+}
+
+/// The threads of `pid`, for tests.
+pub fn thread_count(pid: Pid) -> usize {
+    PROCS.with(|p| p.members(pid))
 }
 
 /// Waits up to `timeout_ms` for `pid` to end. A process of the kernel then stays until

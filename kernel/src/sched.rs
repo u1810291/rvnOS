@@ -62,6 +62,7 @@ pub fn init() -> Result<(), &'static str> {
     CONTEXTS.with(|c| c.insert(boot, ctx));
     NAMES.with(|n| n.insert(boot, "boot".into()));
     spawn_inner(
+        None,
         0,
         PRIO_IDLE,
         true,
@@ -111,7 +112,9 @@ enum Memory {
     Forked(Arc<kcore::mm::AddressSpace>),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_inner(
+    claimed: Option<Tid>,
     cpu: usize,
     priority: u8,
     idle: bool,
@@ -124,7 +127,7 @@ fn spawn_inner(
         let s = s.as_mut()?;
         // Create the context before the thread becomes runnable, under the scheduler lock,
         // so no CPU can pick it up half-built.
-        let tid = s.next_tid();
+        let tid = claimed.unwrap_or_else(|| s.claim_tid());
         // Refused rather than fatal when the heap cannot hold one more thread's entry.
         s.reserve(cpu, priority).ok()?;
         let ctx = match memory {
@@ -132,10 +135,7 @@ fn spawn_inner(
             Memory::User(a) => kcore::thread::create(tid, thread_main, tid, Some(a))?,
             Memory::Forked(a) => kcore::thread::create_forked(tid, thread_main, tid, a)?,
         };
-        let added = s.add(cpu, priority, idle, false).ok()?;
-        if added != tid {
-            return None;
-        }
+        s.add_claimed(tid, cpu, priority, idle).ok()?;
         START.with(|m| m.insert(tid, (f, arg)));
         NAMES.with(|n| n.insert(tid, name));
         CONTEXTS.with(|c| c.insert(tid, ctx));
@@ -167,7 +167,30 @@ pub fn spawn_with(
     aspace: Option<Arc<kcore::mm::AddressSpace>>,
 ) -> Option<Tid> {
     let memory = aspace.map_or(Memory::Kernel, Memory::User);
-    spawn_on(cpu, priority, name.into(), f, arg, memory)
+    spawn_on(None, cpu, priority, name.into(), f, arg, memory)
+}
+
+/// The ID of a user thread to be made with [`spawn_claimed`]; `None` once the scheduler holds
+/// `limit` threads. CPUs that ask at once can each go one past it.
+pub fn claim_tid(limit: usize) -> Option<Tid> {
+    SCHED.with(|s| {
+        s.as_mut()
+            .filter(|s| s.count() < limit)
+            .map(Scheduler::claim_tid)
+    })
+}
+
+/// [`spawn_with`] for a thread whose ID was claimed before.
+pub fn spawn_claimed(
+    tid: Tid,
+    cpu: usize,
+    name: Name,
+    f: fn(usize),
+    arg: usize,
+    aspace: Arc<kcore::mm::AddressSpace>,
+) -> Option<Tid> {
+    let memory = Memory::User(aspace);
+    spawn_on(Some(tid), cpu, PRIO_NORMAL, name, f, arg, memory)
 }
 
 /// [`spawn_with`] for the thread of a forked process: it starts with the FP/SIMD registers and
@@ -180,10 +203,11 @@ pub fn spawn_forked(
     arg: usize,
     aspace: Arc<kcore::mm::AddressSpace>,
 ) -> Option<Tid> {
-    spawn_on(cpu, priority, name, f, arg, Memory::Forked(aspace))
+    spawn_on(None, cpu, priority, name, f, arg, Memory::Forked(aspace))
 }
 
 fn spawn_on(
+    claimed: Option<Tid>,
     cpu: usize,
     priority: u8,
     name: Name,
@@ -194,7 +218,7 @@ fn spawn_on(
     if usize::from(priority) >= PRIORITIES - 1 || cpu >= MAX_CPUS {
         return None;
     }
-    let tid = spawn_inner(cpu, priority, false, name, f, arg, memory)?;
+    let tid = spawn_inner(claimed, cpu, priority, false, name, f, arg, memory)?;
     poke(cpu);
     preempt_now_if_needed(cpu);
     Some(tid)
@@ -389,6 +413,26 @@ pub fn unpark(tid: Tid) {
     if let Some(Ok(Some(cpu))) = SCHED.with(|s| s.as_mut().map(|s| s.wake(tid))) {
         poke(cpu);
         preempt_now_if_needed(cpu);
+    }
+}
+
+/// [`unpark`] for a thread that may be running a program on another CPU: that CPU then also
+/// takes an interrupt, so that the thread passes the check before the return to EL0 now and not
+/// at its next tick. A thread that is ready but not running was preempted by an interrupt, or
+/// is in the kernel, and passes it as it goes on.
+pub fn rouse(tid: Tid) {
+    // Looked at first: a thread that starts to run after this does so from the kernel.
+    let running = SCHED.with(|s| {
+        s.as_ref()
+            .and_then(|s| s.thread(tid))
+            .filter(|t| t.state == State::Running)
+            .map(|t| t.cpu)
+    });
+    unpark(tid);
+    if let Some(cpu) = running.filter(|&cpu| cpu != kcore::cpu::id())
+        && let Some(desc) = crate::smp::cpus().get(cpu)
+    {
+        crate::interrupts::send_sgi(IPI_RESCHED, desc.affinity);
     }
 }
 

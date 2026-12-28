@@ -567,7 +567,7 @@ fn sys_sweep(pid: u64) -> i64 {
     // argument set, the special numbers (powers of two and their predecessors, the probe
     // number that must stay refused, the top of the range) with all of them.
     let small = [0, 1, u64::MAX, dots];
-    for nr in 23..=255u64 {
+    for nr in 26..=255u64 {
         for &a0 in &small {
             for &a1 in &small {
                 for &a2 in &small {
@@ -661,6 +661,56 @@ fn sys_sweep(pid: u64) -> i64 {
         if r <= 0 || !kept || !clean {
             s.failures += 1;
             println!("[pid {pid}] sys-sweep FAIL: fork -> {r}, kept {kept}, wait {child:?}");
+        }
+    }
+
+    // thread_create. raw_call puts patterns in x3 and x4, and the one in x4 is no aligned address.
+    // A call with everything right would start a thread that runs data: every one here has
+    // something wrong. thread_exit ends its process, so a child calls it.
+    for &a0 in &args {
+        for &a1 in &args {
+            for &a2 in &args {
+                s.call(sys::THREAD_CREATE, [a0, a1, a2], |r| r == EINVAL);
+                s.call(sys::GETTID, [a0, a1, a2], |r| {
+                    r == i64::from(ulib::thread::id())
+                });
+            }
+        }
+    }
+    for &at in &args {
+        for &other in &args {
+            for (entry, stack, tid, want) in [
+                (at, other | 8, 0, EINVAL),
+                (kernel, at, other & !3, EINVAL),
+                (at, kernel, other & !3, EINVAL),
+                (dots, stack_top, at | 2, EINVAL),
+                (dots, stack_top, kernel, EFAULT),
+                (dots, stack_top, 1 << 63, EFAULT),
+                (dots, stack_top, stack_top, EFAULT),
+            ] {
+                let r = sys::thread_create(entry, stack, at, other, tid);
+                s.calls += 1;
+                // With `threads=1` nothing gets as far as the address.
+                if r != want && !(want == EFAULT && r == sys::EAGAIN) {
+                    s.failures += 1;
+                    println!(
+                        "[pid {pid}] sys-sweep FAIL: thread_create ({entry:#x}, {stack:#x}, {at:#x}, {other:#x}, {tid:#x}) -> {r}"
+                    );
+                }
+            }
+        }
+    }
+    for &a in &args {
+        let child = sys::fork();
+        if child == 0 {
+            raw_call(sys::THREAD_EXIT, a, a, a);
+            sys::exit(1); // it came back
+        }
+        s.calls += 1;
+        let end = sys::wait(child);
+        if end != Ok((child as u64, 0)) {
+            s.failures += 1;
+            println!("[pid {pid}] sys-sweep FAIL: thread_exit({a:#x}) -> {end:?}");
         }
     }
 

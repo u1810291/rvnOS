@@ -1,0 +1,513 @@
+//! Random interleavings of what the threads of several processes, the kernel and the wakers do,
+//! each step as the kernel makes it: one call of the table, then things outside its lock.
+
+use super::*;
+
+const LIMIT: usize = 5;
+const PROCESSES: usize = 12;
+
+type T = Table<(), u32, usize, ()>;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum At {
+    /// Made, and has not run yet.
+    New,
+    /// In the program: it passes the check on its next way there.
+    User,
+    /// In a system call that does not sleep, and has not looked whether to leave.
+    Kernel,
+    /// Told to sleep in `wait` for this child or any, and not asleep yet.
+    WaitSoon(Option<Pid>),
+    WaitAsleep(Option<Pid>),
+    /// Reports this child.
+    Taken(Pid),
+    ExecSoon,
+    ExecAsleep,
+    /// Has left as the last one, and has not published that.
+    Last,
+    Gone,
+}
+
+struct Thread {
+    pid: Pid,
+    key: Key,
+    at: At,
+    /// A wake-up that came while it was awake.
+    token: bool,
+}
+
+struct Process {
+    pid: Pid,
+    first_cause: Option<u32>,
+    published: Option<u32>,
+    kernels: bool,
+}
+
+struct World {
+    t: T,
+    /// The index is the thread's id.
+    threads: Vec<Thread>,
+    processes: Vec<Process>,
+    seed: u64,
+    cause: u32,
+    /// Children reported, each once.
+    reported: Vec<Pid>,
+    execs: usize,
+    given_back: usize,
+    /// No process is started any more.
+    closing: bool,
+}
+
+impl World {
+    fn random(&mut self, n: usize) -> usize {
+        self.seed ^= self.seed << 13;
+        self.seed ^= self.seed >> 7;
+        self.seed ^= self.seed << 17;
+        (self.seed % n as u64) as usize
+    }
+
+    fn process(&mut self, pid: Pid) -> &mut Process {
+        self.processes.iter_mut().find(|p| p.pid == pid).unwrap()
+    }
+
+    fn start(&mut self, parent: Option<Pid>) {
+        if self.closing || self.t.len() >= PROCESSES {
+            return;
+        }
+        let (pid, key) = self.t.insert(parent, (), ()).unwrap();
+        self.processes.push(Process {
+            pid,
+            first_cause: None,
+            published: None,
+            kernels: parent.is_none(),
+        });
+        self.new_thread(pid, key);
+    }
+
+    fn new_thread(&mut self, pid: Pid, key: Key) {
+        self.threads.push(Thread {
+            pid,
+            key,
+            at: At::New,
+            token: false,
+        });
+    }
+
+    /// `end` with a cause of its own.
+    fn end(&mut self, pid: Pid, by: Option<Key>) {
+        self.cause += 1;
+        let cause = self.cause;
+        let first = self.t.end(pid, cause, by);
+        let p = self.process(pid);
+        let expected = p.published.is_none().then_some(p.first_cause.is_none());
+        // A published process may be gone from the table, or be another thing's child.
+        assert_eq!(first, expected);
+        if first == Some(true) {
+            p.first_cause = Some(cause);
+        }
+    }
+
+    fn wake_one(&mut self) -> bool {
+        let Some(tid) = self.t.next_wake() else {
+            return false;
+        };
+        let thread = &mut self.threads[tid];
+        match thread.at {
+            At::WaitAsleep(which) => thread.at = At::WaitSoon(which),
+            At::ExecAsleep => thread.at = At::ExecSoon,
+            At::Gone | At::Last => {}
+            _ => thread.token = true,
+        }
+        // Awake now, but it has to look again before it may sleep: as `Kernel` for `wait`.
+        if let At::WaitSoon(which) = thread.at {
+            self.look(tid, which);
+        } else if thread.at == At::ExecSoon {
+            self.look_exec(tid);
+        }
+        true
+    }
+
+    fn look(&mut self, tid: usize, which: Option<Pid>) {
+        let (pid, key) = (self.threads[tid].pid, self.threads[tid].key);
+        let leaving = self.t.must_leave(pid, key);
+        let sleep = self.random(4) != 0;
+        let found = self.t.wait(pid, key, which, sleep);
+        assert_eq!(leaving, found == Wait::Leaving);
+        self.threads[tid].at = match found {
+            Wait::Finished(child, status) => {
+                assert_eq!(self.process(child).published, Some(status));
+                At::Taken(child)
+            }
+            Wait::Running if sleep => At::WaitSoon(which),
+            _ => At::Kernel,
+        };
+    }
+
+    fn look_exec(&mut self, tid: usize) {
+        let (pid, key) = (self.threads[tid].pid, self.threads[tid].key);
+        self.threads[tid].at = match self.t.poll_exec(pid, key) {
+            Exec::Wait => At::ExecSoon,
+            Exec::Ended => At::Kernel,
+            Exec::Alone => {
+                let others = self
+                    .threads
+                    .iter()
+                    .filter(|t| t.pid == pid && !matches!(t.at, At::Gone | At::Last));
+                assert_eq!(others.count(), 1, "exec went on beside others");
+                self.execs += 1;
+                At::Kernel
+            }
+        };
+    }
+
+    fn leave(&mut self, tid: usize) {
+        let (pid, key) = (self.threads[tid].pid, self.threads[tid].key);
+        self.cause += 1;
+        let otherwise = self.cause;
+        self.threads[tid].at = match self.t.leave(pid, key, otherwise) {
+            Left::Last(status) => {
+                let first = *self.process(pid).first_cause.get_or_insert(otherwise);
+                assert_eq!(status, first, "not the first cause");
+                At::Last
+            }
+            _ => At::Gone,
+        };
+    }
+
+    /// One step of a thread that is awake.
+    fn step(&mut self, tid: usize) {
+        let (pid, key, at) = {
+            let t = &self.threads[tid];
+            (t.pid, t.key, t.at)
+        };
+        match at {
+            At::New => {
+                assert_eq!(self.t.begin(key, tid), Some((pid, ())));
+                self.threads[tid].at = At::Kernel;
+            }
+            // The way back to the program.
+            At::Kernel => {
+                if self.t.must_leave(pid, key) {
+                    self.leave(tid);
+                } else {
+                    self.threads[tid].at = At::User;
+                }
+            }
+            At::User => self.call(tid),
+            At::WaitSoon(which) => {
+                if core::mem::take(&mut self.threads[tid].token) {
+                    self.look(tid, which);
+                } else {
+                    self.threads[tid].at = At::WaitAsleep(which);
+                }
+            }
+            At::ExecSoon => {
+                if core::mem::take(&mut self.threads[tid].token) {
+                    self.look_exec(tid);
+                } else {
+                    self.threads[tid].at = At::ExecAsleep;
+                }
+            }
+            At::Taken(child) => {
+                if self.random(4) == 0 {
+                    self.t.give_back(pid, child);
+                    self.given_back += 1;
+                } else {
+                    assert!(self.t.remove_child(pid, child).is_some());
+                    assert!(!self.reported.contains(&child), "reported twice");
+                    self.reported.push(child);
+                }
+                self.threads[tid].at = At::Kernel;
+            }
+            At::Last => {
+                assert!(self.t.finish(pid));
+                assert!(!self.t.finish(pid), "published twice");
+                let p = self.process(pid);
+                assert!(p.published.is_none());
+                p.published = p.first_cause;
+                while self.t.collect().is_some() {}
+                self.threads[tid].at = At::Gone;
+            }
+            At::WaitAsleep(_) | At::ExecAsleep | At::Gone => {}
+        }
+    }
+
+    /// A program makes a system call.
+    fn call(&mut self, tid: usize) {
+        let (pid, key) = (self.threads[tid].pid, self.threads[tid].key);
+        self.threads[tid].at = At::Kernel;
+        match self.random(16) {
+            0..=3 => {
+                let others = self.t.members(pid);
+                match self.t.add(pid, (), 4, LIMIT) {
+                    Ok(key) if self.random(8) == 0 => {
+                        assert!(self.t.cancel(pid, key).is_some());
+                    }
+                    Ok(key) => self.new_thread(pid, key),
+                    Err((AddError::Limit, ())) => assert_eq!(others, LIMIT),
+                    Err((why, ())) => {
+                        assert_eq!(why, AddError::Leaving);
+                        assert!(self.t.must_leave(pid, key));
+                    }
+                }
+            }
+            4..=6 => self.start(Some(pid)),
+            7..=11 => {
+                let children: Vec<Pid> = self
+                    .t
+                    .entries
+                    .iter()
+                    .filter(|e| e.parent == Parent::Process(pid))
+                    .map(|e| e.pid)
+                    .collect();
+                let which = (!children.is_empty() && self.random(2) == 0)
+                    .then(|| children[self.random(children.len())]);
+                self.look(tid, which);
+            }
+            12 => {
+                if self.t.begin_exec(pid, key) {
+                    self.look_exec(tid);
+                }
+            }
+            13 | 14 => self.leave(tid),
+            _ => {
+                self.end(pid, Some(key));
+                self.leave(tid);
+            }
+        }
+    }
+
+    fn reap(&mut self) {
+        for p in self.processes.iter().filter(|p| p.kernels) {
+            if let Some((_, status)) = self.t.reap(p.pid) {
+                assert_eq!(p.published, Some(status));
+            }
+        }
+    }
+
+    /// With all flags drained and nobody about to do anything, whoever sleeps has a reason to.
+    fn check_sleepers(&mut self) {
+        while self.wake_one() {}
+        for (tid, thread) in self.threads.iter().enumerate() {
+            let which = match thread.at {
+                At::WaitAsleep(which) => which,
+                At::ExecAsleep => {
+                    assert!(!thread.token);
+                    assert!(
+                        !self.t.must_leave(thread.pid, thread.key),
+                        "{tid} sleeps on"
+                    );
+                    assert!(self.t.members(thread.pid) > 1, "{tid} waits for nobody");
+                    continue;
+                }
+                _ => continue,
+            };
+            assert!(
+                !self.t.must_leave(thread.pid, thread.key),
+                "{tid} sleeps on"
+            );
+            let mut mine = self.t.entries.iter().filter(|e| {
+                e.parent == Parent::Process(thread.pid) && which.is_none_or(|w| w == e.pid)
+            });
+            assert!(mine.clone().next().is_some(), "{tid} has no child");
+            assert!(
+                mine.all(|e| e.taken || e.state == State::Running),
+                "{tid} was not told of a finished child"
+            );
+        }
+    }
+}
+
+fn run(seed: u64) -> (usize, usize, usize) {
+    let mut w = World {
+        t: T::new(),
+        threads: Vec::new(),
+        processes: Vec::new(),
+        seed,
+        cause: 0,
+        reported: Vec::new(),
+        execs: 0,
+        given_back: 0,
+        closing: false,
+    };
+    for step in 0..3000 {
+        match w.random(64) {
+            0 | 1 => w.start(None),
+            2 => {
+                let pids: Vec<Pid> = w.t.iter().map(|(pid, _, _)| pid).collect();
+                if !pids.is_empty() {
+                    let pid = pids[w.random(pids.len())];
+                    w.end(pid, None); // a kill
+                }
+            }
+            3 => w.reap(),
+            4..=15 => {
+                w.wake_one();
+            }
+            _ => {
+                let live: Vec<usize> = (0..w.threads.len())
+                    .filter(|&i| w.threads[i].at != At::Gone)
+                    .collect();
+                if !live.is_empty() {
+                    let tid = live[w.random(live.len())];
+                    w.step(tid);
+                }
+            }
+        }
+        if step % 16 == 0 {
+            w.check_sleepers();
+        }
+    }
+    // Everything is killed: all must go, by the wake-ups alone.
+    w.closing = true;
+    let pids: Vec<Pid> = w.processes.iter().map(|p| p.pid).collect();
+    for pid in pids {
+        if w.t.status(pid) == Some(None) {
+            w.end(pid, None);
+        }
+    }
+    for _ in 0..50 {
+        while w.wake_one() {}
+        for tid in 0..w.threads.len() {
+            w.step(tid);
+        }
+    }
+    w.reap();
+    assert!(w.threads.iter().all(|t| t.at == At::Gone), "a thread stays");
+    assert!(w.t.is_empty(), "an entry stays");
+    for p in &w.processes {
+        assert!(p.published.is_some() && p.published == p.first_cause);
+    }
+    (w.reported.len(), w.execs, w.given_back)
+}
+
+#[test]
+fn random_interleavings_end_every_process_once() {
+    let mut seen = (0, 0, 0);
+    for seed in 1..80u64 {
+        let (reported, execs, given_back) = run(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        seen.0 += reported;
+        seen.1 += execs;
+        seen.2 += given_back;
+    }
+    assert!(seen.0 > 500 && seen.1 > 500 && seen.2 > 100, "{seen:?}");
+}
+
+/// A process with `n` threads that run; their ids are 0, 1, ...
+fn process(n: usize) -> (T, Pid, Vec<Key>) {
+    let mut t = T::new();
+    let (pid, first) = t.insert(None, (), ()).unwrap();
+    let mut keys = vec![first];
+    for i in 1..n {
+        keys.push(t.add(pid, (), 4 * i as u64, 64).unwrap());
+    }
+    for (i, &key) in keys.iter().enumerate() {
+        assert_eq!(t.begin(key, i), Some((pid, ())));
+    }
+    (t, pid, keys)
+}
+
+fn woken(t: &mut T) -> Vec<usize> {
+    core::iter::from_fn(|| t.next_wake()).collect()
+}
+
+#[test]
+fn the_first_cause_wins_and_the_last_thread_gets_it() {
+    let (mut t, pid, keys) = process(3);
+    assert_eq!(t.end(pid, 7, Some(keys[1])), Some(true));
+    assert_eq!(woken(&mut t), [0, 2]);
+    assert_eq!(t.end(pid, 8, Some(keys[0])), Some(false));
+    assert_eq!(t.add(pid, (), 0, 64), Err((AddError::Leaving, ())));
+    assert!(!t.begin_exec(pid, keys[2]));
+    assert_eq!(t.leave(pid, keys[1], 0), Left::Others);
+    assert_eq!(t.leave(pid, keys[0], 0), Left::Others);
+    assert!(!t.finish(pid));
+    assert_eq!(t.leave(pid, keys[2], 0), Left::Last(7));
+    // Too late: the last one has the status already.
+    assert_eq!(t.end(pid, 9, None), Some(false));
+    assert!(t.finish(pid));
+    assert_eq!(t.reap(pid), Some(((), 7)));
+}
+
+#[test]
+fn the_end_of_the_last_thread_is_an_end_without_a_cause() {
+    let (mut t, pid, keys) = process(2);
+    assert_eq!(t.tid_address(pid, keys[1]), 4);
+    assert_eq!(t.leave(pid, keys[0], 5), Left::Others);
+    assert!(!t.must_leave(pid, keys[1]));
+    assert_eq!(t.leave(pid, keys[1], 5), Left::Last(5));
+    assert!(t.finish(pid));
+}
+
+#[test]
+fn exec_waits_for_the_others_and_a_second_one_loses() {
+    let (mut t, pid, keys) = process(3);
+    assert!(t.begin_exec(pid, keys[1]));
+    assert!(!t.begin_exec(pid, keys[2]));
+    assert_eq!(woken(&mut t), [0, 2]);
+    assert_eq!(t.add(pid, (), 0, 64), Err((AddError::Leaving, ())));
+    assert!(t.must_leave(pid, keys[0]) && !t.must_leave(pid, keys[1]));
+    assert_eq!(t.poll_exec(pid, keys[1]), Exec::Wait);
+    assert_eq!(t.leave(pid, keys[0], 0), Left::Others);
+    assert_eq!(t.leave(pid, keys[2], 0), Left::Exec);
+    assert_eq!(woken(&mut t), [1]);
+    assert_eq!(t.poll_exec(pid, keys[1]), Exec::Alone);
+    assert_eq!(t.tid_address(pid, keys[1]), 0, "forgotten");
+    // It goes on as an ordinary process.
+    assert!(t.add(pid, (), 0, 64).is_ok());
+}
+
+#[test]
+fn a_kill_beats_an_exec_that_waits() {
+    let (mut t, pid, keys) = process(2);
+    assert!(t.begin_exec(pid, keys[0]));
+    t.end(pid, 9, None);
+    assert_eq!(woken(&mut t), [0, 1]);
+    assert_eq!(t.poll_exec(pid, keys[0]), Exec::Ended);
+    assert_eq!(t.leave(pid, keys[0], 0), Left::Others);
+    assert_eq!(t.leave(pid, keys[1], 0), Left::Last(9));
+}
+
+#[test]
+fn a_thread_that_has_not_run_looks_for_itself() {
+    let (mut t, pid, _) = process(1);
+    let key = t.add(pid, (), 0, 64).unwrap();
+    t.end(pid, 9, None);
+    assert_eq!(woken(&mut t), [0]);
+    assert_eq!(t.begin(key, 1), Some((pid, ())));
+    assert!(t.must_leave(pid, key));
+    assert!(t.begin(key, 1).is_none(), "begun already");
+}
+
+#[test]
+fn a_taken_child_is_found_by_one_and_both_outcomes_wake_the_others() {
+    let (mut t, pid, keys) = process(3);
+    let (child, only) = t.insert(Some(pid), (), ()).unwrap();
+    for &key in &keys {
+        assert_eq!(t.wait(pid, key, None, true), Wait::Running);
+    }
+    assert_eq!(t.leave(child, only, 3), Left::Last(3));
+    assert!(t.finish(child));
+    assert_eq!(woken(&mut t), [0, 1, 2]);
+    assert!(!t.is_waiting(pid));
+    assert_eq!(t.wait(pid, keys[0], None, true), Wait::Finished(child, 3));
+    assert_eq!(t.wait(pid, keys[1], Some(child), true), Wait::Running);
+    assert_eq!(t.wait(pid, keys[2], None, false), Wait::Running);
+    t.give_back(pid, child);
+    assert_eq!(woken(&mut t), [1], "only who sleeps");
+    assert_eq!(t.wait(pid, keys[1], None, true), Wait::Finished(child, 3));
+    assert_eq!(t.wait(pid, keys[0], None, true), Wait::Running);
+    assert_eq!(t.remove_child(pid, child), Some(()));
+    assert_eq!(woken(&mut t), [0]);
+    assert_eq!(t.wait(pid, keys[0], None, true), Wait::NoChild);
+}
+
+#[test]
+fn the_limit_counts_members_until_they_leave() {
+    let (mut t, pid, keys) = process(4);
+    assert_eq!(t.add(pid, (), 0, 4), Err((AddError::Limit, ())));
+    assert_eq!(t.leave(pid, keys[3], 0), Left::Others);
+    let key = t.add(pid, (), 0, 4).unwrap();
+    assert!(t.cancel(pid, key).is_some());
+    assert_eq!(t.members(pid), 3);
+}

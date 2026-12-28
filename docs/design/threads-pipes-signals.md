@@ -1,6 +1,6 @@
 # Threads, futexes, pipes and signals (P3)
 
-Status: approved on 2026-12-27 with the recommendations below; P3.0 implemented. Plan step P3 in
+Status: approved on 2026-12-27 with the recommendations below; P3.0 to P3.2 implemented. Plan step P3 in
 [`driver-and-linux-parity-plan.md`](../plans/driver-and-linux-parity-plan.md). Builds on
 [`processes-from-disk.md`](processes-from-disk.md).
 
@@ -98,17 +98,71 @@ Done (`crates/kcore/src/mm.rs`, `crates/mm/src/window.rs`, `kernel/src/process.r
 
 ## P3.2: threads
 
-- `thread_create(entry, stack, arg, tls, tid_address)` gives the thread's id. The caller provides the stack.
-  FP registers start at zero, `TPIDR_EL0` = `tls`.
-- `thread_exit()` ends only the caller. The kernel then writes 0 to `tid_address` and wakes a futex there,
+System calls:
+
+- 23 `thread_create(entry, stack, arg, tls, tid_address)` gives the thread's id. The caller provides the stack.
+  x0 = `arg`, `TPIDR_EL0` = `tls`, all other registers zero. The id is also written to `tid_address` (0: not wanted)
+  before the thread can run.
+- 24 `thread_exit()` ends only the caller. The kernel writes 0 to `tid_address`; P3.3 adds the futex wake there,
   which is how `join` works (as on Linux).
-- A process ends when a thread calls `exit`, faults or is killed, or when its last thread ends. The first cause
-  sets the status. The other threads are woken from sleep, or interrupted on their CPU, and leave at their next return
-  to EL0. The last one to leave does the work of `finish`, and only then does the parent see the status.
-- `fork` copies only the calling thread, as POSIX says. A lock held by another thread stays locked in the child.
-- Limits: 64 threads per process, 512 in the system (every timer tick walks the thread table).
-- Boot argument `threads=N`: the most threads of one process, 1 to 64. `threads=1` turns multithreading off, to
-  tell whether a fault comes from it.
+- 25 `gettid()`.
+
+How a process ends:
+
+- `exit`, a fault or a kill ends the whole process; so does the end of its last thread (status 0). The **first cause**
+  sets the status, later ones change nothing.
+- The other threads are woken from sleep, or interrupted on their CPU, and leave at their next return to EL0.
+  A thread looks at the flag under the table's lock before it sleeps, so none sleeps through it.
+- Each thread that leaves first drops the address space, then takes itself off the list of members. The one that
+  finds the list empty does the rest: files, status, waking the parent. So the memory and the display are free
+  when the parent learns of the end, and it learns once.
+
+`exec` loads the new program with the others still running. Then it asks them to leave, waits until it is alone, and
+switches. A second `exec` at the same time loses and its thread leaves. A kill that comes while it waits wins.
+
+`fork` copies only the calling thread, as POSIX says. A lock held by another thread stays locked in the child.
+
+`wait` by several threads: a child that is found finished is marked as taken in the same step, and removed after the
+status is copied out, or given back if that fails. Both wake the process's other waiting threads, which look again.
+There is no list of waiters: each member has a flag, so registering cannot fail.
+
+The members, first cause, `exec` and the taken mark are pure code in `crates/proctable`, tested on the host.
+
+Limits: 64 threads per process, 512 in the system (every timer tick walks the thread table), and the heap
+reserve. `EAGAIN` beyond. Boot argument `threads=N`: the most threads of one process, 1 to 64. `threads=1`
+turns multithreading off, to tell whether a fault comes from it.
+
+Threads stay on the CPU they start on; the CPUs take turns.
+
+Done (`crates/proctable/src/members.rs`, `kernel/src/process.rs`, `ulib::thread`; tests in
+`crates/proctable/src/interleaving_tests.rs`, `kernel/src/fstest/thread.rs`, `user/progs/src/bin/threader.rs`).
+What differs or was found:
+
+- **Finding its place.** A thread can run before its creator knows its id, so it gets a key that names its place
+  in the list of members. First threads and forked ones take the same path.
+- **The id first.** The scheduler gives out an id before the thread exists, so that it can be written to
+  `tid_address` before anything runs. A thread that cannot be made leaves 0 there.
+- **The word is cleared before the place is free.** A program at the limit that sees 0 in `tid_address` can get
+  `EAGAIN` once more for a moment.
+- **`thread_create`** gives `EINVAL` for an entry or a stack outside user space, a stack not 16-byte aligned or a
+  `tid_address` not 4-byte aligned, `EFAULT` if the id cannot be written, `ENOMEM` for the heap reserve, and
+  `EINTR`, never seen by the program, if the process is ending.
+- **The 512** may be passed by one thread per CPU that asks at the same moment, and by first threads of
+  processes, which it does not refuse.
+- **Leaving with interrupts on.** A thread closes files and frees memory with interrupts enabled on all ways out, also
+  from the hook after an interrupt: by then the interrupt controller has been told that all of them are over.
+- **A killed process** reports ELR 0: `kill` ends the process, not one of its threads.
+- **`SleepLock` is fair now**: threads get it in the order they came. Before, a thread that read a file in a loop
+  could keep another from the disk for as long as it went on. With one CPU that was seen: an `open` did not finish in 8 s.
+  Its queue can be refused memory; then the thread looks again every millisecond.
+- **`exec` beside busy threads is slow on few CPUs.** Loading sleeps for each disk read and then waits for its
+  turn, 20 ms for each thread that is ready on the CPU.
+- **`write`** goes out in pieces of 256 bytes, so lines of two threads can mix.
+- **Deliberate mistakes** and the rows that failed: `exec` does not wait for the others: `thread-exec-*`,
+  `thread-kill`, `thread-churn`, `thread-framebuffer`. The first thread to leave publishes the status:
+  `thread-exit-*`, `thread-end-*` and those before. `wait` sleeps without asking whether to leave:
+  `thread-end-*`, `thread-exec-*`. Nobody is woken: `thread-causes`, `thread-wait`. A found child is not marked as
+  taken: `thread-wait`, `thread-churn`. Host tests catch the second, third and fifth too.
 
 ## P3.3: futexes
 

@@ -283,6 +283,9 @@ routines use `LDTR`/`STTR`, which PAN does not affect.
     stay, and it returns only on failure;
   - `wait(pid, status, flags)`: takes the status of a finished child and removes it
     ([`processes-from-disk.md`](processes-from-disk.md); the table is `crates/proctable`);
+  - `thread_create(entry, stack, arg, tls, tid_address)`, `thread_exit` and `gettid`: up to 64
+    threads in a process, or `threads=N` on the command line
+    ([`threads-pipes-signals.md`](threads-pipes-signals.md)). `exit`, a fault or a kill ends all;
   - `map(len)` and `unmap(addr, len)`: zeroed pages at an address the kernel chooses;
   - `read_input`: blocking, evdev-style events stamped in µs since kernel entry;
   - `display_info`;

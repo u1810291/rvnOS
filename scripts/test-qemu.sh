@@ -169,11 +169,14 @@ fs_rows() { # reads $log
     exec-threads-of-others fork-basic fork-isolation fork-kernel-writes fork-files fork-exec-wait \
     fork-churn fork-oom fork-storm fork-tlb fork-cross-page kill-at-start \
     spawn-heap spawn-large map-basic map-errors map-partial map-fork map-exec map-faults \
-    map-churn map-oom map-freed-at-wait fs-unbind; do
+    map-churn map-oom map-freed-at-wait thread-basic thread-memory thread-tid thread-causes \
+    thread-wait thread-limits thread-errors thread-fork thread-exit-first thread-exit-last \
+    thread-end-exit thread-end-fault thread-end-kill thread-exec-main thread-exec-other \
+    thread-exec-race thread-end-left thread-kill thread-churn thread-system-limit fs-unbind; do
     grep -q "TEST $test: PASS" "$log" || return 1
   done
   # Without a display these say they were skipped.
-  for test in exec-framebuffer fork-framebuffer map-framebuffer; do
+  for test in exec-framebuffer fork-framebuffer map-framebuffer thread-framebuffer; do
     if [[ $args == *--devices* ]]; then
       grep -q "TEST $test: PASS" "$log" || return 1
     else
@@ -198,9 +201,21 @@ if [[ $root_image == 1 ]]; then
     log="$OUT/fs-$name.log"; status=0
     cp "$fs_image" "$OUT/ext2.img"
     # shellcheck disable=SC2086
-    scripts/qemu.sh --smp 4 $args --disk "$OUT/ext2.img" --append "root=0 fstest poweroff" --timeout 120 </dev/null >"$log" 2>&1 || status=$?
+    scripts/qemu.sh --smp 4 $args --disk "$OUT/ext2.img" --append "root=0 fstest poweroff" --timeout 240 </dev/null >"$log" 2>&1 || status=$?
     check "files and programs from disk ($name)" \
       '[[ $status -eq 0 ]] && grep -q "boot: root filesystem ext2 on disk 0" "$log" && grep -q "FSTEST: PASS" "$log" && ! grep -q "KERNEL PANIC" "$log" && fs_rows && cmp -s "$fs_image" "$OUT/ext2.img"'
+  done
+
+  # One CPU, where the threads of a program take turns, and a kernel that gives no program a
+  # second thread.
+  args="--devices"
+  for config in "one CPU,1,root=0 fstest poweroff" "threads=1,4,root=0 fstest threads=1 poweroff"; do
+    IFS=, read -r name cpus append <<<"$config"
+    log="$OUT/fs-${name// /-}.log"; status=0
+    cp "$fs_image" "$OUT/ext2.img"
+    scripts/qemu.sh --smp "$cpus" --devices --disk "$OUT/ext2.img" --append "$append" --timeout 400 </dev/null >"$log" 2>&1 || status=$?
+    check "files and programs from disk ($name)" \
+      '[[ $status -eq 0 ]] && grep -q "FSTEST: PASS" "$log" && ! grep -q "KERNEL PANIC" "$log" && if [[ $cpus == 1 ]]; then fs_rows; else grep -q "TEST thread-off: PASS" "$log" && grep -q "threads    : at most 1 per process" "$log"; fi'
   done
 
   # A normal boot: init comes from the disk. The timeout ends it (status 142).

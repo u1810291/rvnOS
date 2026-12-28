@@ -2,7 +2,7 @@
 //! memory (the framebuffer, `fb`, and the pages of `map`, `mem`) and the reading of argv
 //! (`args`).
 //!
-//! Syscall ABI (kernel/src/syscall.rs): `svc #0`, number in x8, arguments in x0..x3, result
+//! Syscall ABI (kernel/src/syscall.rs): `svc #0`, number in x8, arguments in x0..x4, result
 //! in x0 (negative = error, Linux-style errno values). All other registers are preserved.
 
 #![no_std]
@@ -34,6 +34,9 @@ pub mod sys {
     pub const FORK: u64 = 20;
     pub const MAP: u64 = 21;
     pub const UNMAP: u64 = 22;
+    pub const THREAD_CREATE: u64 = 23;
+    pub const THREAD_EXIT: u64 = 24;
+    pub const GETTID: u64 = 25;
     pub const PAN_PROBE: u64 = 0x100;
 
     pub const ENOENT: i64 = -2;
@@ -79,11 +82,16 @@ pub mod sys {
 
     #[inline(always)]
     pub fn syscall4(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64 {
+        syscall5(nr, a0, a1, a2, a3, 0)
+    }
+
+    #[inline(always)]
+    pub fn syscall5(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i64 {
         let ret: u64;
         // SAFETY: the kernel validates every argument; only x0 is written back.
         unsafe {
             core::arch::asm!("svc #0", inlateout("x0") a0 => ret, in("x1") a1, in("x2") a2,
-                in("x3") a3, in("x8") nr, options(nostack))
+                in("x3") a3, in("x4") a4, in("x8") nr, options(nostack))
         };
         ret as i64
     }
@@ -284,6 +292,14 @@ pub mod sys {
         syscall(UNMAP, addr, len, 0)
     }
 
+    /// Starts a thread at `entry` with stack pointer `stack`, `arg` in x0 and `tls` in
+    /// TPIDR_EL0. Its id, or a negative error (`EAGAIN`: too many threads). The kernel writes
+    /// the id to the u32 at `tid_address` before the thread runs, and 0 when it ends (0: not
+    /// wanted). See [`crate::thread`].
+    pub fn thread_create(entry: u64, stack: u64, arg: u64, tls: u64, tid_address: u64) -> i64 {
+        syscall5(THREAD_CREATE, entry, stack, arg, tls, tid_address)
+    }
+
     /// `wait`: any child.
     pub const ANY: i64 = -1;
 
@@ -416,6 +432,34 @@ macro_rules! println {
         use core::fmt::Write as _;
         let _ = writeln!($crate::Console, $($arg)*);
     }};
+}
+
+/// Threads of this process. They share its memory: data they pass to each other goes through
+/// statics with atomics, or through a [`mem::Mapping`].
+pub mod thread {
+    use super::mem::Mapping;
+    use super::sys;
+
+    /// Runs `entry(arg)` in a new thread on `stack`, which must stay mapped, and unused by
+    /// others, until the thread has ended. The thread's id, or the errno.
+    pub fn spawn(entry: extern "C" fn(u64) -> !, stack: &Mapping, arg: u64) -> Result<u32, i64> {
+        let top = stack.address() + stack.bytes();
+        let r = sys::thread_create(entry as usize as u64, top, arg, 0, 0);
+        if r < 0 { Err(r) } else { Ok(r as u32) }
+    }
+
+    /// Ends the calling thread, and the process, with exit code 0, if it is the last one.
+    pub fn exit() -> ! {
+        sys::syscall(sys::THREAD_EXIT, 0, 0, 0);
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+
+    /// The calling thread's id.
+    pub fn id() -> u32 {
+        sys::syscall(sys::GETTID, 0, 0, 0) as u32
+    }
 }
 
 /// Memory from `map`.

@@ -79,7 +79,7 @@ fn run_forker(cpu: usize, args: &[&[u8]]) -> Result<(), String> {
 
 /// Runs `warm_up`, then `measured`, which must lose no heap bytes, frames, ASIDs or process
 /// entries. Returns what the measured run took, in milliseconds.
-fn lossless(
+pub(super) fn lossless(
     warm_up: impl FnOnce() -> Result<(), String>,
     measured: impl FnOnce() -> Result<(), String>,
 ) -> Result<u64, String> {
@@ -287,7 +287,7 @@ fn cross_page(r: &mut Results, cpu: usize) {
 /// Kills of processes that have only just been made.
 const KILLS: usize = 200;
 
-fn killed(status: Option<Status>) -> bool {
+pub(super) fn killed(status: Option<Status>) -> bool {
     matches!(
         status,
         Some(Status::Killed {

@@ -330,6 +330,15 @@ pub fn reset_user_registers() {
     })
 }
 
+/// Gives the running user thread `value` in TPIDR_EL0, as it starts. EL0 can write any value
+/// there and the kernel does not use it.
+pub fn set_user_tls(value: u64) {
+    // One instruction, before or after which a switch saves and restores the register.
+    if current().is_some_and(|t| t.fp.is_some()) {
+        write_sysreg!("tpidr_el0", value);
+    }
+}
+
 /// Runs on the thread that was just switched in: releases the previous thread.
 fn finish_switch() {
     let cpu = crate::cpu::id();

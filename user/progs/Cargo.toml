@@ -77,5 +77,11 @@ path = "src/bin/mapper.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "threader"
+path = "src/bin/threader.rs"
+test = false
+bench = false
+
 [dependencies]
 ulib = { path = "../ulib" }
