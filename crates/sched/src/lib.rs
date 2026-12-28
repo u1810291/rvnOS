@@ -38,7 +38,7 @@ pub enum State {
     Exited,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Thread {
     pub cpu: usize,
     pub priority: u8,
@@ -62,16 +62,26 @@ pub enum Error {
     NoMemory,
 }
 
+#[cfg_attr(test, derive(Debug, Clone, PartialEq))]
 struct Cpu {
     queues: [VecDeque<Tid>; PRIORITIES],
     current: Option<Tid>,
     idle: Option<Tid>,
 }
 
-pub struct Scheduler {
+#[cfg_attr(test, derive(Debug, Clone, PartialEq))]
+struct Entry<C> {
+    tid: Tid,
+    thread: Thread,
+    context: Option<C>,
+}
+
+/// `C` is what the kernel switches to: kept beside its thread, so that one search finds both.
+#[cfg_attr(test, derive(Debug, Clone, PartialEq))]
+pub struct Scheduler<C = ()> {
     /// Sorted by ID. IDs only grow, so a new thread goes to the end, or near it if its ID was
     /// claimed before.
-    threads: Vec<(Tid, Thread)>,
+    threads: Vec<Entry<C>>,
     /// The ID of the next thread.
     next: Tid,
     cpus: Vec<Cpu>,
@@ -97,9 +107,11 @@ pub fn timer_target(idle: bool, tick_deadline: u64, next_wake: Option<u64>) -> O
 pub struct Switch {
     pub prev: Option<Tid>,
     pub next: Tid,
+    /// `next` is the CPU's idle thread.
+    pub idle: bool,
 }
 
-impl Scheduler {
+impl<C> Scheduler<C> {
     pub fn new(cpus: usize, slice_ticks: u32) -> Self {
         Self {
             threads: Vec::new(),
@@ -116,15 +128,15 @@ impl Scheduler {
     }
 
     pub fn thread(&self, tid: Tid) -> Option<&Thread> {
-        self.threads.get(self.index(tid)?).map(|(_, t)| t)
+        self.threads.get(self.index(tid)?).map(|e| &e.thread)
     }
 
     fn index(&self, tid: Tid) -> Option<usize> {
-        self.threads.binary_search_by_key(&tid, |&(id, _)| id).ok()
+        self.threads.binary_search_by_key(&tid, |e| e.tid).ok()
     }
 
     pub fn threads(&self) -> impl Iterator<Item = (Tid, &Thread)> {
-        self.threads.iter().map(|(tid, t)| (*tid, t))
+        self.threads.iter().map(|e| (e.tid, &e.thread))
     }
 
     /// The ID the next [`Self::add`] will return (IDs are never reused).
@@ -154,8 +166,20 @@ impl Scheduler {
 
     fn get(&mut self, tid: Tid) -> Result<&mut Thread, Error> {
         let at = self.index(tid).ok_or(Error::BadTid)?;
-        let (_, t) = self.threads.get_mut(at).ok_or(Error::BadTid)?;
-        Ok(t)
+        let entry = self.threads.get_mut(at).ok_or(Error::BadTid)?;
+        Ok(&mut entry.thread)
+    }
+
+    /// Gives a thread its context, which [`Self::reap`] returns.
+    pub fn attach(&mut self, tid: Tid, context: C) -> Result<(), Error> {
+        let at = self.index(tid).ok_or(Error::BadTid)?;
+        let entry = self.threads.get_mut(at).ok_or(Error::BadTid)?;
+        entry.context = Some(context);
+        Ok(())
+    }
+
+    pub fn context(&self, tid: Tid) -> Option<&C> {
+        self.threads.get(self.index(tid)?)?.context.as_ref()
     }
 
     /// Makes room for one more thread on `cpu` at `priority`, so that the following
@@ -245,8 +269,13 @@ impl Scheduler {
             runtime: 0,
             switches: u64::from(running),
         };
-        let at = self.threads.partition_point(|&(id, _)| id < tid);
-        self.threads.insert(at, (tid, thread));
+        let at = self.threads.partition_point(|e| e.tid < tid);
+        let entry = Entry {
+            tid,
+            thread,
+            context: None,
+        };
+        self.threads.insert(at, entry);
         Ok(())
     }
 
@@ -263,7 +292,7 @@ impl Scheduler {
     fn wake_sleepers(&mut self, cpu: usize, now: u64) {
         // By index and without a list: this runs in the timer interrupt.
         for at in 0..self.threads.len() {
-            let Some((tid, t)) = self.threads.get(at) else {
+            let Some(Entry { tid, thread: t, .. }) = self.threads.get(at) else {
                 return;
             };
             let due = matches!(t.state, State::Sleeping { until } if until <= now);
@@ -329,54 +358,67 @@ impl Scheduler {
     /// Picks the next thread for `cpu`. A current thread that is still `Running` goes to the
     /// back of its queue. Returns `None` if the current thread should simply continue.
     pub fn schedule(&mut self, cpu: usize) -> Option<Switch> {
+        self.schedule_context(cpu).map(|(switch, _)| switch)
+    }
+
+    /// [`Self::schedule`], with the context of the next thread.
+    pub fn schedule_context(&mut self, cpu: usize) -> Option<(Switch, Option<&C>)> {
+        let slice = self.slice;
+        let best = self.best_queued(cpu);
+        // Every switch comes through here: each of the two threads is looked up once. No position
+        // changes meanwhile.
         let prev = self.current(cpu);
-        let prev_running = prev
-            .and_then(|p| self.thread(p))
-            .is_some_and(|t| t.state == State::Running);
-        let next = match self.best_queued(cpu) {
-            Some((p, tid)) => {
-                // Keep running a current thread of strictly higher priority.
-                if let Some(cur) = prev.and_then(|p| self.thread(p))
-                    && prev_running
-                    && !cur.idle
-                    && usize::from(cur.priority) < p
-                {
-                    return None;
-                }
-                self.cpus[cpu].queues[p].pop_front();
-                tid
+        let prev_at = prev.and_then(|p| self.index(p));
+        let running = prev_at
+            .and_then(|at| self.threads.get(at))
+            .map(|e| &e.thread)
+            .filter(|t| t.state == State::Running);
+        let next = match (best, running) {
+            // Keep running a current thread of strictly higher priority.
+            (Some((p, _)), Some(cur)) if !cur.idle && usize::from(cur.priority) < p => {
+                return None;
             }
-            None if prev_running => return None,
-            None => self.cpus.get(cpu)?.idle?,
+            (Some((_, tid)), _) => tid,
+            (None, Some(_)) => return None,
+            (None, None) => self.cpus.get(cpu)?.idle?,
         };
-        if let Some(p) = prev
-            && prev_running
-            && p != next
-        {
-            let slice = self.slice;
-            let t = self.get(p).ok()?;
-            t.state = State::Runnable;
-            t.slice_left = slice;
-            if !t.idle {
-                let prio = usize::from(t.priority);
-                self.cpus[cpu].queues[prio].push_back(p);
-            }
+        let prev_running = running.is_some();
+        let next_at = if prev == Some(next) {
+            prev_at?
+        } else {
+            self.index(next)?
+        };
+        let c = self.cpus.get_mut(cpu)?;
+        if let Some((p, _)) = best {
+            c.queues[p].pop_front();
         }
         if prev == Some(next) {
             // The current thread was woken between blocking and switching away (it sat in
             // its own queue): it simply keeps running. Without this it would stay marked
             // Runnable while current and be dropped from every queue at its next switch.
-            let t = self.get(next).ok()?;
-            t.state = State::Running;
+            self.threads.get_mut(next_at)?.thread.state = State::Running;
             return None;
         }
-        let slice = self.slice;
-        let t = self.get(next).ok()?;
+        if prev_running && let Some(e) = prev_at.and_then(|at| self.threads.get_mut(at)) {
+            let t = &mut e.thread;
+            t.state = State::Runnable;
+            t.slice_left = slice;
+            if !t.idle {
+                c.queues[usize::from(t.priority)].push_back(e.tid);
+            }
+        }
+        c.current = Some(next);
+        let entry = self.threads.get_mut(next_at)?;
+        let t = &mut entry.thread;
         t.state = State::Running;
         t.slice_left = slice;
         t.switches += 1;
-        self.cpus[cpu].current = Some(next);
-        Some(Switch { prev, next })
+        let switch = Switch {
+            prev,
+            next,
+            idle: t.idle,
+        };
+        Some((switch, entry.context.as_ref()))
     }
 
     /// Blocks the current thread of `cpu`, unless a wake-up is already pending (then it
@@ -450,16 +492,14 @@ impl Scheduler {
         Ok(cur)
     }
 
-    /// Removes an exited thread that is no longer current anywhere.
-    pub fn reap(&mut self, tid: Tid) -> bool {
+    /// Removes an exited thread that is no longer current anywhere, and returns its context, if
+    /// it was given one, for the caller to drop outside the lock. `None` if it must stay.
+    pub fn reap(&mut self, tid: Tid) -> Option<Option<C>> {
         let exited = self.thread(tid).is_some_and(|t| t.state == State::Exited);
         let current = self.cpus.iter().any(|c| c.current == Some(tid));
         match self.index(tid) {
-            Some(at) if exited && !current => {
-                self.threads.remove(at);
-                true
-            }
-            _ => false,
+            Some(at) if exited && !current => Some(self.threads.remove(at).context),
+            _ => None,
         }
     }
 }
@@ -510,7 +550,8 @@ mod tests {
             s.schedule(0),
             Some(Switch {
                 prev: Some(0),
-                next: peer
+                next: peer,
+                idle: false
             })
         );
         assert!(!s.tick(0, 4), "peer's fresh slice of 2 not yet used up");
@@ -519,7 +560,8 @@ mod tests {
             s.schedule(0),
             Some(Switch {
                 prev: Some(peer),
-                next: 0
+                next: 0,
+                idle: false
             })
         );
         let high = s.add(0, 0, false, false).unwrap();
@@ -536,7 +578,8 @@ mod tests {
             s.schedule(0),
             Some(Switch {
                 prev: Some(0),
-                next: 1
+                next: 1,
+                idle: true
             })
         );
         assert_eq!(s.wake(0), Ok(Some(0)));
@@ -545,7 +588,8 @@ mod tests {
             s.schedule(0),
             Some(Switch {
                 prev: Some(1),
-                next: 0
+                next: 0,
+                idle: false
             })
         );
         assert_eq!(s.schedule(0), None, "no one else runnable: keep running");
@@ -583,7 +627,8 @@ mod tests {
             s.schedule(0),
             Some(Switch {
                 prev: Some(0),
-                next: peer
+                next: peer,
+                idle: false
             })
         );
         // ...and runs again on the next rotation instead of being lost.
@@ -591,7 +636,8 @@ mod tests {
             s.schedule(0),
             Some(Switch {
                 prev: Some(peer),
-                next: 0
+                next: 0,
+                idle: false
             })
         );
         assert_eq!(s.thread(0).unwrap().state, State::Running);
@@ -651,20 +697,43 @@ mod tests {
     }
 
     #[test]
+    fn a_context_stays_with_its_thread_and_leaves_with_it() {
+        let mut s: Scheduler<&str> = Scheduler::new(1, 1);
+        assert_eq!(s.add(0, 1, false, true), Ok(0));
+        let late = s.claim_tid();
+        let a = s.add(0, 1, false, false).unwrap();
+        assert_eq!(s.attach(late, "late"), Err(Error::BadTid), "not added yet");
+        s.attach(a, "a").unwrap();
+        // Goes in before `a`, which moves.
+        s.add_claimed(late, 0, 1, false).unwrap();
+        assert_eq!((s.context(a), s.context(late)), (Some(&"a"), None));
+        s.attach(late, "late").unwrap();
+        let (switch, context) = s.schedule_context(0).unwrap();
+        assert_eq!((switch.next, context), (a, Some(&"a")));
+        s.exit_current(0).unwrap();
+        assert_eq!(s.reap(a), None, "still current");
+        assert_eq!(s.context(a), Some(&"a"));
+        s.schedule(0).unwrap();
+        assert_eq!(s.reap(a), Some(Some("a")));
+        assert_eq!((s.context(a), s.context(late)), (None, Some(&"late")));
+    }
+
+    #[test]
     fn exit_and_reap() {
         let mut s = one_cpu(1);
         let t = s.add(0, 1, false, false).unwrap();
         assert_eq!(s.schedule(0).unwrap().next, t);
         assert_eq!(s.exit_current(0), Ok(t));
-        assert!(!s.reap(t), "still current");
+        assert!(s.reap(t).is_none(), "still current");
         assert_eq!(
             s.schedule(0),
             Some(Switch {
                 prev: Some(t),
-                next: 0
+                next: 0,
+                idle: false
             })
         );
-        assert!(s.reap(t));
+        assert!(s.reap(t).is_some());
         assert!(s.thread(t).is_none());
         assert_eq!(s.wake(t), Err(Error::BadTid));
     }
@@ -679,9 +748,9 @@ mod tests {
             assert_eq!(t, stays + 1 + i, "IDs are never reused");
             assert_eq!(s.schedule(0).map(|sw| sw.next), Some(t));
             s.exit_current(0).unwrap();
-            assert!(!s.reap(t), "still current");
+            assert!(s.reap(t).is_none(), "still current");
             assert!(s.schedule(0).is_some());
-            assert!(s.reap(t));
+            assert!(s.reap(t).is_some());
             assert_eq!(s.wake(t), Err(Error::BadTid));
         }
         assert_eq!(s.threads().count(), 3);
@@ -719,7 +788,7 @@ mod tests {
         s.schedule(0);
         s.exit_current(0).unwrap();
         s.schedule(0);
-        assert!(s.reap(t));
+        assert!(s.reap(t).is_some());
         assert_eq!(s.next_tid(), t + 1);
     }
 
@@ -756,7 +825,7 @@ mod tests {
 
     #[test]
     fn per_cpu_queues_are_independent() {
-        let mut s = Scheduler::new(2, 1);
+        let mut s: Scheduler = Scheduler::new(2, 1);
         s.add(0, 1, true, true).unwrap();
         s.add(1, 1, true, true).unwrap();
         let t = s.add(1, 1, false, false).unwrap();

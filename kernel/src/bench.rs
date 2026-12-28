@@ -5,6 +5,7 @@
 //! the Linux comparison program. Method and caveats: docs/testing/benchmarks.md.
 
 use core::fmt::Write;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::process::{self, Status};
 
@@ -13,6 +14,7 @@ const BENCH_SOLO: u64 = 13;
 const BENCH_YIELD: u64 = 14;
 const BENCH_SLEEP: u64 = 15;
 const BENCH_YIELD_THREAD: u64 = 25;
+const BENCH_YIELD_CROWDED: u64 = 26;
 const BENCH_NOOP: u64 = 18;
 const BENCH_SURVIVOR: u64 = 19;
 /// `FAULT_UNMAPPED` of user/init: loads from an unmapped address, so the kernel kills it.
@@ -22,6 +24,8 @@ const FAULT_UNMAPPED: u64 = 1;
 const REBIND_OPS: u64 = 32;
 const DISPLAY_SMALL_OPS: u64 = 256;
 const DISPLAY_FULL_OPS: u64 = 16;
+/// Sleeping threads beside the yielding pair of `yield_crowded`.
+const CROWD: usize = 200;
 
 /// Upper bound for one scenario, in ms: TCG on a shared runner is slow, a hang is not.
 const LIMIT_MS: u64 = 120_000;
@@ -157,6 +161,38 @@ fn block_scenarios() -> bool {
     ok
 }
 
+/// Two processes yield to each other while [`CROWD`] other threads of the CPU sleep: what a switch
+/// costs because other threads exist.
+fn crowded_scenario() -> bool {
+    static DISMISSED: AtomicBool = AtomicBool::new(false);
+    fn member(_: usize) {
+        while !DISMISSED.load(Ordering::Acquire) {
+            crate::sched::park();
+        }
+    }
+    let crowd: alloc::vec::Vec<_> = (0..CROWD)
+        .map_while(|_| crate::sched::spawn(0, crate::sched::PRIO_NORMAL, "bench-crowd", member, 0))
+        .collect();
+    crate::sched::sleep_ms(20); // all of them have run and sleep
+    benchcore::warm_up();
+    let pair = [(); 2].map(|()| {
+        process::spawn(
+            "bench-crowded",
+            process::INIT_ELF,
+            0,
+            BENCH_YIELD_CROWDED,
+            0,
+        )
+        .ok()
+    });
+    let ended = pair.map(|p| p.and_then(|p| process::wait_reap(p, LIMIT_MS)));
+    DISMISSED.store(true, Ordering::Release);
+    for &tid in &crowd {
+        crate::sched::unpark(tid);
+    }
+    crowd.len() == CROWD && ended == [Some(Status::Exited(0)); 2]
+}
+
 /// Removing the disk's driver and binding it again (D2.7). Runs after the other block scenarios,
 /// which then see the disk as it was bound at boot.
 fn rebind_scenario() -> bool {
@@ -224,13 +260,15 @@ pub fn run() {
     let blocks = block_scenarios();
     // Last, so that they cannot disturb the scenarios compared with Linux.
     let devices = rebind_scenario() & display_scenarios();
+    let crowded = crowded_scenario();
 
     let ok = solo == Some(Status::Exited(0))
         && yielded == (Some(Status::Exited(0)), Some(Status::Exited(0)))
         && threads == Some(Status::Exited(0))
         && processes
         && blocks
-        && devices;
+        && devices
+        && crowded;
     kprintln!("bench: {}", if ok { "done" } else { "FAILED" });
 }
 

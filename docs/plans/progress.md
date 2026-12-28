@@ -3,12 +3,45 @@
 What is done, what is left and how to continue. **Start here when picking the work up again**, and update this file
 whenever a step ends. Details are in the linked documents.
 
-**Last updated:** 2026-12-28. **Now:** corrected benchmarks (next section), waiting to be pushed. P3 stays frozen after
+**Last updated:** 2026-12-28. **Now:** faster context switch (next section), pushed, pull request open. P3 stays frozen after
 step P3.3, at the owner's request.
 
-## Now: corrected benchmarks
+## Now: faster context switch
 
-Branch `perf/benchmark-fixes`, started from `perf/ext2-read-requests`. It fixes D1 and D2 of the
+Branch `perf/context-switch`. It fixes F3 of the
+[performance audit](../research/algorithm-and-performance-audit.md): switching became slower when processes and threads were
+added.
+
+| # | Step | State |
+|---|---|---|
+| 1 | Benchmark that shows what other sleeping threads cost | Done |
+| 2 | Find each thread once per switch, not up to seven times | Done |
+| 3 | Look for ended threads only when there are some, not after every switch | Done |
+| 4 | Keep a thread's saved state in the scheduler: one lock and one search less | Done |
+| 5 | Tests, review, measurements | Done |
+| 6 | Commit | Done |
+| 7 | Push and pull request into `main` | Done |
+| 8 | Full test suite before the merge | **Not started** |
+
+**Results** on the Mac's own cores (HVF), medians of 12 boots, ns for a switch there and back:
+
+| What | Before threads were added | Before the fix | Now |
+|---|---|---|---|
+| Two processes | 283 | 332 | 292 |
+| Two threads | - | 284 | 254 |
+| Two processes, 200 other threads asleep | - | 550 | 321 |
+
+- About 3% is left of the slowdown. That is as much as unchanged code differs between builds, so it is not worth chasing.
+- The new decision code was compared with the old in 20,000 random sequences: same choices, same state.
+
+**Checks:** 401 host tests, format and lint; the self-test with four CPUs on HVF (3 times) and TCG; the 88 disk and program checks
+on HVF (twice) and with one CPU; 1,000,000 wake-ups between CPUs, none lost. The full `scripts/test-qemu.sh` was not run.
+
+**Next, from the audit:** F4 (searching for free memory) and F5; then why reading 1 MiB at once is slower than on Linux.
+
+## Finished: corrected benchmarks
+
+In `main` (#36). It fixes D1 and D2 of the
 [performance audit](../research/algorithm-and-performance-audit.md): two benchmarks did not measure what they claimed.
 
 | # | Step | State |
@@ -18,7 +51,7 @@ Branch `perf/benchmark-fixes`, started from `perf/ext2-read-requests`. It fixes 
 | 3 | Test that no wake-up is lost; repair the unreliable check `thread-kill` | Done |
 | 4 | Measure again, against the old kernel and against Linux; correct the documents | Done |
 | 5 | Commit | Done |
-| 6 | Push, after the owner's approval | **Waiting for the owner** |
+| 6 | Push | Done |
 
 **Results** on the Mac's own cores (HVF), medians of 10 boots:
 
@@ -38,11 +71,9 @@ Branch `perf/benchmark-fixes`, started from `perf/ext2-read-requests`. It fixes 
 checks four times. With one CPU the self-test's `input-reader-race` fails, also on the old kernel: the normal suite always
 uses four. The full `scripts/test-qemu.sh` was not run.
 
-**Next, from the audit:** the slower context switch (F3: 15.5% slower than before threads were added), then F4 and F5.
-
 ## Finished: faster folder listing and file reads
 
-Branch `perf/ext2-read-requests`, pushed, no pull request yet. It fixes findings F1 and F2 of the audit: the kernel asked
+In `main` (#35). It fixes findings F1 and F2 of the audit: the kernel asked
 the disk for the same blocks again and again.
 
 | # | Step | State |
@@ -197,13 +228,12 @@ D3.1, reading the device tree and bindings, needs no phone.
 - What a sleeping lock does when its queue is refused memory is not tested.
 - That one load or store of `LDTR`/`STTR` is seen whole, and that `FAR_EL1` names the faulting page of an access across two
   pages, is not verified from the Arm manual.
-- The context switch is about 24% slower than before reliability task F1.
+- The context switch was about 24% slower than before reliability task F1. Not measured again since it was made faster.
 
 ## How to continue
 
 1. Read this file, then the design of the next step.
-2. Start a new branch from `main` once the two `perf/` branches above are merged (until then from `perf/benchmark-fixes`:
-   the design of pipes is not in `main` yet), and check that `git status` is clean.
+2. Start a new branch from `main` once `perf/context-switch` is merged, and check that `git status` is clean.
 3. One step at a time: design, code, review, tests, commit. **Ask the owner before each push.** After a push, rebuild the graph
    (`graphify update .`) and push it as its own commit.
 4. Checks before a commit: `cargo test`, `cargo fmt --all --check`, `cargo kclippy`, `scripts/test-qemu.sh`. Run

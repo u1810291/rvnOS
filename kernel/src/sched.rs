@@ -12,7 +12,7 @@
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use gic_v3::Trigger;
 use kcore::smp::MAX_CPUS;
@@ -34,12 +34,13 @@ pub const PRIO_NORMAL: u8 = 1;
 pub const PRIO_LOW: u8 = 2;
 const PRIO_IDLE: u8 = 3;
 
-static SCHED: IrqCell<Option<Scheduler>> = IrqCell::new(None);
-static CONTEXTS: IrqCell<BTreeMap<Tid, Arc<Thread>>> = IrqCell::new(BTreeMap::new());
+static SCHED: IrqCell<Option<Scheduler<Arc<Thread>>>> = IrqCell::new(None);
 /// Entry function and argument of threads that have not started yet.
 type StartTable = BTreeMap<Tid, (fn(usize), usize)>;
 static START: IrqCell<StartTable> = IrqCell::new(BTreeMap::new());
 static NAMES: IrqCell<BTreeMap<Tid, Name>> = IrqCell::new(BTreeMap::new());
+/// Threads that have exited and are not reaped yet. Changes under `SCHED` only.
+static EXITED: AtomicUsize = AtomicUsize::new(0);
 static NEED_RESCHED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 
 pub fn is_running() -> bool {
@@ -60,7 +61,7 @@ pub fn init() -> Result<(), &'static str> {
         Ok::<_, &'static str>(tid)
     })?;
     let ctx = kcore::thread::adopt_current(boot).ok_or("boot CPU already has a thread")?;
-    CONTEXTS.with(|c| c.insert(boot, ctx));
+    attach(boot, ctx)?;
     NAMES.with(|n| n.insert(boot, "boot".into()));
     spawn_inner(
         None,
@@ -83,9 +84,17 @@ pub fn init_secondary(cpu: usize) -> Result<(), &'static str> {
         .ok_or("scheduler not initialised")?
         .map_err(|_| "cannot adopt secondary context")?;
     let ctx = kcore::thread::adopt_current(tid).ok_or("CPU already has a thread")?;
-    CONTEXTS.with(|c| c.insert(tid, ctx));
+    attach(tid, ctx)?;
     NAMES.with(|n| n.insert(tid, "idle".into()));
     Ok(())
+}
+
+/// Gives an adopted thread its context.
+fn attach(tid: Tid, ctx: Arc<Thread>) -> Result<(), &'static str> {
+    SCHED
+        .with(|s| s.as_mut().map(|s| s.attach(tid, ctx)))
+        .ok_or("scheduler not initialised")?
+        .map_err(|_| "adopted thread is gone")
 }
 
 fn idle_main(_: usize) {
@@ -139,7 +148,7 @@ fn spawn_inner(
         s.add_claimed(tid, cpu, priority, idle).ok()?;
         START.with(|m| m.insert(tid, (f, arg)));
         NAMES.with(|n| n.insert(tid, name));
-        CONTEXTS.with(|c| c.insert(tid, ctx));
+        s.attach(tid, ctx).ok()?;
         Some(tid)
     })
 }
@@ -323,7 +332,11 @@ pub fn preempt_point() {
 /// Picks the next thread and switches to it. Call with IRQs masked.
 fn reschedule() {
     let cpu = kcore::cpu::id();
-    let Some(switch) = SCHED.with(|s| s.as_mut().and_then(|s| s.schedule(cpu))) else {
+    let picked = SCHED.with(|s| {
+        let (switch, next) = s.as_mut()?.schedule_context(cpu)?;
+        Some((switch, next.cloned()))
+    });
+    let Some((switch, next)) = picked else {
         return;
     };
     crate::trace::event(
@@ -332,13 +345,10 @@ fn reschedule() {
         switch.prev.map_or(u64::MAX, |p| p as u64),
     );
     // Leaving idle for a thread that runs: the periodic tick resumes before it does.
-    if !SCHED.with(|s| {
-        s.as_ref()
-            .is_some_and(|s| s.thread(switch.next).is_some_and(|t| t.idle))
-    }) {
+    if !switch.idle {
         crate::tick::idle_leave();
     }
-    let Some(next) = CONTEXTS.with(|c| c.get(&switch.next).cloned()) else {
+    let Some(next) = next else {
         panic!("sched: thread {} has no context", switch.next);
     };
     if let Err(e) = kcore::thread::switch_to(next) {
@@ -349,7 +359,13 @@ fn reschedule() {
 
 /// Frees exited threads that no CPU is running.
 fn reap_exited() {
-    let dead: Vec<Tid> = SCHED.with(|s| {
+    // Runs after every switch, and looks at every thread only if there is one to find. A thread
+    // that exits is counted before its CPU switches away, so the thread that comes next there sees
+    // it: none is left behind.
+    if EXITED.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let dead = SCHED.with(|s| {
         let Some(s) = s.as_mut() else {
             return Vec::new();
         };
@@ -358,22 +374,26 @@ fn reap_exited() {
             .filter(|(_, t)| t.state == State::Exited)
             .map(|(t, _)| t)
             .collect();
-        exited.into_iter().filter(|&t| s.reap(t)).collect()
+        let dead: Vec<_> = exited
+            .into_iter()
+            .filter_map(|t| Some((t, s.reap(t)?)))
+            .collect();
+        EXITED.fetch_sub(dead.len(), Ordering::Release);
+        dead
     });
-    for tid in dead {
+    for (tid, ctx) in dead {
         // A CPU may still be switching away from this thread: it holds its own reference
         // (kcore::thread `LAST`) and frees the thread when it lets go. Keeping ours instead
         // would leak it, since the scheduler has already forgotten the thread and no later
         // reap would find it.
-        let ctx = CONTEXTS.with(|c| c.remove(&tid));
         NAMES.with(|n| n.remove(&tid));
         drop(ctx); // outside the lock: may free the stack and address space
     }
 }
 
-/// Contexts whose thread the scheduler no longer knows (always 0 unless reaping leaks).
-pub fn orphan_contexts() -> usize {
-    let tids: Vec<Tid> = CONTEXTS.with(|c| c.keys().copied().collect());
+/// Names whose thread the scheduler no longer knows (always 0 unless reaping leaks).
+pub fn orphan_names() -> usize {
+    let tids: Vec<Tid> = NAMES.with(|n| n.keys().copied().collect());
     SCHED.with(|s| {
         s.as_ref().map_or(0, |s| {
             tids.iter().filter(|&&t| s.thread(t).is_none()).count()
@@ -471,7 +491,11 @@ pub fn crashtest_panic_in_lock() -> ! {
 pub fn exit() -> ! {
     let cpu = kcore::cpu::id();
     kcore::irq::disable();
-    let _ = SCHED.with(|s| s.as_mut().map(|s| s.exit_current(cpu)));
+    SCHED.with(|s| {
+        if let Some(Ok(_)) = s.as_mut().map(|s| s.exit_current(cpu)) {
+            EXITED.fetch_add(1, Ordering::Release);
+        }
+    });
     reschedule();
     panic!("sched: exited thread was scheduled again");
 }
@@ -486,7 +510,7 @@ pub struct StackInfo {
 }
 
 pub fn stack_info(tid: Tid) -> Option<StackInfo> {
-    let ctx = CONTEXTS.with(|c| c.get(&tid).cloned())?;
+    let ctx = SCHED.with(|s| s.as_ref()?.context(tid).cloned())?;
     let stack = ctx.stack()?;
     Some(StackInfo {
         bottom: stack.bottom(),

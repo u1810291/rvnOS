@@ -69,6 +69,65 @@ fn generate(rng: &mut Rng, cpus: usize, len: usize) -> Vec<Op> {
         .collect()
 }
 
+impl Scheduler {
+    /// [`Scheduler::schedule`] as it was before each thread was looked up only once: the two must
+    /// decide the same and leave the same state.
+    fn reference_schedule(&mut self, cpu: usize) -> Option<Switch> {
+        let prev = self.current(cpu);
+        let prev_running = prev
+            .and_then(|p| self.thread(p))
+            .is_some_and(|t| t.state == State::Running);
+        let next = match self.best_queued(cpu) {
+            Some((p, tid)) => {
+                // Keep running a current thread of strictly higher priority.
+                if let Some(cur) = prev.and_then(|p| self.thread(p))
+                    && prev_running
+                    && !cur.idle
+                    && usize::from(cur.priority) < p
+                {
+                    return None;
+                }
+                self.cpus[cpu].queues[p].pop_front();
+                tid
+            }
+            None if prev_running => return None,
+            None => self.cpus.get(cpu)?.idle?,
+        };
+        if let Some(p) = prev
+            && prev_running
+            && p != next
+        {
+            let slice = self.slice;
+            let t = self.get(p).ok()?;
+            t.state = State::Runnable;
+            t.slice_left = slice;
+            if !t.idle {
+                let prio = usize::from(t.priority);
+                self.cpus[cpu].queues[prio].push_back(p);
+            }
+        }
+        if prev == Some(next) {
+            // The current thread was woken between blocking and switching away (it sat in
+            // its own queue): it simply keeps running. Without this it would stay marked
+            // Runnable while current and be dropped from every queue at its next switch.
+            let t = self.get(next).ok()?;
+            t.state = State::Running;
+            return None;
+        }
+        let slice = self.slice;
+        let t = self.get(next).ok()?;
+        t.state = State::Running;
+        t.slice_left = slice;
+        t.switches += 1;
+        self.cpus[cpu].current = Some(next);
+        Some(Switch {
+            prev,
+            next,
+            idle: self.thread(next).is_some_and(|t| t.idle),
+        })
+    }
+}
+
 /// A scheduler plus what the kernel keeps around it.
 struct Sim {
     s: Scheduler,
@@ -206,7 +265,7 @@ impl Sim {
                 let tid = self.pick(pick);
                 let state = self.s.thread(tid).map(|t| t.state);
                 let is_current = (0..self.cpus).any(|c| self.s.current(c) == Some(tid));
-                let reaped = self.s.reap(tid);
+                let reaped = self.s.reap(tid).is_some();
                 if reaped != (state == Some(State::Exited) && !is_current) {
                     return Err(format!(
                         "reap({tid}) = {reaped} with state {state:?}, current {is_current}"
@@ -225,7 +284,14 @@ impl Sim {
 
     fn schedule(&mut self, cpu: usize) -> Result<(), String> {
         let prev = self.s.current(cpu);
+        let mut reference = self.s.clone();
+        let expected = reference.reference_schedule(cpu);
         let switch = self.s.schedule(cpu);
+        if switch != expected || self.s != reference {
+            return Err(format!(
+                "schedule({cpu}) gave {switch:?}, the reference {expected:?}; or the state differs"
+            ));
+        }
         self.pending[cpu] = false;
         if let Some(sw) = switch {
             if sw.prev != prev || self.s.current(cpu) != Some(sw.next) {

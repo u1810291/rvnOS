@@ -184,6 +184,8 @@ Symbols: E entries in a directory, e entries per block, T threads (≤ 512), P m
 
 ### F3. Context-switch regression
 
+**Update, 2026-12-28.** Fixed: a switch looks each thread up once, takes the thread's context in the same step, and searches for exited threads only when there are some. That last search went through **every** thread after each switch, which this section missed: it made a switch 66% slower beside 200 sleeping threads. Results in [`benchmarks.md`](../testing/benchmarks.md), "F3 (context switch)". The slot table was not needed. The text below describes the state before the fix.
+
 1. **Source.** `crates/sched/src/lib.rs:122-124` (`index`), `:331-380` (`schedule`), `kernel/src/sched.rs:323-347` (`reschedule`).
 2. **Behaviour.** Threads are stored as `Vec<(Tid, Thread)>` sorted by id. One switch makes up to about six lookups in `schedule` and one more in `reschedule`.
 3. **Derivation.** Before `17a75fe` a lookup was an O(1) index, but slots of dead threads were never reused, so memory and scans grew with **every thread ever created**. Now a lookup is O(log T), and memory and scans depend on **live threads**. T ≤ 512, so at most about 10 comparisons.
