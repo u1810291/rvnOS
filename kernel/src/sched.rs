@@ -19,7 +19,8 @@ use kcore::smp::MAX_CPUS;
 use kcore::sync::IrqCell;
 use kcore::thread::Thread;
 use proc::Name;
-use sched::{Scheduler, State};
+use sched::Scheduler;
+pub use sched::State;
 
 pub use sched::Tid;
 

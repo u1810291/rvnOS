@@ -1,9 +1,9 @@
 # Benchmarks: this kernel against Linux
 
-Status (2026-12-27): the pipeline has been run end to end on the development Mac against the
-Linux 6.18.71 kernel that the GitHub workflow built (Release `bench-linux-6.18.71`), 10 boots per
-system. The results of that run are in the last section ("Process, isolation and block scenarios").
-They are QEMU TCG numbers: proxies, not phone measurements.
+Status (2026-12-28): run end to end on the development Mac against the Linux 6.18.71 kernel that the
+GitHub workflow built (Release `bench-linux-6.18.71`), 10 boots per system, on the Mac's own cores
+(HVF) and under emulation (TCG). The current results are in the last section, "Corrected comparison".
+They are proxies, not phone measurements.
 
 ## What is compared
 
@@ -15,7 +15,8 @@ the operating-system scenarios call each system's own interface.
 | Scenario | What it measures | This kernel | Linux |
 |---|---|---|---|
 | `syscall_null` | entering and leaving the kernel | `getpid` via `svc` | `getpid` via std/musl |
-| `yield_switch` | context switch | two processes calling `yield` | two threads calling `sched_yield` |
+| `yield_switch` | switches between two processes | two processes calling `yield` | two processes calling `sched_yield` |
+| `yield_thread` | switches between two threads of a process, which keep the address space | two threads calling `yield` | two threads calling `sched_yield` |
 | `compute_int` | integer ALU | 10M xorshift rounds | same code |
 | `compute_fp` | floating point | 300 products of 32x32 f64 matrices | same code |
 | `compute_mem` | memory in strides | 200 sieves below 30000 | same code |
@@ -77,7 +78,14 @@ unverified and not implemented:
   it is a better kernel.
 - Boot: this kernel's time starts at its first instruction; Linux's timestamp starts when its
   clock starts, and Linux initialises far more before `/init`. Indicative only.
-- The yield scenario's two processes finish a few yields apart; the tail is about 1 in 20000.
+- The yield scenarios' two tasks finish a few yields apart; the tail is about 1 in 20000. A yield
+  returns when the other task has yielded back, so one takes two switches, on both systems. The Linux
+  program also prints how often it really switched, as `sched_yield` does not promise it.
+- Both systems compute for about 30 ms before each yield scenario. After the sleep scenario the
+  host's core is idle, and on HVF the same kernel's switches then took 457 ns instead of 345.
+- On HVF, and under TCG, an idle guest's 10 ms sleep takes about 12 ms on both systems: the host
+  wakes it late. Before 2026-12-28 this kernel showed 10.0 to 10.5 ms, as its benchmark thread woke
+  every millisecond and kept the host awake.
 - The compute scenarios mostly measure the TCG translation of the same instructions, so expect a
   ratio near 1.0. A ratio far from 1.0 there points at a measurement problem, not at the kernel.
 - Real performance claims need the same scenarios on the phone (stock kernel against this
@@ -220,7 +228,11 @@ Linux as shipped and with `nokaslr mitigations=off`. Neither is "the" Linux numb
 has no equivalent mitigations, and whether they matter on the Pixel's real Cortex-A76 is not
 measured here.
 
-### Results (medians; min-max in the tool's output)
+### Results of 2026-12-27 (medians; min-max in the tool's output)
+
+**Superseded for switches, process start and sleep** by "Corrected comparison" below: the switch row
+compares two processes here with two threads on Linux, and both process rows contain waits of 1 ms
+that only this kernel's benchmark made.
 
 | Scenario | Unit | This kernel | Linux as shipped | ratio | Linux, mitigations off | ratio |
 |---|---|---:|---:|---:|---:|---:|
@@ -247,9 +259,9 @@ faults seen.
 
 * **Fault isolation held on both systems.** A survivor finished with the correct hash while 20
   faulting processes were started and killed beside it, here and on Linux.
-* **Where this kernel is slower than Linux with mitigations off** (outside the noise): context
-  switch (1.62x) and starting a faulting process (1.49x). Reading 1 MiB is also slower (1.59x) but
-  its ranges overlap. The causes are not measured; no explanation is offered here.
+* **Where this kernel looked slower than Linux with mitigations off:** context switch (1.62x) and
+  starting a faulting process (1.49x). Both were faults of the measurement, see below. Reading 1 MiB
+  is also slower (1.59x) but its ranges overlap; the cause is not measured.
 * **The block rows compare different layers.** Ours is a call into the in-kernel driver, with no
   system call, no block layer and no page cache; Linux's is `O_DIRECT` through a system call and
   the block layer. A lower number here is the cost of less work, not a better design.
@@ -265,3 +277,39 @@ faults seen.
   Pixel 6 Pro; the Linux comparison on the phone needs the phone (see the roadmap).
 * The 2.9 ns integer hash, 0.9 ms matrix product and 0.14 ms sieve are the same code on both
   systems (the checksums agree) and are within the spread, as they should be.
+
+## Corrected comparison, 2026-12-28
+
+The [performance audit](../research/algorithm-and-performance-audit.md) found two faults (D1, D2):
+
+- `process::wait` looked every millisecond whether the process had ended, so starting any process
+  seemed to take about 1 ms. It now sleeps until the end of the process wakes it.
+- The switch row compared two processes here with two threads on Linux. Both systems now run both.
+
+Same setup as above, 10 boots of each system, on an M1 in normal use. Medians; the ratio is ours
+divided by Linux's. "Overlap" means that the ranges of the samples overlap: no evidence of a difference.
+
+| Scenario | Unit | HVF: ours | HVF: Linux, mitigations off | ratio | TCG: ours | TCG: Linux, mitigations off | ratio |
+|---|---|---:|---:|---:|---:|---:|---:|
+| null system call | ns | 59.7 | 121.9 | 0.49 | 1,431 | 1,396 | 1.03 overlap |
+| yield between two processes | ns | 343 | 816 | 0.42 | 20,446 | 50,864 | 0.40 |
+| yield between two threads | ns | 291 | 699 | 0.42 | 5,204 | 8,757 | 0.59 |
+| sleep 10 ms | ms | 12.3 | 12.0 | 1.02 overlap | 12.6 | 12.5 | 1.01 overlap |
+| start a trivial process | us | 70.7 | 55.5 | 1.27 overlap | 571 | 1,508 | 0.38 |
+| start a process that faults, reap it | us | 421.8 | 52.1 | **8.09** | 778 | 1,521 | 0.51 |
+| survivor's time, 20 faulters dying | ms | 59.5 | 59.4 | 1.00 overlap | 60.7 | 92.4 | 0.66 |
+| virtio-blk read, 4 KiB | us | 138.7 | 245.5 | 0.57 | 151.9 | 306.1 | 0.50 |
+| virtio-blk read, 1 MiB | us | 803 | 427 | **1.88** | 1,110 | 800 | **1.39** |
+| virtio-blk write, 4 KiB | us | 44.0 | 141.0 | 0.31 | 48.7 | 194.9 | 0.25 |
+| boot to first user program | ms | 16.2 | 127.6 | 0.13 | 58.5 | 689.7 | 0.08 |
+
+- **Switching is faster here than on Linux**, not slower. Linux switched on every yield (19,993 to
+  20,001 times in 20,000).
+- **A faulting process costs 422 us on HVF because the kernel prints a line about it.** Without that
+  line the same benchmark took 62 to 66 us (5 boots, a build made only for this test): the rest is 72
+  characters on the emulated serial port. Linux prints nothing.
+- **Reading 1 MiB at once is slower than on Linux.** This is the one real gap left in the table. Its
+  cause is not measured.
+- Linux as shipped (not in the table) differs little on HVF and is much slower under TCG, for the
+  reason given in "Linux twice, and why".
+- What the older sections say about different work on the two systems still holds.

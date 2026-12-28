@@ -12,6 +12,7 @@ use crate::process::{self, Status};
 const BENCH_SOLO: u64 = 13;
 const BENCH_YIELD: u64 = 14;
 const BENCH_SLEEP: u64 = 15;
+const BENCH_YIELD_THREAD: u64 = 25;
 const BENCH_NOOP: u64 = 18;
 const BENCH_SURVIVOR: u64 = 19;
 /// `FAULT_UNMAPPED` of user/init: loads from an unmapped address, so the kernel kills it.
@@ -203,12 +204,15 @@ pub fn run() {
     let solo = process::spawn("bench-solo", process::INIT_ELF, 0, BENCH_SOLO, 0)
         .ok()
         .and_then(|p| process::wait_reap(p, LIMIT_MS));
+    benchcore::warm_up();
     let a = process::spawn("bench-yield-a", process::INIT_ELF, 0, BENCH_YIELD, 0).ok();
     let b = process::spawn("bench-yield-b", process::INIT_ELF, 0, BENCH_YIELD, 0).ok();
     let yielded = (
         a.and_then(|p| process::wait_reap(p, LIMIT_MS)),
         b.and_then(|p| process::wait_reap(p, LIMIT_MS)),
     );
+    benchcore::warm_up();
+    let threads = run_process(BENCH_YIELD_THREAD);
 
     // Boot costs, from the kernel's own timeline (microseconds after the first instruction).
     let ready_ns = crate::timeline::since_entry_us("ready") * 1000;
@@ -223,6 +227,7 @@ pub fn run() {
 
     let ok = solo == Some(Status::Exited(0))
         && yielded == (Some(Status::Exited(0)), Some(Status::Exited(0)))
+        && threads == Some(Status::Exited(0))
         && processes
         && blocks
         && devices;

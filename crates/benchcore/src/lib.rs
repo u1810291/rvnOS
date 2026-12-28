@@ -19,7 +19,7 @@ use core::hint::black_box;
 pub mod iters {
     /// Null system calls (`getpid`).
     pub const SYSCALL: u64 = 200_000;
-    /// Yields per process in the two-process context-switch scenario.
+    /// Yields per task in the context-switch scenarios (two processes, two threads).
     pub const YIELD: u64 = 20_000;
     /// Integer hash rounds.
     pub const INT_HASH: u64 = 10_000_000;
@@ -43,6 +43,13 @@ pub mod iters {
     pub const BLK_4K_OPS: u64 = 256;
     /// 1 MiB reads, back to back from the start of the disk.
     pub const BLK_1M_OPS: u64 = 16;
+}
+
+/// About 30 ms of computing (on the development Mac's cores), to run before the context-switch
+/// scenarios. The sleep scenario leaves the CPU idle; a host that runs the guest on its own cores
+/// then starts the next one slowly, which made the same kernel's switches look 37% slower.
+pub fn warm_up() {
+    black_box(int_hash(iters::INT_HASH));
 }
 
 /// The block-device scenarios (virtio-blk): the same requests on both systems, on a disk made

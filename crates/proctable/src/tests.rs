@@ -48,6 +48,61 @@ fn a_kernel_child_stays_until_reaped() {
 }
 
 #[test]
+fn a_watcher_is_woken_once_when_the_process_finishes() {
+    let mut t = T::new();
+    let (a, b) = (add(&mut t, None), add(&mut t, None));
+    assert_eq!(t.watch(a, 100), Watch::Watching);
+    assert_eq!(t.watch(a, 100), Watch::Watching, "looks again");
+    assert_eq!(t.next_wake(), None, "still running");
+    assert!(finish(&mut t, b, 1).is_empty(), "not the one watched");
+    // Asked to die is not finished.
+    t.end(a, 3, None);
+    assert_eq!(
+        core::iter::from_fn(|| t.next_wake()).collect::<Vec<_>>(),
+        [a as usize],
+        "its thread, not the watcher"
+    );
+    assert_eq!(finish(&mut t, a, 4), [100]);
+    assert_eq!(t.next_wake(), None, "once");
+    assert_eq!(t.watch(a, 100), Watch::Finished(3));
+    assert_eq!(t.reap(a), Some((0, 3)));
+    assert_eq!(t.watch(a, 100), Watch::Gone);
+}
+
+#[test]
+fn a_finish_before_or_after_the_watch_wakes_nobody() {
+    let mut t = T::new();
+    let (a, b) = (add(&mut t, None), add(&mut t, None));
+    assert!(finish(&mut t, a, 1).is_empty());
+    assert_eq!(t.watch(a, 100), Watch::Finished(1));
+    assert_eq!(t.next_wake(), None, "it knows already");
+    // The wait ran out of time.
+    assert_eq!(t.watch(b, 100), Watch::Watching);
+    t.unwatch(b, 100);
+    assert!(finish(&mut t, b, 2).is_empty());
+    // Finished, then seen by the watcher before the wake-ups are drained.
+    let c = add(&mut t, None);
+    assert_eq!(t.watch(c, 100), Watch::Watching);
+    let key = t.entry(c).unwrap().members.keys()[0];
+    assert_eq!(t.leave(c, key, 5), Left::Last(5));
+    assert!(t.finish(c));
+    assert_eq!(t.watch(c, 100), Watch::Finished(5));
+    assert_eq!(t.next_wake(), None);
+}
+
+#[test]
+fn only_one_thread_watches_and_only_a_child_of_the_kernel() {
+    let mut t = T::new();
+    let a = add(&mut t, None);
+    let child = add(&mut t, Some(a));
+    assert_eq!(t.watch(child, 100), Watch::Untold);
+    assert_eq!(t.watch(a, 100), Watch::Watching);
+    assert_eq!(t.watch(a, 101), Watch::Untold);
+    t.unwatch(a, 101);
+    assert_eq!(finish(&mut t, a, 0), [100], "not undone by another thread");
+}
+
+#[test]
 fn a_child_is_waited_for_once_and_only_by_its_parent() {
     let mut t = T::new();
     let (p, other) = (add(&mut t, None), add(&mut t, None));

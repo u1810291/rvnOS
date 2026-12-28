@@ -9,6 +9,7 @@
 use std::alloc::{Layout, alloc_zeroed};
 use std::fs::OpenOptions;
 use std::hint::black_box;
+use std::io::Read;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, id};
@@ -200,6 +201,12 @@ fn child(mode: &str) -> ! {
             unsafe { std::ptr::null_mut::<u8>().write_volatile(1) };
             std::process::exit(3)
         }
+        "yield" => {
+            // Starts when the parent closes the other end: both children are then there.
+            let _ = std::io::stdin().read_to_end(&mut Vec::new());
+            yields("yield_switch");
+            std::process::exit(0)
+        }
         "survivor" => {
             let (ns, check) = timed(|| benchcore::int_hash(iters::ISOLATION_ROUNDS));
             report("isolation", ns, 1, check);
@@ -207,6 +214,59 @@ fn child(mode: &str) -> ! {
         }
         _ => std::process::exit(2),
     }
+}
+
+/// The calling thread's context switches so far, voluntary or not.
+fn switches() -> u64 {
+    const SYS_GETRUSAGE: u64 = 165;
+    const RUSAGE_THREAD: u64 = 1;
+    // `struct rusage`: two `timeval`s (4 words), then 14 longs, the last two of which are
+    // `ru_nvcsw` and `ru_nivcsw`.
+    let mut usage = [0_u64; 18];
+    raw_syscall(
+        SYS_GETRUSAGE,
+        RUSAGE_THREAD,
+        usage.as_mut_ptr() as u64,
+        0,
+        0,
+        0,
+    );
+    usage[16] + usage[17]
+}
+
+/// One of two tasks yielding in turn on the one CPU. Linux does not promise that each yield
+/// switches to the other task, so it also says how often that happened.
+fn yields(name: &str) {
+    let before = switches();
+    let (ns, _) = timed(|| {
+        for _ in 0..iters::YIELD {
+            thread::yield_now();
+        }
+        0
+    });
+    let switched = switches() - before;
+    report(name, ns, iters::YIELD, 0);
+    println!(
+        "bench: {name}: switched away {switched} times in {} yields",
+        iters::YIELD
+    );
+}
+
+/// Two processes yield to each other, as on this kernel.
+fn yield_processes() -> bool {
+    let Ok((start, hold)) = std::io::pipe() else {
+        return false;
+    };
+    let children: Vec<_> = (0..2)
+        .map(|_| {
+            let stdin = start.try_clone()?;
+            Command::new(SELF).arg("yield").stdin(stdin).spawn()
+        })
+        .collect();
+    drop(hold);
+    children.into_iter().fold(true, |ok, child| {
+        ok & child.and_then(|mut c| c.wait()).is_ok_and(|s| s.success())
+    })
 }
 
 /// Process start, fault handling and isolation. Ours is driven from the kernel (no spawn system
@@ -293,20 +353,17 @@ fn main() {
     });
     report("sleep_10ms", ns, iters::SLEEP, 0);
 
-    // Two threads yielding in turn on the one CPU: each yield switches to the other thread.
+    benchcore::warm_up();
+    let yielded = yield_processes();
+    // The same with two threads of one process: a switch that keeps the address space.
+    benchcore::warm_up();
     let barrier = Arc::new(Barrier::new(2));
     let workers: Vec<_> = (0..2)
         .map(|_| {
             let barrier = Arc::clone(&barrier);
             thread::spawn(move || {
                 barrier.wait();
-                let (ns, _) = timed(|| {
-                    for _ in 0..iters::YIELD {
-                        thread::yield_now();
-                    }
-                    0
-                });
-                report("yield_switch", ns, iters::YIELD, 0);
+                yields("yield_thread");
             })
         })
         .collect();
@@ -317,7 +374,7 @@ fn main() {
     let blocks = block_scenarios();
     println!(
         "bench: {}",
-        if processes && blocks {
+        if yielded && processes && blocks {
             "done"
         } else {
             "FAILED"

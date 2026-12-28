@@ -3,14 +3,47 @@
 What is done, what is left and how to continue. **Start here when picking the work up again**, and update this file
 whenever a step ends. Details are in the linked documents.
 
-**Last updated:** 2026-12-28. **Now:** faster folder listing and file reads (next section). P3 stays frozen after step P3.3,
-at the owner's request.
+**Last updated:** 2026-12-28. **Now:** corrected benchmarks (next section), waiting to be pushed. P3 stays frozen after
+step P3.3, at the owner's request.
 
-## Now: faster folder listing and file reads
+## Now: corrected benchmarks
 
-Branch `perf/ext2-read-requests`, started from `feat/p3-threads`. It fixes findings F1 and F2 of the
-[performance audit](../research/algorithm-and-performance-audit.md): the kernel asks the disk for the same blocks again
-and again.
+Branch `perf/benchmark-fixes`, started from `perf/ext2-read-requests`. It fixes D1 and D2 of the
+[performance audit](../research/algorithm-and-performance-audit.md): two benchmarks did not measure what they claimed.
+
+| # | Step | State |
+|---|---|---|
+| 1 | Waiting for a process sleeps until it ends, instead of looking every millisecond | Done |
+| 2 | Compare process switches with process switches, and thread switches with thread switches, on both systems | Done |
+| 3 | Test that no wake-up is lost; repair the unreliable check `thread-kill` | Done |
+| 4 | Measure again, against the old kernel and against Linux; correct the documents | Done |
+| 5 | Commit | Done |
+| 6 | Push, after the owner's approval | **Waiting for the owner** |
+
+**Results** on the Mac's own cores (HVF), medians of 10 boots:
+
+| What | Shown before | Now | Linux |
+|---|---|---|---|
+| Start a small process and wait for it | 1,065 us | 71 us | 56 us |
+| Switch between two processes and back | 1.62 times Linux (under TCG) | 343 ns | 816 ns |
+| Switch between two threads and back | not measured | 291 ns | 699 ns |
+
+- The kernel is not slower than Linux at switching: that was a fault of the comparison. Measured alike, it takes less than
+  half the time.
+- A process that faults costs 422 us, of which about 350 are the line printed about it on the serial port.
+- What is still slower than Linux: reading 1 MiB from the disk at once (1.9 times). Cause not measured.
+- `thread-kill` failed now and then because it counted threads while one was still leaving. It now waits first.
+
+**Checks:** 400 host tests, format and lint; the self-test five times on HVF and once under TCG; the 88 disk and program
+checks four times. With one CPU the self-test's `input-reader-race` fails, also on the old kernel: the normal suite always
+uses four. The full `scripts/test-qemu.sh` was not run.
+
+**Next, from the audit:** the slower context switch (F3: 15.5% slower than before threads were added), then F4 and F5.
+
+## Finished: faster folder listing and file reads
+
+Branch `perf/ext2-read-requests`, pushed, no pull request yet. It fixes findings F1 and F2 of the audit: the kernel asked
+the disk for the same blocks again and again.
 
 | # | Step | State |
 |---|---|---|
@@ -22,7 +55,7 @@ and again.
 | 6 | Tests that count disk requests, and tests of the error cases | Done |
 | 7 | Review, QEMU tests, measurements before and after | Done |
 | 8 | Commit | Done |
-| 9 | Push, after the owner's approval | **Waiting for the owner** |
+| 9 | Push | Done |
 
 **Results.** Old is `2b31d8d`. Both versions gave the same bytes in every case. The disk has 1 KiB blocks. Times are
 medians of 10 boots with one CPU on the Mac's own cores (HVF), alternating old and new; the ranges never overlap.
@@ -48,8 +81,6 @@ SMMU and on HVF with four CPUs; `ls` and `cat` in the shell. The full `scripts/t
 - At most 16 open files keep such tables (at most 192 KiB of the heap). The others work as before, only slower.
 - No general disk cache yet: measure first.
 
-**Still open from the audit:** the two benchmark faults (D1, D2), the slower context switch (F3), then F4 and F5.
-
 ## Where we are
 
 | Phase | What it gives | State |
@@ -59,14 +90,14 @@ SMMU and on HVF with four CPUs; `ls` and `cat` in the shell. The full `scripts/t
 | D1, D2 | Drivers that can be removed and bound again, device classes | Done, in `main` |
 | P1 | Reading files from an ext2 disk | Done, in `main` (#31) |
 | P2 | Programs from disk: `spawn`, `wait`, `exec`, `fork` | Done, in `main` (#32) |
-| **P3** | **Threads, futexes, pipes, signals** | **4 of 6 steps done, on `feat/p3-threads`** |
+| **P3** | **Threads, futexes, pipes, signals** | **4 of 6 steps done, in `main` (#33)** |
 | P4 | Users and permissions | Not designed |
 | P5 | Networking | Not designed |
 | D3, P6 | Pixel 6 Pro drivers | Blocked: needs the phone |
 
 ## P3 step by step
 
-Branch `feat/p3-threads`, pushed. There is no pull request yet: it comes when all of P3 is finished.
+P3.0 to P3.3 are in `main` (#33). The rest is frozen and gets a new branch.
 Design: [`threads-pipes-signals.md`](../design/threads-pipes-signals.md).
 
 | Step | What | State | Commit |
@@ -162,8 +193,6 @@ D3.1, reading the device tree and bindings, needs no phone.
 ## Known limits and debts
 
 - Files are read-only. There is no disk cache.
-- The check `thread-kill` failed once on the old kernel (`2b31d8d`, HVF, four CPUs: "threads 7 -> 6"), so it is not always
-  reliable. The cause is not known.
 - Threads stay on the CPU they start on. `exec` beside busy threads can take seconds with one CPU.
 - What a sleeping lock does when its queue is refused memory is not tested.
 - That one load or store of `LDTR`/`STTR` is seen whole, and that `FAR_EL1` names the faulting page of an access across two
@@ -173,7 +202,8 @@ D3.1, reading the device tree and bindings, needs no phone.
 ## How to continue
 
 1. Read this file, then the design of the next step.
-2. `git switch feat/p3-threads`, and check that `git status` is clean.
+2. Start a new branch from `main` once the two `perf/` branches above are merged (until then from `perf/benchmark-fixes`:
+   the design of pipes is not in `main` yet), and check that `git status` is clean.
 3. One step at a time: design, code, review, tests, commit. **Ask the owner before each push.** After a push, rebuild the graph
    (`graphify update .`) and push it as its own commit.
 4. Checks before a commit: `cargo test`, `cargo fmt --all --check`, `cargo kclippy`, `scripts/test-qemu.sh`. Run

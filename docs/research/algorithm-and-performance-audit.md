@@ -114,6 +114,8 @@ The kernel's algorithms are mostly appropriate for its limits (8 CPUs, 512 threa
 | **D1** | `kernel/src/process.rs:1530-1541` | `wait` polls and sleeps 1 ms between looks. Kernel-side process benchmarks measure this interval | 1 |
 | **D2** | `tools/linux-bench/src/main.rs:296-309`; `docs/testing/benchmarks.md` table | `yield_switch` runs two processes here and two threads of one process on Linux | 1 |
 
+**Update, 2026-12-28.** D1 and D2 are fixed; results in [`benchmarks.md`](../testing/benchmarks.md), "Corrected comparison". Measured alike, a yield between two processes takes 0.42 (HVF) and 0.40 (TCG) of Linux's time, so the ratios 1.62 and 1.49 below are withdrawn. The text that follows describes the state before the fix.
+
 **D1.** Under HVF, `proc_spawn_exit` is 1.109 ms and `proc_fault_reap` is 1.103 ms. Two different operations take almost the same time because both are close to the 1 ms sleep. The published Linux ratio of 1.49 for the faulting process therefore includes a waiting cost that Linux does not have. Small real changes can be hidden, or enlarged when they cross a polling boundary: under TCG the difference between `3ea91de` and HEAD was +26.3%, and only +5.0% under HVF. *Fix:* block on process exit, as the `wait` syscall already does.
 
 **D2.** A switch between processes also changes the address space. The published ratio of 1.62 compares unequal work, so it neither proves nor disproves that the switch path is slow. *Fix:* measure both cases on both systems. P3.2 made threads available here.

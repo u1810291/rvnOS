@@ -30,7 +30,8 @@ INIT = re.compile(r"^\[\s*(\d+)\.(\d+)\] Run /init as init process")
 # name -> (label, unit divisor in ns, unit, per-iteration?)
 SCENARIOS = [
     ("syscall_null", "null system call (getpid)", 1, "ns/call", True),
-    ("yield_switch", "context switch (yield, two tasks, one CPU)", 1, "ns/yield", True),
+    ("yield_switch", "yield between two processes, one CPU", 1, "ns/yield", True),
+    ("yield_thread", "yield between two threads of a process, one CPU", 1, "ns/yield", True),
     ("compute_int", "integer hash (10M rounds)", 1, "ns/round", True),
     ("compute_fp", "32x32 f64 matrix product", 1000, "us/product", True),
     ("compute_mem", "sieve below 30000", 1000, "us/sieve", True),
