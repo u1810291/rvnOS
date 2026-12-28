@@ -3,7 +3,7 @@
 What is done, what is left and how to continue. **Start here when picking the work up again**, and update this file
 whenever a step ends. Details are in the linked documents.
 
-**Last updated:** 2026-12-28. **Now:** faster context switch (next section), waiting to be pushed. P3 stays frozen after
+**Last updated:** 2026-12-28. **Now:** faster context switch (next section), pushed, pull request open. P3 stays frozen after
 step P3.3, at the owner's request.
 
 ## Now: faster context switch
@@ -20,7 +20,8 @@ added.
 | 4 | Keep a thread's saved state in the scheduler: one lock and one search less | Done |
 | 5 | Tests, review, measurements | Done |
 | 6 | Commit | Done |
-| 7 | Push, after the owner's approval | **Waiting for the owner** |
+| 7 | Push; pull request into `main` with all three `perf/` branches | Done |
+| 8 | Full test suite before the merge | **Not started** |
 
 **Results** on the Mac's own cores (HVF), medians of 12 boots, ns for a switch there and back:
 
