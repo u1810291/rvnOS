@@ -8,7 +8,7 @@ step P3.3, at the owner's request.
 
 ## Now: faster context switch
 
-Branch `perf/context-switch`, started from `perf/benchmark-fixes`. It fixes F3 of the
+Branch `perf/context-switch`. It fixes F3 of the
 [performance audit](../research/algorithm-and-performance-audit.md): switching became slower when processes and threads were
 added.
 
@@ -20,7 +20,7 @@ added.
 | 4 | Keep a thread's saved state in the scheduler: one lock and one search less | Done |
 | 5 | Tests, review, measurements | Done |
 | 6 | Commit | Done |
-| 7 | Push; pull request into `main` with all three `perf/` branches | Done |
+| 7 | Push and pull request into `main` | Done |
 | 8 | Full test suite before the merge | **Not started** |
 
 **Results** on the Mac's own cores (HVF), medians of 12 boots, ns for a switch there and back:
@@ -41,7 +41,7 @@ on HVF (twice) and with one CPU; 1,000,000 wake-ups between CPUs, none lost. The
 
 ## Finished: corrected benchmarks
 
-Branch `perf/benchmark-fixes`, started from `perf/ext2-read-requests`. It fixes D1 and D2 of the
+In `main` (#36). It fixes D1 and D2 of the
 [performance audit](../research/algorithm-and-performance-audit.md): two benchmarks did not measure what they claimed.
 
 | # | Step | State |
@@ -73,7 +73,7 @@ uses four. The full `scripts/test-qemu.sh` was not run.
 
 ## Finished: faster folder listing and file reads
 
-Branch `perf/ext2-read-requests`, pushed, no pull request yet. It fixes findings F1 and F2 of the audit: the kernel asked
+In `main` (#35). It fixes findings F1 and F2 of the audit: the kernel asked
 the disk for the same blocks again and again.
 
 | # | Step | State |
@@ -233,8 +233,7 @@ D3.1, reading the device tree and bindings, needs no phone.
 ## How to continue
 
 1. Read this file, then the design of the next step.
-2. Start a new branch from `main` once the three `perf/` branches above are merged (until then from the last of
-   them, `perf/context-switch`), and check that `git status` is clean.
+2. Start a new branch from `main` once `perf/context-switch` is merged, and check that `git status` is clean.
 3. One step at a time: design, code, review, tests, commit. **Ask the owner before each push.** After a push, rebuild the graph
    (`graphify update .`) and push it as its own commit.
 4. Checks before a commit: `cargo test`, `cargo fmt --all --check`, `cargo kclippy`, `scripts/test-qemu.sh`. Run
