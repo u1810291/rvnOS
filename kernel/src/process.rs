@@ -29,6 +29,10 @@
 //! `fb_map`), so that nothing changes in between. `exec` has no other thread to fear by the time
 //! it switches. Memory safety does not depend on the lock.
 //!
+//! `futex_wait` and `futex_wake` let threads of a process sleep until another has changed a word of
+//! their memory. The queue is in the process table; the word is read and written with one access
+//! (`kcore::user::load_u32`), never under the table's lock.
+//!
 //! A process is a child of the process that spawned it, or of the kernel. A parent takes its
 //! child's status with `wait`; the kernel's own callers with [`reap`] (`crates/proctable`).
 //!
@@ -42,7 +46,7 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 
 use kcore::exception::{Esr, TrapFrame, UserFault};
 use kcore::mm::{
@@ -52,7 +56,7 @@ use kcore::sync::IrqCell;
 use kcore::try_arc::TryArc;
 use mm::paging::Attributes;
 use proc::{ArgBlock, ArgError, Name};
-use proctable::{AddError, Exec, InsertError, Key, Left, Table, Wait};
+use proctable::{AddError, Exec, Futex, InsertError, Key, Left, Table, Wait};
 use vfs::{Descriptors, OpenFile, PATH_MAX};
 
 use crate::fs::File;
@@ -148,14 +152,26 @@ pub mod sys {
     /// thread_create(entry, stack, arg, tls, tid_address): a new thread of the process, which
     /// starts at `entry` with stack pointer `stack`, x0 = `arg`, TPIDR_EL0 = `tls` and every
     /// other register zero. Returns its id. The id, a u32, is also written to `tid_address` (0:
-    /// not wanted) before the thread runs, and 0 when it ends. `EINVAL` for an `entry` or
-    /// `stack` outside user space, a `stack` not 16-byte or a `tid_address` not 4-byte aligned;
-    /// `EFAULT` if the id cannot be written; `EAGAIN` at the limit of threads; `ENOMEM`.
+    /// not wanted) before the thread runs, and 0 when it ends, when all that wait there with
+    /// [`FUTEX_WAIT`] are woken. `EINVAL` for an `entry` or `stack` outside user space, a `stack`
+    /// not 16-byte or a `tid_address` not 4-byte aligned; `EFAULT` if the id cannot be written;
+    /// `EAGAIN` at the limit of threads; `ENOMEM`.
     pub const THREAD_CREATE: u64 = 23;
     /// thread_exit(): ends the calling thread; the process, with status 0, if it was the last.
     pub const THREAD_EXIT: u64 = 24;
     /// gettid(): the calling thread's id.
     pub const GETTID: u64 = 25;
+    /// futex_wait(address, expected, timeout_ms): sleeps if the u32 at `address` is `expected`,
+    /// until a [`FUTEX_WAKE`] there chooses this thread, which gives 0. `EAGAIN` if the word is
+    /// something else; `ETIMEDOUT` after at least `timeout_ms` milliseconds (0: without
+    /// sleeping; `u64::MAX`: never). `EINVAL` for an address not 4-byte aligned or an `expected`
+    /// over 32 bits, `EFAULT` if the word cannot be read. No other wake-up shows, but the word
+    /// may have changed again since: look at it after every return.
+    pub const FUTEX_WAIT: u64 = 26;
+    /// futex_wake(address, count): wakes up to `count` threads of the process that wait at
+    /// `address`, the longest waiting first; returns how many. The word is not looked at.
+    /// `EINVAL` for an address not 4-byte aligned, `EFAULT` outside user space.
+    pub const FUTEX_WAKE: u64 = 27;
     /// pan_probe(addr): self-test only (refused unless the self-test enabled it). Makes the
     /// kernel read `addr` with an ordinary load; returns 1 if that faulted (PAN working), 0
     /// if it succeeded.
@@ -180,6 +196,7 @@ pub mod sys {
     pub const ENODEV: i64 = -19;
     pub const EINVAL: i64 = -22;
     pub const ENOSYS: i64 = -38;
+    pub const ETIMEDOUT: i64 = -110;
 }
 
 /// Events copied out per `read_input` call at most.
@@ -775,8 +792,10 @@ fn leave(cause: Option<Status>) -> ! {
         }
         let address = PROCS.with(|p| p.tid_address(me.pid, me.key));
         if address != 0 {
-            // The program may have unmapped it.
-            let _ = kcore::user::copy_to_user(address, &0u32.to_le_bytes());
+            // Whoever sees the 0 also sees all that this thread wrote: the store alone has no
+            // order with what came before it.
+            fence(Ordering::SeqCst);
+            clear_tid(me.pid, address);
         }
         // The address space goes before the thread is off the list. So whoever learns that the
         // process has ended, or that `exec` is alone, finds the memory free and, as dropping
@@ -871,6 +890,8 @@ fn syscall(frame: &mut TrapFrame) {
             sys_thread_create(a0, a1, a2, a3, frame.x[4]).unwrap_or_else(|errno| errno)
         }
         sys::THREAD_EXIT => leave(None),
+        sys::FUTEX_WAIT => sys_futex_wait(a0, a1, a2).unwrap_or_else(|errno| errno),
+        sys::FUTEX_WAKE => sys_futex_wake(a0, a1).unwrap_or_else(|errno| errno),
         sys::GETTID => sched::current().map_or(sys::EINVAL, |tid| tid as i64),
         sys::PAN_PROBE if PAN_PROBE_ENABLED.load(Ordering::Relaxed) => {
             i64::from(kcore::user::privileged_read_faults(a0))
@@ -1066,7 +1087,7 @@ fn sys_thread_create(
             })?;
         Ok::<_, i64>((key, p.get(me.pid).map_or(Name::UNKNOWN, |p| p.name)))
     })?;
-    let made = make_thread(key, name, aspace, tid_address);
+    let made = make_thread(me.pid, key, name, aspace, tid_address);
     if made.is_err() {
         drop(PROCS.with(|p| p.cancel(me.pid, key)));
     }
@@ -1076,6 +1097,7 @@ fn sys_thread_create(
 /// The part of `thread_create` after the new thread has its place in the table, which the caller
 /// takes back on an error.
 fn make_thread(
+    pid: Pid,
     key: Key,
     name: Name,
     aspace: Arc<AddressSpace>,
@@ -1084,20 +1106,106 @@ fn make_thread(
     heap_reserve().map_err(SpawnError::errno)?;
     let tid = sched::claim_tid(MAX_SYSTEM_THREADS).ok_or(sys::EAGAIN)?;
     let number = u32::try_from(tid).map_err(|_| sys::EAGAIN)?;
-    let report = |number: u32| match tid_address {
-        0 => Ok(()),
-        at => kcore::user::copy_to_user(at, &number.to_le_bytes()),
-    };
-    report(number).map_err(|_| sys::EFAULT)?;
+    if tid_address != 0 {
+        kcore::user::store_u32(tid_address, number).map_err(|_| sys::EFAULT)?;
+    }
     let cpu = match THREAD_CPU.load(Ordering::Relaxed) {
         usize::MAX => next_cpu(),
         cpu => cpu,
     };
     if sched::spawn_claimed(tid, cpu, name, user_thread, key as usize, aspace).is_none() {
-        let _ = report(0); // no thread will
+        if tid_address != 0 {
+            clear_tid(pid, tid_address); // no thread will
+        }
         return Err(sys::EAGAIN);
     }
     Ok(i64::from(number))
+}
+
+/// Writes 0 to the thread id at `address` and wakes all that wait for that.
+fn clear_tid(pid: Pid, address: u64) {
+    // The program may have unmapped it. Who waits there is woken all the same.
+    let _ = kcore::user::store_u32(address, 0);
+    futex_wake(pid, address, usize::MAX);
+}
+
+/// The errno of an address that cannot be a futex's, whatever is mapped there.
+fn futex_address(address: u64) -> Result<(), i64> {
+    if !address.is_multiple_of(4) {
+        return Err(sys::EINVAL);
+    }
+    if !(USER_BASE..USER_TOP).contains(&address) {
+        return Err(sys::EFAULT);
+    }
+    Ok(())
+}
+
+/// The `futex_wait` call. The thread enters the queue before it reads the word, so that a waker
+/// which changes the word and then looks at the queue finds it there, or has changed the word
+/// before it is read. From then on it may be chosen and counted at any moment: every way out asks,
+/// and says "woken" if it was.
+fn sys_futex_wait(address: u64, expected: u64, timeout_ms: u64) -> Result<i64, i64> {
+    let expected = u32::try_from(expected).map_err(|_| sys::EINVAL)?;
+    futex_address(address)?;
+    let me = me().ok_or(sys::EINVAL)?;
+    // The last counter value is never reached.
+    let until = match timeout_ms {
+        u64::MAX => u64::MAX,
+        ms => sched::deadline_in(ms),
+    };
+    if !PROCS.with(|p| p.futex_enter(me.pid, me.key, address)) {
+        return Err(sys::EINTR); // it ends on the way back to EL0
+    }
+    let give_up = |errno| match PROCS.with(|p| p.futex_cancel(me.pid, me.key)) {
+        true => Ok(0),
+        false => Err(errno),
+    };
+    // Orders the entry in the queue before the load of the word, as the one in `futex_wake` does
+    // the program's change of the word before the look at the queue. With only a release between
+    // them, as in the unlock, the load could move up into the locked section, before the entry.
+    // It could not move above the lock's acquire, and both sides take the lock, so that alone
+    // would do: whoever is second under the lock sees what the first did before its unlock. With
+    // the barriers the rule does not depend on how the table is locked.
+    fence(Ordering::SeqCst);
+    match kcore::user::load_u32(address) {
+        Ok(value) if value == expected => {}
+        Ok(_) => return give_up(sys::EAGAIN),
+        Err(_) => return give_up(sys::EFAULT),
+    }
+    loop {
+        // Whoever changes this flags the thread under the same lock, and the wake-up stays with
+        // it if it is not asleep yet. Any other wake-up only makes it look again.
+        match PROCS.with(|p| p.futex_state(me.pid, me.key)) {
+            Futex::Chosen => return Ok(0),
+            Futex::Leaving => return give_up(sys::EINTR),
+            Futex::Waiting => {}
+        }
+        if until == u64::MAX {
+            sched::park();
+        } else if kcore::timer::counter() < until {
+            sched::park_until(until);
+        } else {
+            return give_up(sys::ETIMEDOUT);
+        }
+    }
+}
+
+/// The `futex_wake` call.
+fn sys_futex_wake(address: u64, count: u64) -> Result<i64, i64> {
+    futex_address(address)?;
+    let pid = current_pid().ok_or(sys::EINVAL)?;
+    let count = usize::try_from(count).unwrap_or(usize::MAX);
+    Ok(futex_wake(pid, address, count) as i64)
+}
+
+/// Wakes up to `count` threads of `pid` that wait at `address`; how many. The caller, or its
+/// program, has changed the word before.
+fn futex_wake(pid: Pid, address: u64, count: usize) -> usize {
+    // That change before the look at the queue: see `sys_futex_wait`.
+    fence(Ordering::SeqCst);
+    let woken = PROCS.with(|p| p.futex_wake(pid, address, count));
+    wake_flagged();
+    woken
 }
 
 /// The calling process's address space and its lock.

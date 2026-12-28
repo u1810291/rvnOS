@@ -286,6 +286,9 @@ routines use `LDTR`/`STTR`, which PAN does not affect.
   - `thread_create(entry, stack, arg, tls, tid_address)`, `thread_exit` and `gettid`: up to 64
     threads in a process, or `threads=N` on the command line
     ([`threads-pipes-signals.md`](threads-pipes-signals.md)). `exit`, a fault or a kill ends all;
+  - `futex_wait(address, expected, timeout_ms)` and `futex_wake(address, count)`: sleep until another
+    thread of the process has changed a word; `ulib` has a mutex, a condition variable and `join` on
+    them;
   - `map(len)` and `unmap(addr, len)`: zeroed pages at an address the kernel chooses;
   - `read_input`: blocking, evdev-style events stamped in µs since kernel entry;
   - `display_info`;

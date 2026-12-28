@@ -303,8 +303,9 @@ pub fn next_wake(cpu: usize) -> Option<u64> {
     SCHED.with(|s| s.as_ref().and_then(|s| s.next_wake(cpu)))
 }
 
-/// The counter value `ms` milliseconds from now, rounded up to a whole counter tick.
-fn deadline_in(ms: u64) -> u64 {
+/// The counter value `ms` milliseconds from now, rounded up to a whole counter tick; the last one
+/// there is if that is past it.
+pub fn deadline_in(ms: u64) -> u64 {
     let freq = u128::from(kcore::timer::frequency());
     let ticks = (u128::from(ms) * freq).div_ceil(1000);
     kcore::timer::counter().saturating_add(u64::try_from(ticks).unwrap_or(u64::MAX))
@@ -398,9 +399,13 @@ pub fn park() {
 /// have passed (an absolute counter deadline, as in [`sleep_ms`]). Callers re-check their
 /// condition.
 pub fn park_timeout(ms: u64) {
+    park_until(deadline_in(ms));
+}
+
+/// [`park_timeout`] with the deadline as a counter value.
+pub fn park_until(until: u64) {
     let cpu = kcore::cpu::id();
     kcore::irq::without_interrupts(|| {
-        let until = deadline_in(ms);
         if SCHED.with(|s| s.as_mut().map(|s| s.block_current_until(cpu, until))) == Some(Ok(true)) {
             crate::tick::arm_wake(until);
             reschedule();

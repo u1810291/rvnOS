@@ -1,5 +1,5 @@
 //! The threads of one process: who they are, whether they must leave, and who is to be woken
-//! (docs/design/threads-pipes-signals.md, P3.2).
+//! (docs/design/threads-pipes-signals.md, P3.2 and P3.3).
 
 use alloc::vec::Vec;
 
@@ -37,6 +37,23 @@ pub enum Left<S> {
     Last(S),
 }
 
+/// How a thread stands that has called [`Table::futex_enter`](crate::Table::futex_enter).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Futex {
+    /// Nobody has chosen it. It is flagged to be woken when that, or whether it must leave, changes.
+    Waiting,
+    /// A waker has chosen it, and counted it.
+    Chosen,
+    /// The caller must leave its process, and was not chosen.
+    Leaving,
+}
+
+/// Where a member waits, and its place among all that wait.
+struct Place {
+    address: u64,
+    order: u64,
+}
+
 struct Member<T, M> {
     key: Key,
     /// Once it runs.
@@ -46,6 +63,8 @@ struct Member<T, M> {
     tid_address: u64,
     /// Sleeps in `wait`, or is about to.
     waiting: bool,
+    /// Waits at a futex and has not been chosen by a waker.
+    futex: Option<Place>,
     /// To be woken.
     wake: bool,
 }
@@ -58,6 +77,8 @@ pub(crate) struct Members<S, T, M> {
     exec: Option<Key>,
     /// Whether any `wake` flag may be set, so that most processes need no search.
     flagged: bool,
+    /// The last order number given to one that waits at a futex. Never reused.
+    last_order: u64,
 }
 
 impl<S: Copy, T: Copy, M> Members<S, T, M> {
@@ -67,6 +88,7 @@ impl<S: Copy, T: Copy, M> Members<S, T, M> {
             ending: None,
             exec: None,
             flagged: false,
+            last_order: 0,
         }
     }
 
@@ -117,6 +139,7 @@ impl<S: Copy, T: Copy, M> Members<S, T, M> {
             start: Some(start),
             tid_address,
             waiting: false,
+            futex: None,
             wake: false,
         });
         Ok(())
@@ -209,6 +232,55 @@ impl<S: Copy, T: Copy, M> Members<S, T, M> {
         for m in &mut self.list {
             m.waiting = false;
         }
+    }
+
+    /// `false`, with nothing recorded, if the member must leave.
+    pub fn futex_enter(&mut self, key: Key, address: u64) -> bool {
+        if self.must_leave(key) {
+            return false;
+        }
+        let order = self.last_order + 1;
+        let Some(m) = self.find(key) else {
+            return false;
+        };
+        m.futex = Some(Place { address, order });
+        self.last_order = order;
+        true
+    }
+
+    pub fn futex_state(&self, key: Key) -> Futex {
+        match self.list.iter().find(|m| m.key == key) {
+            Some(m) if m.futex.is_none() => Futex::Chosen,
+            Some(_) if !self.must_leave(key) => Futex::Waiting,
+            _ => Futex::Leaving,
+        }
+    }
+
+    pub fn futex_cancel(&mut self, key: Key) -> bool {
+        self.find(key).is_some_and(|m| m.futex.take().is_none())
+    }
+
+    pub fn futex_wake(&mut self, address: u64, count: usize) -> usize {
+        let mut chosen = 0;
+        while chosen < count {
+            let waiting = self.list.iter_mut().filter_map(|m| {
+                let place = m.futex.as_ref().filter(|p| p.address == address)?;
+                Some((place.order, m))
+            });
+            let Some((_, m)) = waiting.min_by_key(|(order, _)| *order) else {
+                break;
+            };
+            m.futex = None;
+            m.wake = true;
+            self.flagged = true;
+            chosen += 1;
+        }
+        chosen
+    }
+
+    #[cfg(test)]
+    pub fn futex_waiters(&self) -> usize {
+        self.list.iter().filter(|m| m.futex.is_some()).count()
     }
 
     pub fn next_wake(&mut self) -> Option<T> {

@@ -172,7 +172,10 @@ fs_rows() { # reads $log
     map-churn map-oom map-freed-at-wait thread-basic thread-memory thread-tid thread-causes \
     thread-wait thread-limits thread-errors thread-fork thread-exit-first thread-exit-last \
     thread-end-exit thread-end-fault thread-end-kill thread-exec-main thread-exec-other \
-    thread-exec-race thread-end-left thread-kill thread-churn thread-system-limit fs-unbind; do
+    thread-exec-race thread-end-left thread-kill thread-churn thread-system-limit futex-errors \
+    futex-huge futex-order futex-apart futex-hand-over futex-one-cpu futex-race futex-mutex \
+    futex-condvar futex-join futex-fork futex-end-exit futex-end-fault futex-end-exec \
+    futex-end-kill futex-last futex-churn fs-unbind; do
     grep -q "TEST $test: PASS" "$log" || return 1
   done
   # Without a display these say they were skipped.
@@ -215,7 +218,7 @@ if [[ $root_image == 1 ]]; then
     cp "$fs_image" "$OUT/ext2.img"
     scripts/qemu.sh --smp "$cpus" --devices --disk "$OUT/ext2.img" --append "$append" --timeout 400 </dev/null >"$log" 2>&1 || status=$?
     check "files and programs from disk ($name)" \
-      '[[ $status -eq 0 ]] && grep -q "FSTEST: PASS" "$log" && ! grep -q "KERNEL PANIC" "$log" && if [[ $cpus == 1 ]]; then fs_rows; else grep -q "TEST thread-off: PASS" "$log" && grep -q "threads    : at most 1 per process" "$log"; fi'
+      '[[ $status -eq 0 ]] && grep -q "FSTEST: PASS" "$log" && ! grep -q "KERNEL PANIC" "$log" && if [[ $cpus == 1 ]]; then fs_rows; else grep -q "TEST thread-off: PASS" "$log" && grep -q "TEST futex-off: PASS" "$log" && grep -q "threads    : at most 1 per process" "$log"; fi'
   done
 
   # A normal boot: init comes from the disk. The timeout ends it (status 142).

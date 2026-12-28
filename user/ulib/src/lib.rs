@@ -10,7 +10,11 @@
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+pub mod sync;
+
 pub mod sys {
+    use core::sync::atomic::AtomicU32;
+
     pub const EXIT: u64 = 0;
     pub const WRITE: u64 = 1;
     pub const YIELD: u64 = 2;
@@ -37,6 +41,8 @@ pub mod sys {
     pub const THREAD_CREATE: u64 = 23;
     pub const THREAD_EXIT: u64 = 24;
     pub const GETTID: u64 = 25;
+    pub const FUTEX_WAIT: u64 = 26;
+    pub const FUTEX_WAKE: u64 = 27;
     pub const PAN_PROBE: u64 = 0x100;
 
     pub const ENOENT: i64 = -2;
@@ -70,6 +76,7 @@ pub mod sys {
     pub const ENODEV: i64 = -19;
     pub const EINVAL: i64 = -22;
     pub const ENOSYS: i64 = -38;
+    pub const ETIMEDOUT: i64 = -110;
 
     /// evdev event types (Linux `include/uapi/linux/input-event-codes.h`).
     pub const EV_SYN: u16 = 0;
@@ -300,6 +307,32 @@ pub mod sys {
         syscall5(THREAD_CREATE, entry, stack, arg, tls, tid_address)
     }
 
+    /// `futex_wait`: no time limit.
+    pub const FOREVER: u64 = u64::MAX;
+
+    /// Sleeps while `word` is `expected`, until [`futex_wake`] chooses this thread: 0. Otherwise
+    /// `EAGAIN`, the word is something else, or `ETIMEDOUT`, at least `timeout_ms` milliseconds
+    /// have passed (0: without sleeping). Look at the word again after every return.
+    pub fn futex_wait(word: &AtomicU32, expected: u32, timeout_ms: u64) -> i64 {
+        futex_wait_raw(word.as_ptr() as u64, expected.into(), timeout_ms)
+    }
+
+    /// `futex_wait` with an arbitrary address and expected value.
+    pub fn futex_wait_raw(address: u64, expected: u64, timeout_ms: u64) -> i64 {
+        syscall(FUTEX_WAIT, address, expected, timeout_ms)
+    }
+
+    /// Wakes up to `count` threads of this process that sleep at `word`, the longest waiting
+    /// first; how many. Change the word before.
+    pub fn futex_wake(word: &AtomicU32, count: u64) -> i64 {
+        futex_wake_raw(word.as_ptr() as u64, count)
+    }
+
+    /// `futex_wake` with an arbitrary address.
+    pub fn futex_wake_raw(address: u64, count: u64) -> i64 {
+        syscall(FUTEX_WAKE, address, count, 0)
+    }
+
     /// `wait`: any child.
     pub const ANY: i64 = -1;
 
@@ -437,15 +470,51 @@ macro_rules! println {
 /// Threads of this process. They share its memory: data they pass to each other goes through
 /// statics with atomics, or through a [`mem::Mapping`].
 pub mod thread {
+    use core::sync::atomic::{AtomicU32, Ordering};
+
     use super::mem::Mapping;
     use super::sys;
 
     /// Runs `entry(arg)` in a new thread on `stack`, which must stay mapped, and unused by
     /// others, until the thread has ended. The thread's id, or the errno.
     pub fn spawn(entry: extern "C" fn(u64) -> !, stack: &Mapping, arg: u64) -> Result<u32, i64> {
+        spawn_at(entry, stack, arg, 0)
+    }
+
+    /// [`spawn`] for a thread to be waited for with [`join`]. `id` holds its id until it has ended,
+    /// then 0; one word for each such thread at a time. It is static, as the kernel writes to it
+    /// whenever the thread ends.
+    pub fn spawn_joinable(
+        entry: extern "C" fn(u64) -> !,
+        stack: &Mapping,
+        arg: u64,
+        id: &'static AtomicU32,
+    ) -> Result<u32, i64> {
+        spawn_at(entry, stack, arg, id.as_ptr() as u64)
+    }
+
+    fn spawn_at(
+        entry: extern "C" fn(u64) -> !,
+        stack: &Mapping,
+        arg: u64,
+        id: u64,
+    ) -> Result<u32, i64> {
         let top = stack.address() + stack.bytes();
-        let r = sys::thread_create(entry as usize as u64, top, arg, 0, 0);
+        let r = sys::thread_create(entry as usize as u64, top, arg, 0, id);
         if r < 0 { Err(r) } else { Ok(r as u32) }
+    }
+
+    /// Sleeps until the thread that [`spawn_joinable`] gave `id` has ended. Then all it wrote is
+    /// visible to the caller, and its stack may be unmapped or used again. Several threads may
+    /// wait for one.
+    pub fn join(id: &AtomicU32) {
+        loop {
+            // Acquire: the kernel writes the 0 after a barrier that follows all the thread did.
+            match id.load(Ordering::Acquire) {
+                0 => return,
+                running => sys::futex_wait(id, running, sys::FOREVER),
+            };
+        }
     }
 
     /// Ends the calling thread, and the process, with exit code 0, if it is the last one.

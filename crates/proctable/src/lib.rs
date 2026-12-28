@@ -24,7 +24,7 @@ pub mod members;
 use alloc::vec::Vec;
 
 use members::Members;
-pub use members::{AddError, Exec, Key, Left};
+pub use members::{AddError, Exec, Futex, Key, Left};
 
 pub type Pid = u64;
 
@@ -399,6 +399,34 @@ impl<P, S: Copy, T: Copy, M> Table<P, S, T, M> {
     pub fn leave(&mut self, pid: Pid, key: Key, otherwise: S) -> Left<S> {
         self.entry_mut(pid)
             .map_or(Left::Others, |e| e.members.leave(key, otherwise))
+    }
+
+    /// The thread `key` waits at the futex `address` from now on: whoever wakes there may choose
+    /// it. `false`, with nothing recorded, if it must leave. It then asks [`Self::futex_state`]
+    /// before every sleep, and leaves with [`Self::futex_cancel`] unless it was chosen.
+    pub fn futex_enter(&mut self, pid: Pid, key: Key, address: u64) -> bool {
+        self.entry_mut(pid)
+            .is_some_and(|e| e.members.futex_enter(key, address))
+    }
+
+    /// How the thread `key` stands after [`Self::futex_enter`].
+    pub fn futex_state(&self, pid: Pid, key: Key) -> Futex {
+        self.entry(pid)
+            .map_or(Futex::Leaving, |e| e.members.futex_state(key))
+    }
+
+    /// The thread `key` waits no more. Whether a waker had chosen it already: that wake was
+    /// counted, so the caller must report it as one.
+    pub fn futex_cancel(&mut self, pid: Pid, key: Key) -> bool {
+        self.entry_mut(pid)
+            .is_some_and(|e| e.members.futex_cancel(key))
+    }
+
+    /// Chooses up to `count` threads of `pid` that wait at exactly `address`, the longest waiting
+    /// first, and flags them to be woken. How many.
+    pub fn futex_wake(&mut self, pid: Pid, address: u64, count: usize) -> usize {
+        self.entry_mut(pid)
+            .map_or(0, |e| e.members.futex_wake(address, count))
     }
 
     /// Takes the flag off one thread to be woken and returns it, to be woken with no lock held.

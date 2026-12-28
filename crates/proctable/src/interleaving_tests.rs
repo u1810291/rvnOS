@@ -5,6 +5,8 @@ use super::*;
 
 const LIMIT: usize = 5;
 const PROCESSES: usize = 12;
+/// Futex addresses. Every process uses the same ones.
+const ADDRESSES: u64 = 2;
 
 type T = Table<(), u32, usize, ()>;
 
@@ -23,6 +25,11 @@ enum At {
     Taken(Pid),
     ExecSoon,
     ExecAsleep,
+    /// Has entered the queue of this futex address, and has not compared the word.
+    FutexEntered(u64),
+    /// Told to sleep there, and not asleep yet.
+    FutexSoon(u64),
+    FutexAsleep(u64),
     /// Has left as the last one, and has not published that.
     Last,
     Gone,
@@ -34,6 +41,10 @@ struct Thread {
     at: At,
     /// A wake-up that came while it was awake.
     token: bool,
+    /// Its place among all that ever entered a futex queue.
+    entered: u64,
+    /// A waker has counted it, and it has not returned yet.
+    chosen: bool,
 }
 
 struct Process {
@@ -54,6 +65,13 @@ struct World {
     reported: Vec<Pid>,
     execs: usize,
     given_back: usize,
+    /// The last place in a futex queue given out.
+    entered: u64,
+    /// Threads chosen by a futex waker, and those of them that returned "woken".
+    chosen: usize,
+    woken: usize,
+    /// Those of them that found another value, or ran out of time, after they were chosen.
+    late: usize,
     /// No process is started any more.
     closing: bool,
 }
@@ -90,6 +108,8 @@ impl World {
             key,
             at: At::New,
             token: false,
+            entered: 0,
+            chosen: false,
         });
     }
 
@@ -115,6 +135,7 @@ impl World {
         match thread.at {
             At::WaitAsleep(which) => thread.at = At::WaitSoon(which),
             At::ExecAsleep => thread.at = At::ExecSoon,
+            At::FutexAsleep(at) => thread.at = At::FutexSoon(at),
             At::Gone | At::Last => {}
             _ => thread.token = true,
         }
@@ -123,8 +144,57 @@ impl World {
             self.look(tid, which);
         } else if thread.at == At::ExecSoon {
             self.look_exec(tid);
+        } else if let At::FutexSoon(at) = thread.at {
+            self.look_futex(tid, at);
         }
         true
+    }
+
+    /// The thread stops waiting at a futex: whether it returns "woken".
+    fn cancel_futex(&mut self, tid: usize) -> bool {
+        let thread = &mut self.threads[tid];
+        let chosen = self.t.futex_cancel(thread.pid, thread.key);
+        assert_eq!(chosen, thread.chosen, "a wake lost or made up");
+        thread.at = At::Kernel;
+        thread.chosen = false;
+        self.woken += usize::from(chosen);
+        chosen
+    }
+
+    fn look_futex(&mut self, tid: usize, at: u64) {
+        let (pid, key) = (self.threads[tid].pid, self.threads[tid].key);
+        match self.t.futex_state(pid, key) {
+            Futex::Chosen => assert!(self.cancel_futex(tid)),
+            Futex::Leaving => {
+                assert!(self.t.must_leave(pid, key));
+                assert!(!self.cancel_futex(tid));
+            }
+            Futex::Waiting => {
+                assert!(!self.t.must_leave(pid, key) && !self.threads[tid].chosen);
+                self.threads[tid].at = At::FutexSoon(at);
+            }
+        }
+    }
+
+    /// A program wakes up to `count` threads that wait at `at`: those that entered first, and no
+    /// others.
+    fn wake_futex(&mut self, pid: Pid, at: u64, count: usize) {
+        let mut waiting: Vec<(u64, usize)> = Vec::new();
+        for (tid, t) in self.threads.iter().enumerate() {
+            let there = [At::FutexEntered(at), At::FutexSoon(at), At::FutexAsleep(at)];
+            if t.pid == pid && there.contains(&t.at) && !t.chosen {
+                waiting.push((t.entered, tid));
+            }
+        }
+        waiting.sort_unstable();
+        waiting.truncate(count);
+        assert_eq!(self.t.futex_wake(pid, at, count), waiting.len());
+        self.chosen += waiting.len();
+        for (_, tid) in waiting {
+            self.threads[tid].chosen = true;
+            let key = self.threads[tid].key;
+            assert_eq!(self.t.futex_state(pid, key), Futex::Chosen);
+        }
     }
 
     fn look(&mut self, tid: usize, which: Option<Pid>) {
@@ -228,6 +298,22 @@ impl World {
                 while self.t.collect().is_some() {}
                 self.threads[tid].at = At::Gone;
             }
+            At::FutexEntered(at) => match self.random(4) {
+                0 => self.late += usize::from(self.cancel_futex(tid)), // another value
+                _ => self.look_futex(tid, at),
+            },
+            At::FutexSoon(at) => {
+                if core::mem::take(&mut self.threads[tid].token) {
+                    self.look_futex(tid, at);
+                } else {
+                    self.threads[tid].at = At::FutexAsleep(at);
+                }
+            }
+            At::FutexAsleep(_) => {
+                if self.random(8) == 0 {
+                    self.late += usize::from(self.cancel_futex(tid)); // out of time
+                }
+            }
             At::WaitAsleep(_) | At::ExecAsleep | At::Gone => {}
         }
     }
@@ -236,7 +322,7 @@ impl World {
     fn call(&mut self, tid: usize) {
         let (pid, key) = (self.threads[tid].pid, self.threads[tid].key);
         self.threads[tid].at = At::Kernel;
-        match self.random(16) {
+        match self.random(24) {
             0..=3 => {
                 let others = self.t.members(pid);
                 match self.t.add(pid, (), 4, LIMIT) {
@@ -270,6 +356,21 @@ impl World {
                 }
             }
             13 | 14 => self.leave(tid),
+            16..=19 => {
+                let at = 4 * (1 + self.random(ADDRESSES as usize) as u64);
+                let leaving = self.t.must_leave(pid, key);
+                assert_eq!(self.t.futex_enter(pid, key, at), !leaving);
+                if !leaving {
+                    self.entered += 1;
+                    self.threads[tid].entered = self.entered;
+                    self.threads[tid].at = At::FutexEntered(at);
+                }
+            }
+            20..=23 => {
+                let at = 4 * (1 + self.random(ADDRESSES as usize) as u64);
+                let count = self.random(4);
+                self.wake_futex(pid, at, count);
+            }
             _ => {
                 self.end(pid, Some(key));
                 self.leave(tid);
@@ -300,6 +401,14 @@ impl World {
                     assert!(self.t.members(thread.pid) > 1, "{tid} waits for nobody");
                     continue;
                 }
+                At::FutexAsleep(_) => {
+                    assert!(!thread.token && !thread.chosen, "{tid} sleeps on");
+                    assert!(
+                        !self.t.must_leave(thread.pid, thread.key),
+                        "{tid} sleeps on"
+                    );
+                    continue;
+                }
                 _ => continue,
             };
             assert!(
@@ -318,7 +427,7 @@ impl World {
     }
 }
 
-fn run(seed: u64) -> (usize, usize, usize) {
+fn run(seed: u64) -> [usize; 6] {
     let mut w = World {
         t: T::new(),
         threads: Vec::new(),
@@ -328,6 +437,10 @@ fn run(seed: u64) -> (usize, usize, usize) {
         reported: Vec::new(),
         execs: 0,
         given_back: 0,
+        entered: 0,
+        chosen: 0,
+        woken: 0,
+        late: 0,
         closing: false,
     };
     for step in 0..3000 {
@@ -378,19 +491,30 @@ fn run(seed: u64) -> (usize, usize, usize) {
     for p in &w.processes {
         assert!(p.published.is_some() && p.published == p.first_cause);
     }
-    (w.reported.len(), w.execs, w.given_back)
+    assert_eq!(w.chosen, w.woken, "a futex wake was lost");
+    [
+        w.reported.len(),
+        w.execs,
+        w.given_back,
+        w.entered as usize,
+        w.woken,
+        w.late,
+    ]
 }
 
 #[test]
 fn random_interleavings_end_every_process_once() {
-    let mut seen = (0, 0, 0);
+    let mut seen = [0; 6];
     for seed in 1..80u64 {
-        let (reported, execs, given_back) = run(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-        seen.0 += reported;
-        seen.1 += execs;
-        seen.2 += given_back;
+        for (sum, n) in seen
+            .iter_mut()
+            .zip(run(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15)))
+        {
+            *sum += n;
+        }
     }
-    assert!(seen.0 > 500 && seen.1 > 500 && seen.2 > 100, "{seen:?}");
+    let least = [500, 500, 100, 5000, 300, 15];
+    assert!(seen.iter().zip(least).all(|(&n, l)| n > l), "{seen:?}");
 }
 
 /// A process with `n` threads that run; their ids are 0, 1, ...
@@ -510,4 +634,74 @@ fn the_limit_counts_members_until_they_leave() {
     let key = t.add(pid, (), 0, 4).unwrap();
     assert!(t.cancel(pid, key).is_some());
     assert_eq!(t.members(pid), 3);
+}
+
+#[test]
+fn a_futex_wakes_the_longest_waiting_at_that_address_only() {
+    let (mut t, pid, keys) = process(6);
+    let (other, only) = t.insert(None, (), ()).unwrap();
+    assert_eq!(t.begin(only, 9), Some((other, ())));
+    assert!(t.futex_enter(other, only, 8));
+    // Not in the order of the list.
+    for i in [3, 1, 4, 0] {
+        assert!(t.futex_enter(pid, keys[i], 8));
+    }
+    assert!(t.futex_enter(pid, keys[2], 12));
+    assert_eq!(t.futex_wake(pid, 8, 0), 0);
+    assert_eq!(t.futex_wake(pid, 16, 9), 0);
+    assert_eq!(woken(&mut t), []);
+    assert_eq!(t.futex_wake(pid, 8, 2), 2);
+    assert_eq!(woken(&mut t), [1, 3]);
+    assert_eq!(t.futex_state(pid, keys[3]), Futex::Chosen);
+    assert_eq!(t.futex_state(pid, keys[4]), Futex::Waiting);
+    // One that comes back is last in the order, whatever its place in the list.
+    assert!(t.futex_enter(pid, keys[1], 8));
+    assert_eq!(t.leave(pid, keys[5], 0), Left::Others);
+    assert_eq!(t.futex_wake(pid, 8, 1), 1);
+    assert_eq!(woken(&mut t), [4]);
+    assert_eq!(t.futex_wake(pid, 8, usize::MAX), 2);
+    assert_eq!(woken(&mut t), [0, 1]);
+    assert_eq!(t.futex_wake(pid, 8, usize::MAX), 0);
+    assert_eq!(t.futex_state(pid, keys[2]), Futex::Waiting);
+    assert_eq!(t.futex_state(other, only), Futex::Waiting);
+}
+
+#[test]
+fn a_futex_waiter_that_gives_up_knows_whether_it_was_chosen() {
+    let (mut t, pid, keys) = process(2);
+    assert!(t.futex_enter(pid, keys[0], 8));
+    assert!(!t.futex_cancel(pid, keys[0]));
+    assert_eq!(t.futex_wake(pid, 8, 1), 0, "it waits no more");
+    assert!(t.futex_enter(pid, keys[0], 8));
+    assert_eq!(t.futex_wake(pid, 8, 1), 1);
+    assert!(t.futex_cancel(pid, keys[0]));
+    // `wait` has a flag of its own.
+    let (_, _) = t.insert(Some(pid), (), ()).unwrap();
+    assert!(t.futex_enter(pid, keys[0], 8));
+    assert_eq!(t.wait(pid, keys[1], None, true), Wait::Running);
+    woken(&mut t);
+    assert_eq!(t.futex_wake(pid, 8, 9), 1);
+    assert!(t.is_waiting(pid));
+}
+
+#[test]
+fn a_futex_waiter_is_told_to_leave_and_leaves_no_record() {
+    let (mut t, pid, keys) = process(3);
+    assert!(t.futex_enter(pid, keys[0], 8));
+    assert!(t.futex_enter(pid, keys[1], 8));
+    assert_eq!(t.futex_wake(pid, 8, 1), 1);
+    woken(&mut t);
+    assert!(t.begin_exec(pid, keys[2]));
+    assert_eq!(woken(&mut t), [0, 1]);
+    assert_eq!(t.futex_state(pid, keys[0]), Futex::Chosen);
+    assert_eq!(t.futex_state(pid, keys[1]), Futex::Leaving);
+    assert!(!t.futex_enter(pid, keys[0], 8));
+    // One leaves without giving up its place first.
+    assert_eq!(t.leave(pid, keys[1], 0), Left::Others);
+    assert_eq!(t.leave(pid, keys[0], 0), Left::Exec);
+    assert_eq!(t.poll_exec(pid, keys[2]), Exec::Alone);
+    assert_eq!(t.entry(pid).unwrap().members.futex_waiters(), 0);
+    assert_eq!(t.futex_wake(pid, 8, 9), 0);
+    t.end(pid, 9, None);
+    assert!(!t.futex_enter(pid, keys[2], 8));
 }

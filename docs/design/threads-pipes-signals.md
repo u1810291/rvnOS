@@ -1,6 +1,6 @@
 # Threads, futexes, pipes and signals (P3)
 
-Status: approved on 2026-12-27 with the recommendations below; P3.0 to P3.2 implemented. Plan step P3 in
+Status: approved on 2026-12-27 with the recommendations below; P3.0 to P3.3 implemented. Plan step P3 in
 [`driver-and-linux-parity-plan.md`](../plans/driver-and-linux-parity-plan.md). Builds on
 [`processes-from-disk.md`](processes-from-disk.md).
 
@@ -166,16 +166,52 @@ What differs or was found:
 
 ## P3.3: futexes
 
-- `futex_wait(address, expected, timeout)` sleeps if the 32-bit word still has the expected value;
-  `futex_wake(address, count)` gives how many it woke.
-- The key is (address space, address). An address space gets a number that is never reused, unlike its
-  ASID. No memory is shared between processes, so there is no shared kind.
-- No lost wake-up: the waiter first enters the queue, then reads the word, then sleeps. The waker first changes the
-  word, then looks at the queue. Each side needs a full barrier (`DMB ISH`) in between. The word cannot be read under the
-  queue's lock, as reading user memory may fault.
-- The word is read with one 32-bit load. The present user copy goes byte by byte and could see half a
-  change, so `kcore::user` gets a new primitive.
-- `user/ulib`: mutex, condition variable, spawn and join on top.
+System calls:
+
+- 26 `futex_wait(address, expected, timeout_ms)` sleeps if the 32-bit word still has the expected value. 0: woken.
+  `EAGAIN`: another value. `ETIMEDOUT`: at least that many milliseconds have passed (`u64::MAX`: no limit). `EINVAL`:
+  not 4-byte aligned. `EFAULT`: not readable. A program must look at its word again after every return.
+- 27 `futex_wake(address, count)` wakes up to `count` threads, the longest waiting first, and gives how many.
+
+There is no queue of its own. The key is (process, address): a pid is never reused, a process has one address space
+at a time, `exec` leaves no other thread behind, and no memory is shared between processes. So each member in
+`crates/proctable` records the address it waits at and its place in the order. Waiting allocates nothing and cannot be
+refused, a wake looks at 64 members at most for each one it chooses, and "enter the queue, unless I must leave" is one step.
+
+No lost wake-up: the waiter first enters the queue, then reads the word, then sleeps. The waker first changes the word,
+then looks at the queue. Both take the table's lock, so one of them sees what the other did; a full barrier (`DMB ISH`)
+on each side keeps that true if the lock ever changes. The word cannot be read under the lock, as reading user memory
+may fault. A waiter that finds another value, or runs
+out of time, may have been chosen by a waker meanwhile. It then returns 0, or that wake would be lost.
+
+The word is read with one 32-bit load, and the kernel writes `tid_address` with one 32-bit store: the byte-wise user
+copy could show half a change. At a thread's end a barrier comes before that store, so that whoever sees the 0 also sees all
+the thread wrote; then everyone who waits at the address is woken.
+
+`user/ulib`: mutex, condition variable, spawn and join on top. They guard no data themselves, so they need no `unsafe`.
+
+Done (`crates/proctable/src/members.rs`, `kernel/src/process.rs`, `kcore::user::{load_u32, store_u32}`, `ulib::sync`,
+`ulib::thread::{spawn_joinable, join}`; tests in `crates/proctable/src/interleaving_tests.rs`,
+`kernel/src/fstest/futex.rs`, `user/progs/src/bin/futexer.rs`). What differs or was found:
+
+- **The barriers around the queue are not strictly needed** as long as both sides take the table's lock. If the waiter has
+  it first, the waker finds the entry. If the waker has it first, its unlock comes after the change of the word, and the
+  waiter's read cannot move above its own lock. They stay, so that the rule does not depend on the lock. The barrier before
+  `tid_address` is cleared is needed.
+- **`EINVAL`** also for an expected value of more than 32 bits. `futex_wake` gives `EFAULT` outside user space, and 0 for an
+  address that is not mapped, as it does not look at the word.
+- **A thread that cannot be made** after its id was written leaves 0 in `tid_address` and wakes who waits there, as if it had
+  ended.
+- **A wake that has been counted** is never lost: the numbers `futex_wake` gives add up to the waits that return 0
+  (`futex-race`), unless the process is ending.
+- **The mutex is not fair**, and locking it twice in one thread sleeps for ever.
+- **The counter of the condition variable** wraps: a waiter held up for exactly 2^32 notifications between reading it and
+  sleeping would miss them.
+- **Deliberate mistakes** and the rows that failed: the word is read before entering the queue: `futex-fork`, in the second run
+  of two. A waiter that finds another value drops its wake: `futex-race`, `futex-churn`. Nobody asks whether to leave before
+  sleeping: `futex-end-*`, `futex-last`, `futex-churn`. No wake at `tid_address`: `futex-hand-over` and every row that joins.
+  `count` is ignored: `futex-order`, `futex-race`, `futex-churn`. Without the two barriers around the queue nothing failed, in
+  three runs each under TCG and HVF, as the first point explains.
 
 ## P3.4: pipes
 

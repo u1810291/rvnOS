@@ -1,9 +1,10 @@
 //! Entering EL0 and copying to and from user memory.
 //!
 //! User pointers are never dereferenced directly. Copies use unprivileged loads/stores
-//! (`LDTRB`/`STTRB`), so a pointer into kernel memory faults as it would from EL0, and an
-//! unmapped one takes a translation fault; either way the exception handler resumes at the
-//! copy's fix-up and the caller gets an error instead of a kernel panic.
+//! (`LDTRB`/`STTRB`, and `LDTR`/`STTR` for one aligned word), so a pointer into kernel memory
+//! faults as it would from EL0, and an unmapped one takes a translation fault; either way the
+//! exception handler resumes at the copy's fix-up and the caller gets an error instead of a
+//! kernel panic.
 
 use crate::exception::{EC_DABT_CURRENT, Esr, SPSR_EL0T, TrapFrame};
 use crate::mm::{Resolved, USER_BASE, USER_TOP};
@@ -13,6 +14,8 @@ unsafe extern "C" {
     fn kcore_copy_from_user(dst: *mut u8, src: u64, len: usize) -> usize;
     fn kcore_copy_to_user(dst: u64, src: *const u8, len: usize) -> usize;
     fn kcore_resume_user(frame: *const TrapFrame, spsr: u64) -> !;
+    fn kcore_load_user_u32(dst: *mut u32, src: u64) -> usize;
+    fn kcore_store_user_u32(dst: u64, value: u32) -> usize;
     fn kcore_probe_read(addr: u64) -> u64;
     fn kcore_user_copy_fixup();
 }
@@ -88,6 +91,37 @@ pub fn copy_to_user(dst: u64, src: &[u8]) -> Result<(), Fault> {
     // SAFETY: as in `copy_from_user`, with unprivileged stores.
     let left = unsafe { kcore_copy_to_user(dst, src.as_ptr(), src.len()) };
     if left == 0 { Ok(()) } else { Err(Fault) }
+}
+
+/// Whether `address` is that of an aligned 32-bit word in user space.
+fn user_word(address: u64) -> bool {
+    address.is_multiple_of(4) && user_range(address, 4)
+}
+
+/// Reads the 32-bit word at user address `address` with one load, so that another thread's store of
+/// a word is seen whole or not at all; the copies above go byte by byte. The Arm ARM (DDI 0487,
+/// B2.2.1) makes an aligned load or store of one general-purpose register single-copy atomic; the
+/// section was read in quotations of it only, and that it covers `LDTR`/`STTR` is not verified. An
+/// unaligned address is a `Fault`.
+pub fn load_u32(address: u64) -> Result<u32, Fault> {
+    if !user_word(address) {
+        return Err(Fault);
+    }
+    let mut value = 0;
+    // SAFETY: `value` is a valid kernel word; user memory is accessed only through one
+    // unprivileged load whose fault is recovered by `fixup_copy_fault`.
+    let failed = unsafe { kcore_load_user_u32(&mut value, address) };
+    if failed == 0 { Ok(value) } else { Err(Fault) }
+}
+
+/// Writes the 32-bit word at user address `address` with one store, as [`load_u32`] reads.
+pub fn store_u32(address: u64, value: u32) -> Result<(), Fault> {
+    if !user_word(address) {
+        return Err(Fault);
+    }
+    // SAFETY: as in `load_u32`, with an unprivileged store and no kernel memory.
+    let failed = unsafe { kcore_store_user_u32(address, value) };
+    if failed == 0 { Ok(()) } else { Err(Fault) }
 }
 
 /// Called first for synchronous exceptions at EL1: a faulting user copy is retried if it wrote

@@ -5,6 +5,7 @@
 
 mod exec;
 mod fork;
+mod futex;
 mod map;
 mod thread;
 
@@ -76,6 +77,7 @@ pub fn run() -> bool {
     fork::rows(&mut r, other, third);
     map::rows(&mut r, other);
     thread::rows(&mut r, other);
+    futex::rows(&mut r, other);
     unbind(&mut r, other); // last: the mount is dead afterwards
     kprintln!("fstest: {}/{} passed", r.passed, r.total);
     r.passed == r.total

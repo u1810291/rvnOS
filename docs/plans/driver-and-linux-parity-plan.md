@@ -130,7 +130,8 @@ mapping is not inherited.
 Design, approved on 2026-12-27: [`threads-pipes-signals.md`](../design/threads-pipes-signals.md).
 
 Status: P3.0 done (programs are loaded piece by piece), P3.1 (address spaces shared by CPUs, `map`,
-`unmap`) and P3.2 (threads: `thread_create`, `thread_exit`, `gettid`). Next: P3.3, futexes.
+`unmap`), P3.2 (threads: `thread_create`, `thread_exit`, `gettid`) and P3.3 (futexes: `futex_wait`,
+`futex_wake`; mutex, condition variable and `join` in `ulib`). Next: P3.4, pipes.
 
 Order: threads in one process, futex wait and wake, pipes (they need
 P1's descriptors), then signals limited to kill, terminate, interrupt and child-exit. Detailed when

@@ -118,6 +118,14 @@ display) (`kernel/src/fstest/thread.rs`, `user/progs/src/bin/threader.rs`). With
 `thread-off`. The rules (first cause, who must leave, `exec`, a child taken once) have host tests in
 `crates/proctable`, among them random interleavings (`interleaving_tests.rs`).
 
+P3.3 adds the `fstest` rows `futex-errors`, `futex-huge`, `futex-order`, `futex-apart`, `futex-hand-over`,
+`futex-one-cpu`, `futex-race`, `futex-mutex`, `futex-condvar`, `futex-join`, `futex-fork`, `futex-end-exit`,
+`futex-end-fault`, `futex-end-exec`, `futex-end-kill`, `futex-last` and `futex-churn`
+(`kernel/src/fstest/futex.rs`, `user/progs/src/bin/futexer.rs`). With `threads=1` they are replaced by `futex-off`.
+Sleeps there have no time limit: a lost wake-up makes the row fail after 30 s. The programs also print the time of one
+hand-over between two CPUs and of locking a free mutex, for information. The queue has host tests and a part in the random
+interleavings of `crates/proctable`.
+
 `scripts/test-qemu.sh` adds
 `files and programs from disk` on three transports, with one CPU, with `threads=1` and, on Apple
 Silicon, under HVF; `init` from

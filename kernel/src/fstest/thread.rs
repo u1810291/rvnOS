@@ -137,7 +137,7 @@ fn run_only(cpu: usize, args: &[&[u8]], code: i64) -> Result<(), String> {
 }
 
 /// Back to `before` processes, once orphans have ended, and no open file.
-fn nothing_left(before: usize) -> Result<(), String> {
+pub(super) fn nothing_left(before: usize) -> Result<(), String> {
     if !wait_until(10_000, || process::list().len() == before) {
         return Err(format!("processes {before} -> {}", process::list().len()));
     }
@@ -272,7 +272,7 @@ fn kills(r: &mut Results, cpu: usize) {
 }
 
 /// `round` as a warm-up and once more, which must lose nothing, threads included.
-fn no_thread_lost(round: impl Fn() -> Result<(), String>) -> Result<u64, String> {
+pub(super) fn no_thread_lost(round: impl Fn() -> Result<(), String>) -> Result<u64, String> {
     let mut before = 0;
     let warm_up = || {
         round()?;

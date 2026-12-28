@@ -83,5 +83,11 @@ path = "src/bin/threader.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "futexer"
+path = "src/bin/futexer.rs"
+test = false
+bench = false
+
 [dependencies]
 ulib = { path = "../ulib" }

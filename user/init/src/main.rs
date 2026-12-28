@@ -567,7 +567,7 @@ fn sys_sweep(pid: u64) -> i64 {
     // argument set, the special numbers (powers of two and their predecessors, the probe
     // number that must stay refused, the top of the range) with all of them.
     let small = [0, 1, u64::MAX, dots];
-    for nr in 26..=255u64 {
+    for nr in 28..=255u64 {
         for &a0 in &small {
             for &a1 in &small {
                 for &a2 in &small {
@@ -712,6 +712,38 @@ fn sys_sweep(pid: u64) -> i64 {
             s.failures += 1;
             println!("[pid {pid}] sys-sweep FAIL: thread_exit({a:#x}) -> {end:?}");
         }
+    }
+
+    // Futexes. The only address here with a word that can be read is in DOTS, and no expected value
+    // is what that holds, so nothing sleeps, whatever the time limit. Nobody waits to be woken.
+    let dotted = dots.next_multiple_of(4);
+    let value = u64::from(u32::from_le_bytes([b'.'; 4]));
+    let addresses = || args.iter().chain([&dotted]);
+    for &a0 in addresses() {
+        let user = (0x80_0000_0000..0x100_0000_0000).contains(&a0);
+        for &a1 in &args {
+            for &a2 in &args {
+                let want = if !a0.is_multiple_of(4) || a1 > u64::from(u32::MAX) {
+                    EINVAL
+                } else if (dots..dots + 4096).contains(&a0) {
+                    sys::EAGAIN
+                } else {
+                    EFAULT
+                };
+                s.call(sys::FUTEX_WAIT, [a0, a1, a2], |r| r == want);
+                let want = match a0.is_multiple_of(4) {
+                    false => EINVAL,
+                    true if user => 0,
+                    true => EFAULT,
+                };
+                s.call(sys::FUTEX_WAKE, [a0, a1, a2], |r| r == want);
+            }
+        }
+    }
+    for ms in [0, 1, 2] {
+        s.call(sys::FUTEX_WAIT, [dotted, value, ms], |r| {
+            r == sys::ETIMEDOUT
+        });
     }
 
     // unmap: this process has mapped nothing, so no range is its own.
