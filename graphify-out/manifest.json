@@ -1,8 +1,8 @@
 {
   "Cargo.toml": {
-    "mtime": 1798488171.7412844,
-    "seen": 1798506744.458878,
-    "ast_hash": "068e5877566e30c65fc1269c258eefca",
+    "mtime": 1798521980.7760732,
+    "seen": 1798535371.222744,
+    "ast_hash": "57b882fa20d8966d4b2b5ed24ae25b06",
     "semantic_hash": ""
   },
   "crates/devgraph/Cargo.toml": {
@@ -162,15 +162,15 @@
     "semantic_hash": ""
   },
   "crates/kcore/src/cpu.rs": {
-    "mtime": 1798397806.4331455,
-    "seen": 1798405430.137308,
-    "ast_hash": "5f8fa1cce1c7c24b43de2a8c5f29f4b3",
+    "mtime": 1798532663.6415393,
+    "seen": 1798535371.222843,
+    "ast_hash": "fe6917e7b14af6ec25e366d422c5d933",
     "semantic_hash": ""
   },
   "crates/kcore/src/exception.rs": {
-    "mtime": 1798405821.0923848,
-    "seen": 1798429712.692092,
-    "ast_hash": "04e6f84075dc5ff32866d23f72a8625e",
+    "mtime": 1798513642.1845155,
+    "seen": 1798535371.222846,
+    "ast_hash": "91494805452faf50250f8a0a03b1a155",
     "semantic_hash": ""
   },
   "crates/kcore/src/gic_cpu.rs": {
@@ -192,9 +192,9 @@
     "semantic_hash": ""
   },
   "crates/kcore/src/mm.rs": {
-    "mtime": 1798409412.955107,
-    "seen": 1798429712.6920981,
-    "ast_hash": "e200cc290a159a3a4b65325e6315626f",
+    "mtime": 1798532532.7387822,
+    "seen": 1798535371.222851,
+    "ast_hash": "ae79842bda9482b85bfca6710707b97b",
     "semantic_hash": ""
   },
   "crates/kcore/src/psci.rs": {
@@ -252,9 +252,9 @@
     "semantic_hash": ""
   },
   "crates/mm/src/paging.rs": {
-    "mtime": 1798394744.1258502,
-    "seen": 1798405430.137331,
-    "ast_hash": "7aa7c68891c75ec4d00b55952a5a3f03",
+    "mtime": 1798532683.9783077,
+    "seen": 1798535371.22287,
+    "ast_hash": "687f0521e145980d3a0776561481c6aa",
     "semantic_hash": ""
   },
   "crates/mm/src/plan.rs": {
@@ -300,9 +300,9 @@
     "semantic_hash": "18f83b5669f46f90dbfd4e219626a713"
   },
   "kernel/Cargo.toml": {
-    "mtime": 1798488171.7416813,
-    "seen": 1798506744.4589791,
-    "ast_hash": "93ac693be2177dcfe0b677848f2079d0",
+    "mtime": 1798521980.7765784,
+    "seen": 1798535371.222914,
+    "ast_hash": "f2c2fe481b9e28f3920c8becebaf16f2",
     "semantic_hash": ""
   },
   "kernel/build.rs": {
@@ -342,15 +342,15 @@
     "semantic_hash": ""
   },
   "kernel/src/main.rs": {
-    "mtime": 1798488303.5925581,
-    "seen": 1798506744.4589992,
-    "ast_hash": "34fdcc95f46e302a6ff9f223a97ad078",
+    "mtime": 1798531785.0236478,
+    "seen": 1798535371.2229471,
+    "ast_hash": "23bcae4f37b1075228950078f65aa31a",
     "semantic_hash": ""
   },
   "kernel/src/memory.rs": {
-    "mtime": 1798485285.5594358,
-    "seen": 1798487175.986685,
-    "ast_hash": "3a5d7dbc1e3b22b6929b015623832e94",
+    "mtime": 1798531785.023918,
+    "seen": 1798535371.222948,
+    "ast_hash": "91e3b010d9afe90370948b91d5c7d4bd",
     "semantic_hash": ""
   },
   "kernel/src/power.rs": {
@@ -366,21 +366,21 @@
     "semantic_hash": ""
   },
   "kernel/src/selftest.rs": {
-    "mtime": 1798477501.832276,
-    "seen": 1798478909.803937,
-    "ast_hash": "21d92270347058ef27a55d507782590b",
+    "mtime": 1798535236.1283925,
+    "seen": 1798535371.2229571,
+    "ast_hash": "35be5603735797e6d87100cb8b349481",
     "semantic_hash": ""
   },
   "kernel/src/shell.rs": {
-    "mtime": 1798491602.4746306,
-    "seen": 1798506744.459006,
-    "ast_hash": "1a0d182baf987cd38dfc7a2b533a9c5f",
+    "mtime": 1798522773.7725918,
+    "seen": 1798535371.2229602,
+    "ast_hash": "880ba439cf3be4e899627af74cc2047b",
     "semantic_hash": ""
   },
   "kernel/src/smp.rs": {
-    "mtime": 1798404132.844079,
-    "seen": 1798405430.137394,
-    "ast_hash": "1be761fe05be31a784cd49ed4109f3eb",
+    "mtime": 1798531785.0232663,
+    "seen": 1798535371.222962,
+    "ast_hash": "f8d406b1c4376c1eca911e9aeaf75794",
     "semantic_hash": ""
   },
   "kernel/src/tick.rs": {
@@ -414,15 +414,15 @@
     "semantic_hash": ""
   },
   "scripts/qemu.sh": {
-    "mtime": 1798361063.8325217,
-    "seen": 1798405430.1374102,
-    "ast_hash": "a62f22fdfc980e73ff708c5f52ae7a34",
+    "mtime": 1798522866.7333794,
+    "seen": 1798535371.222979,
+    "ast_hash": "c307d75a1e0b00c4fdcb8c37975eb202",
     "semantic_hash": ""
   },
   "scripts/test-qemu.sh": {
-    "mtime": 1798436987.0484972,
-    "seen": 1798439713.0383859,
-    "ast_hash": "12ef9715d2e02c4cfab052e95c634fae",
+    "mtime": 1798535260.0804582,
+    "seen": 1798535371.22298,
+    "ast_hash": "60e7430a0ca5fb85b9321e5e71b0172b",
     "semantic_hash": ""
   },
   "tools/check-image.py": {
@@ -438,9 +438,9 @@
     "semantic_hash": "8a43076851d10ee2218b579c423f3f08"
   },
   "README.md": {
-    "mtime": 1798391046.276755,
-    "seen": 1798405430.13745,
-    "ast_hash": "70ea45f7a1733e7984b02ff57ce44dfc",
+    "mtime": 1798522866.7330146,
+    "seen": 1798535371.2230349,
+    "ast_hash": "bb466b2c9f0143810245058cc7cfd1f8",
     "semantic_hash": ""
   },
   "crates/fdt/tests/fixtures/README.md": {
@@ -450,9 +450,9 @@
     "semantic_hash": "f6e9f04c88f539da44647ea485e2a46b"
   },
   "crates/kcore/src/thread.rs": {
-    "mtime": 1798430333.3611937,
-    "seen": 1798436475.0893881,
-    "ast_hash": "e0099b923e19a1783de6133a980e6fbb",
+    "mtime": 1798513642.1836743,
+    "seen": 1798535371.222859,
+    "ast_hash": "bb28b4a2c9edadb2753ebaff1421936f",
     "semantic_hash": ""
   },
   "crates/sched/Cargo.toml": {
@@ -498,15 +498,15 @@
     "semantic_hash": ""
   },
   "crates/kcore/src/user.rs": {
-    "mtime": 1798482098.3424604,
-    "seen": 1798483130.731959,
-    "ast_hash": "0b8447a241523c7024b27f42ff70df6b",
+    "mtime": 1798513642.1848323,
+    "seen": 1798535371.2228632,
+    "ast_hash": "be795ca6eee8dc23361d84bdfd78ad14",
     "semantic_hash": ""
   },
   "kernel/src/process.rs": {
-    "mtime": 1798491691.4062786,
-    "seen": 1798506744.459003,
-    "ast_hash": "f28461be14a54bc88ee07901104321f3",
+    "mtime": 1798531785.0243614,
+    "seen": 1798535371.222952,
+    "ast_hash": "dfa584b16f1646cce11d76344b062c40",
     "semantic_hash": ""
   },
   "user/Cargo.toml": {
@@ -522,9 +522,9 @@
     "semantic_hash": ""
   },
   "user/init/src/main.rs": {
-    "mtime": 1798488485.4316225,
-    "seen": 1798506744.459031,
-    "ast_hash": "8f18fef5fd7149c48425ac583b0df2bb",
+    "mtime": 1798525460.0803087,
+    "seen": 1798535371.2230022,
+    "ast_hash": "f7e59eb4402e488767d4fe4a00dcf26b",
     "semantic_hash": ""
   },
   "user/ulib/Cargo.toml": {
@@ -534,9 +534,9 @@
     "semantic_hash": "da0296e68791635e723e0404e8c00597"
   },
   "user/ulib/src/lib.rs": {
-    "mtime": 1798489142.2685068,
-    "seen": 1798506744.459046,
-    "ast_hash": "51c2260d1ff6f0c7f809126d73e52f34",
+    "mtime": 1798516181.7548459,
+    "seen": 1798535371.22303,
+    "ast_hash": "65504a0c4a249ea752d8e346344543ac",
     "semantic_hash": ""
   },
   "crates/drivers/virtio-blk/Cargo.toml": {
@@ -558,9 +558,9 @@
     "semantic_hash": ""
   },
   "crates/drivers/virtio-gpu/src/lib.rs": {
-    "mtime": 1798387042.778529,
-    "seen": 1798405430.137269,
-    "ast_hash": "9b2bfbe4982a09326094158126fdb378",
+    "mtime": 1798532235.2670562,
+    "seen": 1798535371.222801,
+    "ast_hash": "1273f8bab0b0988891c21536bf0e484b",
     "semantic_hash": ""
   },
   "crates/drivers/virtio-input/Cargo.toml": {
@@ -606,9 +606,9 @@
     "semantic_hash": ""
   },
   "kernel/src/wait.rs": {
-    "mtime": 1798431611.7222815,
-    "seen": 1798436475.08945,
-    "ast_hash": "ffdead60d9fdbf5052a7a75ef3f28089",
+    "mtime": 1798511678.2518513,
+    "seen": 1798535371.222969,
+    "ast_hash": "6ae02c3f4140d0a940f2a2c46ce4f206",
     "semantic_hash": ""
   },
   "tools/check-qemu-output.py": {
@@ -810,9 +810,9 @@
     "semantic_hash": ""
   },
   "kernel/src/bench.rs": {
-    "mtime": 1798484900.6261766,
-    "seen": 1798487175.986655,
-    "ast_hash": "7aedd9ccf922cd60f755c138a54e536e",
+    "mtime": 1798525020.1417387,
+    "seen": 1798535371.2229161,
+    "ast_hash": "d2258a75466397da4e69e0ba6e66f596",
     "semantic_hash": ""
   },
   "kernel/src/crashtest.rs": {
@@ -864,9 +864,9 @@
     "semantic_hash": ""
   },
   "tools/bench-compare.py": {
-    "mtime": 1798477293.7208161,
-    "seen": 1798478909.8039522,
-    "ast_hash": "9a824d2c1946fef2478aa9f2cda131d6",
+    "mtime": 1798525020.1419973,
+    "seen": 1798535371.2229812,
+    "ast_hash": "34715de2809c5897ce77363b5b3c1b7b",
     "semantic_hash": ""
   },
   "tools/linux-bench/Cargo.toml": {
@@ -924,9 +924,9 @@
     "semantic_hash": ""
   },
   "docs/design/kernel-architecture.md": {
-    "mtime": 1798493324.2185876,
-    "seen": 1798506744.459052,
-    "ast_hash": "57d0abe6d40251849e60586932ae41cf",
+    "mtime": 1798514615.5760708,
+    "seen": 1798535371.223041,
+    "ast_hash": "0c82d14426e3e04256394dd7af012cb0",
     "semantic_hash": ""
   },
   "docs/design/kernel-stack-guards.md": {
@@ -954,9 +954,9 @@
     "semantic_hash": ""
   },
   "docs/design/typed-errors.md": {
-    "mtime": 1798432254.3032165,
-    "seen": 1798436475.089493,
-    "ast_hash": "6d2f100ccc39151b98a3066985285072",
+    "mtime": 1798514615.5769892,
+    "seen": 1798535371.223049,
+    "ast_hash": "703bb70049a2d25fbd2b17c4f7c5ff3a",
     "semantic_hash": ""
   },
   "docs/design/virtio-driver-rebind.md": {
@@ -984,15 +984,15 @@
     "semantic_hash": ""
   },
   "docs/plans/driver-and-linux-parity-plan.md": {
-    "mtime": 1798437505.468231,
-    "seen": 1798439713.0384269,
-    "ast_hash": "a916a5e5760c4e0ecd257ccc9df8040e",
+    "mtime": 1798531347.1755173,
+    "seen": 1798535371.2230551,
+    "ast_hash": "68fff73be56451845a84837c7e9ad16c",
     "semantic_hash": ""
   },
   "docs/plans/kernel-and-pixel-roadmap.md": {
-    "mtime": 1798482098.3444917,
-    "seen": 1798483130.7321322,
-    "ast_hash": "da86b802ede48e078023c5c639b2cf5a",
+    "mtime": 1798514615.5765288,
+    "seen": 1798535371.2230568,
+    "ast_hash": "4b22db2f4763cc620c824bdb54186861",
     "semantic_hash": ""
   },
   "docs/plans/reliability-and-energy-roadmap.md": {
@@ -1110,15 +1110,15 @@
     "semantic_hash": ""
   },
   "docs/testing/benchmarks.md": {
-    "mtime": 1798486368.8045743,
-    "seen": 1798487175.9868119,
-    "ast_hash": "0e9f22fad6984b8cd8d3ece739ff1f98",
+    "mtime": 1798528235.0144918,
+    "seen": 1798535371.223084,
+    "ast_hash": "6df3d2f47545c2a0ed908cad575b4a11",
     "semantic_hash": ""
   },
   "docs/testing/test-plan.md": {
-    "mtime": 1798493324.2190099,
-    "seen": 1798506744.459079,
-    "ast_hash": "a9db02b81ee4041728f4cc4a50816186",
+    "mtime": 1798532927.5790842,
+    "seen": 1798535371.2230852,
+    "ast_hash": "b3ee53395fc12dbe1e9c67cd2ed49448",
     "semantic_hash": ""
   },
   "docs/testing/verification-record.md": {
@@ -1254,21 +1254,21 @@
     "semantic_hash": ""
   },
   "crates/proctable/Cargo.toml": {
-    "mtime": 1798392043.6491914,
-    "seen": 1798405430.137345,
-    "ast_hash": "213e815a4e572a9c95581b0604dc57e5",
+    "mtime": 1798513447.5184429,
+    "seen": 1798535371.22289,
+    "ast_hash": "480ed9bb2d4bdfe1fcfa382d9d57a218",
     "semantic_hash": ""
   },
   "crates/proctable/src/lib.rs": {
-    "mtime": 1798475587.6380763,
-    "seen": 1798477236.5888178,
-    "ast_hash": "02d8d0043c6eb38b8efe6bf571d9bfd9",
+    "mtime": 1798532683.9823453,
+    "seen": 1798535371.222892,
+    "ast_hash": "c157da6183027faa91387413245fbbee",
     "semantic_hash": ""
   },
   "crates/proctable/src/tests.rs": {
-    "mtime": 1798475587.6384478,
-    "seen": 1798477236.588819,
-    "ast_hash": "b14f0c7a1fa0bb0536851a4f8c98b95e",
+    "mtime": 1798531785.0254078,
+    "seen": 1798535371.222896,
+    "ast_hash": "fe7398c1eb47b49f13b6a2529ff2b4e0",
     "semantic_hash": ""
   },
   "crates/vfs/Cargo.toml": {
@@ -1326,9 +1326,9 @@
     "semantic_hash": ""
   },
   "kernel/src/fstest.rs": {
-    "mtime": 1798491691.4478276,
-    "seen": 1798506744.458991,
-    "ast_hash": "83b628d7478d41c5dce0c116cf08a91e",
+    "mtime": 1798532011.5219676,
+    "seen": 1798535371.222931,
+    "ast_hash": "31dac2e48ca262d12accead3b5457af1",
     "semantic_hash": ""
   },
   "kernel/src/fstest/exec.rs": {
@@ -1344,15 +1344,15 @@
     "semantic_hash": ""
   },
   "kernel/src/inputs.rs": {
-    "mtime": 1798430333.3603096,
-    "seen": 1798436475.0894349,
-    "ast_hash": "c6824399402c817a2e8dfe7d12441160",
+    "mtime": 1798517071.364577,
+    "seen": 1798535371.222943,
+    "ast_hash": "de5232e9fcafcf6118db2e755ee0748e",
     "semantic_hash": ""
   },
   "scripts/make-root-image.sh": {
-    "mtime": 1798488392.6845365,
-    "seen": 1798506744.4590158,
-    "ast_hash": "1d29e3a459402420e3b3b677a972ed90",
+    "mtime": 1798535260.0838037,
+    "seen": 1798535371.222977,
+    "ast_hash": "3ba857fa0d39d695f49b5997beebc221",
     "semantic_hash": ""
   },
   "tools/ext2-common.sh": {
@@ -1368,15 +1368,15 @@
     "semantic_hash": ""
   },
   "user/init/src/fs.rs": {
-    "mtime": 1798488485.4303648,
-    "seen": 1798506744.459031,
-    "ast_hash": "aa192467a6faa056a11b8190e36bfe28",
+    "mtime": 1798510024.1617098,
+    "seen": 1798535371.223001,
+    "ast_hash": "11017382816763eeb5651cb47e163497",
     "semantic_hash": ""
   },
   "user/progs/Cargo.toml": {
-    "mtime": 1798488392.685299,
-    "seen": 1798506744.459032,
-    "ast_hash": "b93e33da97979992672b6cce9c2b5dfb",
+    "mtime": 1798524381.743133,
+    "seen": 1798535371.2230039,
+    "ast_hash": "9a5a1f0a2be26496830651479763e683",
     "semantic_hash": ""
   },
   "user/progs/src/bin/args.rs": {
@@ -1404,9 +1404,9 @@
     "semantic_hash": ""
   },
   "user/progs/src/bin/forker.rs": {
-    "mtime": 1798488619.789661,
-    "seen": 1798506744.4590359,
-    "ast_hash": "35618321945a8015b95cff96a363dd24",
+    "mtime": 1798510012.452172,
+    "seen": 1798535371.223011,
+    "ast_hash": "1c65d13a208b8d9d857536d8800c0179",
     "semantic_hash": ""
   },
   "user/progs/src/bin/fresh.rs": {
@@ -1446,9 +1446,9 @@
     "semantic_hash": ""
   },
   "docs/design/processes-from-disk.md": {
-    "mtime": 1798432254.3002174,
-    "seen": 1798436475.08949,
-    "ast_hash": "e1e7e112441c1e5a89c6fd7d3fea4416",
+    "mtime": 1798522866.7322502,
+    "seen": 1798535371.223045,
+    "ast_hash": "281e32d130153ae6cf1456e5b3425ab1",
     "semantic_hash": ""
   },
   "user/progs/src/bin/large.rs": {
@@ -1458,9 +1458,9 @@
     "semantic_hash": ""
   },
   "docs/design/threads-pipes-signals.md": {
-    "mtime": 1798506693.4572482,
-    "seen": 1798506744.4590561,
-    "ast_hash": "b6bbfd14439d797df0c7c5c0bcd6bfb2",
+    "mtime": 1798527246.4780667,
+    "seen": 1798535371.223047,
+    "ast_hash": "eaf2543d33eae03a2912accb05a9635e",
     "semantic_hash": ""
   },
   "crates/mm/src/window.rs": {
@@ -1470,9 +1470,9 @@
     "semantic_hash": ""
   },
   "kernel/src/fstest/map.rs": {
-    "mtime": 1798409109.313737,
-    "seen": 1798429712.692171,
-    "ast_hash": "e1f8214fee3377f354757047be675ad0",
+    "mtime": 1798511391.8015244,
+    "seen": 1798535371.2229362,
+    "ast_hash": "352792b558492d3c4cc79e6cffd55149",
     "semantic_hash": ""
   },
   "kernel/src/selftest/aspace.rs": {
@@ -1482,21 +1482,21 @@
     "semantic_hash": ""
   },
   "user/progs/src/bin/mapper.rs": {
-    "mtime": 1798405925.5525138,
-    "seen": 1798429712.692241,
-    "ast_hash": "da1cfe2f6202743a9e295a6df1ed4d29",
+    "mtime": 1798511391.8010657,
+    "seen": 1798535371.2230148,
+    "ast_hash": "a5ae56f9008625af9f0aa95defb364e2",
     "semantic_hash": ""
   },
   "crates/proctable/src/interleaving_tests.rs": {
-    "mtime": 1798436751.2325969,
-    "seen": 1798439713.038335,
-    "ast_hash": "eb386e9d635817180d0d829fe7583a79",
+    "mtime": 1798521882.346902,
+    "seen": 1798535371.222891,
+    "ast_hash": "7817894250780e591d953b53228abe42",
     "semantic_hash": ""
   },
   "crates/proctable/src/members.rs": {
-    "mtime": 1798436726.8079832,
-    "seen": 1798439713.038337,
-    "ast_hash": "e088104616cc44423b67c202a10fabc7",
+    "mtime": 1798518737.033679,
+    "seen": 1798535371.222893,
+    "ast_hash": "b70ece5ed07ed4571f3b19f47db432a0",
     "semantic_hash": ""
   },
   "kernel/src/fstest/thread.rs": {
@@ -1506,9 +1506,9 @@
     "semantic_hash": ""
   },
   "user/progs/src/bin/threader.rs": {
-    "mtime": 1798432254.334316,
-    "seen": 1798436475.0894778,
-    "ast_hash": "66ffec4f6dca23a42ba532e1969be98f",
+    "mtime": 1798510012.4505563,
+    "seen": 1798535371.223021,
+    "ast_hash": "389eb2c4d24b8889a0cc6cf50faf894f",
     "semantic_hash": ""
   },
   "kernel/src/fstest/futex.rs": {
@@ -1518,21 +1518,21 @@
     "semantic_hash": ""
   },
   "user/progs/src/bin/futexer.rs": {
-    "mtime": 1798490623.0627244,
-    "seen": 1798506744.459038,
-    "ast_hash": "9c43140880a8458e7172a0b61f9c3c26",
+    "mtime": 1798516586.619893,
+    "seen": 1798535371.2230132,
+    "ast_hash": "2793920c155f46d95d510d6f8d0f98c6",
     "semantic_hash": ""
   },
   "user/ulib/src/sync.rs": {
-    "mtime": 1798437505.4666476,
-    "seen": 1798439713.038413,
-    "ast_hash": "6433fb474a513d7f5f0d8be0b1eab78e",
+    "mtime": 1798512131.246602,
+    "seen": 1798535371.223032,
+    "ast_hash": "ff6ff7bcb931cfcced145a8de3e447b2",
     "semantic_hash": ""
   },
   "docs/plans/progress.md": {
-    "mtime": 1798506693.4738615,
-    "seen": 1798506744.459062,
-    "ast_hash": "3422ff75e914f0b5ab151a5507efd612",
+    "mtime": 1798535237.5013943,
+    "seen": 1798535371.223058,
+    "ast_hash": "4e851052c227f378316598129e4d8dc7",
     "semantic_hash": ""
   },
   "docs/research/algorithm-and-performance-audit.md": {
@@ -1560,15 +1560,15 @@
     "semantic_hash": ""
   },
   "kernel/src/fstest/pipe.rs": {
-    "mtime": 1798491602.4750226,
-    "seen": 1798506744.458994,
-    "ast_hash": "958f633c14646d8ebcb0481f2473654b",
+    "mtime": 1798531793.3388774,
+    "seen": 1798535371.222937,
+    "ast_hash": "875bd86c9c1a95070f7af7bf560dc979",
     "semantic_hash": ""
   },
   "kernel/src/pipe.rs": {
-    "mtime": 1798491602.4732869,
-    "seen": 1798506744.459001,
-    "ast_hash": "4893e9716c4259d3cc5ac2d18df0eb00",
+    "mtime": 1798532663.6381676,
+    "seen": 1798535371.22295,
+    "ast_hash": "54edbeec6f05a536387954bfb7d96348",
     "semantic_hash": ""
   },
   "user/progs/src/bin/cat.rs": {
@@ -1578,15 +1578,93 @@
     "semantic_hash": ""
   },
   "user/progs/src/bin/piper.rs": {
-    "mtime": 1798491440.8723676,
-    "seen": 1798506744.45904,
-    "ast_hash": "f66bc591f9bddfb51fc8d1944fd071cf",
+    "mtime": 1798510012.4515183,
+    "seen": 1798535371.223017,
+    "ast_hash": "1d5a38d7a74321a7ee46498e5babf8f0",
     "semantic_hash": ""
   },
   "user/progs/src/bin/wc.rs": {
     "mtime": 1798488485.394337,
     "seen": 1798506744.459044,
     "ast_hash": "d2f041a3b5463444f3829ec8e4ab8c83",
+    "semantic_hash": ""
+  },
+  "crates/cmdline/Cargo.toml": {
+    "mtime": 1798521980.743391,
+    "seen": 1798535371.222753,
+    "ast_hash": "3824aa847d7066a2a1ea5396019b9982",
+    "semantic_hash": ""
+  },
+  "crates/cmdline/src/lib.rs": {
+    "mtime": 1798522835.9125698,
+    "seen": 1798535371.222755,
+    "ast_hash": "19ccc28346d537e6ab28187047c7c07b",
+    "semantic_hash": ""
+  },
+  "crates/proctable/src/signal_tests.rs": {
+    "mtime": 1798522084.7603016,
+    "seen": 1798535371.2228951,
+    "ast_hash": "09ab6a1d661d51efe4b2e5cd10d6ac37",
+    "semantic_hash": ""
+  },
+  "crates/signal/Cargo.toml": {
+    "mtime": 1798513447.4717731,
+    "seen": 1798535371.222902,
+    "ast_hash": "4cd95964c0d8959f820fc9ac5883cfa3",
+    "semantic_hash": ""
+  },
+  "crates/signal/src/frame.rs": {
+    "mtime": 1798513678.348356,
+    "seen": 1798535371.222904,
+    "ast_hash": "d70e04035356598e03f7393dac23826e",
+    "semantic_hash": ""
+  },
+  "crates/signal/src/lib.rs": {
+    "mtime": 1798513532.4333441,
+    "seen": 1798535371.2229052,
+    "ast_hash": "b44c944af58b8faa45f9263febb52b42",
+    "semantic_hash": ""
+  },
+  "kernel/src/fstest/signal.rs": {
+    "mtime": 1798526711.4447198,
+    "seen": 1798535371.222938,
+    "ast_hash": "fcd04ead954f2d8da8a24a8f56050cf6",
+    "semantic_hash": ""
+  },
+  "kernel/src/process/signals.rs": {
+    "mtime": 1798516170.6254659,
+    "seen": 1798535371.2229528,
+    "ast_hash": "d57e24ccc3820770725478803e6da221",
+    "semantic_hash": ""
+  },
+  "kernel/src/selftest/lock.rs": {
+    "mtime": 1798510188.7252963,
+    "seen": 1798535371.222959,
+    "ast_hash": "0af16ad34b3630819ac3cc0b3680d186",
+    "semantic_hash": ""
+  },
+  "user/progs/src/bin/signaler.rs": {
+    "mtime": 1798524411.2389271,
+    "seen": 1798535371.223018,
+    "ast_hash": "cf172ea113931c9137a17eb128c9cf29",
+    "semantic_hash": ""
+  },
+  "user/progs/src/bin/stormer.rs": {
+    "mtime": 1798529653.956723,
+    "seen": 1798535371.22302,
+    "ast_hash": "aca3339d7e21883032feb51c78f3adbe",
+    "semantic_hash": ""
+  },
+  "user/progs/src/signals.rs": {
+    "mtime": 1798524411.238632,
+    "seen": 1798535371.223027,
+    "ast_hash": "6b84acf9aafc4686d97641ee4dea5790",
+    "semantic_hash": ""
+  },
+  "user/ulib/src/signal.rs": {
+    "mtime": 1798513678.3536136,
+    "seen": 1798535371.223031,
+    "ast_hash": "706ddef76c8be022a12a82f0e335cacb",
     "semantic_hash": ""
   }
 }
