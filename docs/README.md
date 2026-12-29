@@ -23,6 +23,7 @@ One folder per kind of document. If two folders seem to fit, use the question in
 - [`filesystem.md`](design/filesystem.md): reading files from an ext2 disk (P1)
 - [`processes-from-disk.md`](design/processes-from-disk.md): programs from disk, `wait`, `exec`, `fork` (P2)
 - [`threads-pipes-signals.md`](design/threads-pipes-signals.md): threads, futexes, pipes, signals (P3)
+- [`users-and-permissions.md`](design/users-and-permissions.md): users, file permissions, limits per user (P4)
 
 ## plans
 
