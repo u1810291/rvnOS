@@ -23,7 +23,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use mm::PAGE_SIZE;
 use mm::bitmap::{self, BitmapAllocator};
-use mm::heap::{GRANULE, Heap};
+use mm::heap::{BLOCK, GRANULE, Heap};
 use mm::paging::{self, Attributes, ENTRIES, MapError, TableMemory};
 use mm::plan::Plan;
 use mm::range::{PhysRange, RangeSet};
@@ -602,6 +602,24 @@ pub fn heap_stats() -> (u64, u64) {
     HEAP.with(|h| h.as_ref().map_or((0, 0), |h| (h.free_bytes(), h.size())))
 }
 
+/// Whether less than `1 / fraction` of the heap is free in whole blocks ([`Heap::whole_bytes`]):
+/// what is kept for allocations that cannot be refused must be of use to them, and free bytes can
+/// all be gaps that programs left between small objects.
+pub fn heap_below(fraction: u64) -> bool {
+    !heap_leaves(0, fraction)
+}
+
+/// Whether the whole blocks are still `1 / fraction` of the heap after an allocation of `size`.
+pub fn heap_leaves(size: u64, fraction: u64) -> bool {
+    HEAP.with(|h| {
+        h.as_ref().is_some_and(|h| {
+            // It may start and end inside a block.
+            let taken = if size == 0 { 0 } else { size + 2 * BLOCK };
+            h.whole_bytes() >= taken + h.size() / fraction
+        })
+    })
+}
+
 /// Allocation-failure injection (test only, `docs/design/overflow-and-allocation-failure.md`): the `N`th heap
 /// allocation made by the arming CPU after [`inject_arm`] returns null, as if the heap were
 /// exhausted. 0 = off. One relaxed load per allocation when off.
@@ -843,12 +861,6 @@ const HEAP_RESERVE_FRACTION: u64 = 8;
 /// still refused, so that they cannot use up all of the reserve.
 const COPY_RESERVE_FRACTION: u64 = 16;
 
-/// Whether less than a `1 / fraction` of the heap is free.
-fn heap_below(fraction: u64) -> bool {
-    let (free, total) = heap_stats();
-    free < total / fraction
-}
-
 /// Pages mapped, unmapped or shared by `fork` per critical section, which masks IRQs.
 const BATCH: usize = 16;
 
@@ -889,6 +901,21 @@ fn user_tables() -> PhysTables<fn() -> Option<u64>> {
         alloc: || None,
         allocated: 0,
     }
+}
+
+/// [`fits_a_block`] for the address space, which is allocated without a way to be refused.
+const _: () = assert!(fits_a_block::<AddressSpace>());
+
+/// Whether an `Arc` or `Box` of `T` always finds a place while a whole block of the heap is free,
+/// as the reserve ([`heap_below`]) promises.
+pub(crate) const fn fits_a_block<T>() -> bool {
+    // An `Arc` puts two counters before the value, padded to its alignment.
+    let counters = if align_of::<T>() > 16 {
+        align_of::<T>()
+    } else {
+        16
+    };
+    (size_of::<T>() + counters) as u64 <= BLOCK
 }
 
 impl AddressSpace {

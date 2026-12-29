@@ -142,6 +142,10 @@ static LAST: [IrqCell<Option<Arc<Thread>>>; MAX_CPUS] = [const { IrqCell::new(No
 type EntryTable = alloc::vec::Vec<(usize, fn(usize) -> !)>;
 static ENTRIES: IrqCell<EntryTable> = IrqCell::new(alloc::vec::Vec::new());
 
+// Both are allocated without a way to be refused.
+const _: () = assert!(crate::mm::fits_a_block::<Thread>());
+const _: () = assert!(crate::mm::fits_a_block::<FpState>());
+
 /// Makes the context already executing on this CPU a thread (boot code, secondary idle
 /// loop). Fails if this CPU already has a current thread.
 pub fn adopt_current(id: usize) -> Option<Arc<Thread>> {
