@@ -3,10 +3,11 @@
 What is done, what is left and how to continue. **Start here when picking the work up again**, and update this file
 whenever a step ends. Details are in the linked documents.
 
-**Last updated:** 2026-12-29. **Now:** known limits and parallel tests, on `chore/known-limits`, local. Then the code of
-P3.5, signals: its [design](../design/threads-pipes-signals.md) is approved. P3.4, pipes, is done: #41 into `main`.
+**Last updated:** 2026-12-29. **Now:** the code of P3.5, signals, step 1 of 4, on `feat/p3-signals`, local
+([design](../design/threads-pipes-signals.md), approved). Known limits and parallel tests are done on `chore/known-limits`,
+local, not pushed yet. P3.4, pipes: #41 into `main`.
 
-## In progress: known limits and parallel tests
+## Finished: known limits and parallel tests
 
 Branch `chore/known-limits`, on top of `feat/p3-pipes` (#41).
 
@@ -14,10 +15,21 @@ Branch `chore/known-limits`, on top of `feat/p3-pipes` (#41).
 |---|---|---|
 | 1 | Look up two facts in the Arm manual that the code relies on | Done: both hold |
 | 2 | Compare the context switch with the version before reliability task F1 | Done: 15% slower on real cores |
-| 3 | Test a sleeping lock whose queue is refused memory | |
-| 4 | `ulib::mem::Mapping` without `unsafe` | |
-| 5 | `scripts/test-qemu.sh` runs two QEMU tests at once | |
-| 6 | Review, tests, commit | |
+| 3 | Test a sleeping lock whose queue is refused memory | Done: no mistake found |
+| 4 | `ulib::mem::Mapping` without `unsafe` | Done |
+| 5 | `scripts/test-qemu.sh` runs two QEMU tests at once | Done: 12 minutes instead of 22 |
+| 6 | Review, tests, commit | Done |
+| 7 | Push and pull request | Waiting for the owner |
+
+- **Tests:** the ones that measure time still run alone, after the others. `JOBS=1` runs one at a time, `ONLY='...'` only some.
+  If macOS runs short of memory, the script goes back to one at a time by itself.
+- The script did not require the 12 newest pipe and futex rows to have run. Now it does. They had run and passed.
+- **Memory from `map`:** programs now read and write it through a pipe, so the kernel does the access. It is slower, but only
+  test programs do it. Threads that use such memory as their stack check that programs reach it themselves.
+- **`unsafe` that is left in test programs:** `mapper`, `forker`, `threader`, `fresh`, `tpidr` and `init` use it to look at
+  registers, for unaligned and exclusive accesses, and to fault at an exact address. Safe Rust has no way to do that.
+
+**Checks:** 414 host tests, format, lint, and the shorter suite: 79 checks, no failure, 712 s.
 
 **The context switch since before F1** (`50afedc` against `9f10dbc`, two processes, one CPU, there and back):
 
@@ -313,9 +325,10 @@ about 8 s.
 
 - [x] Write the detailed design ([P3.5](../design/threads-pipes-signals.md))
 - [x] Get it approved, with its three questions
-- [ ] `kill`, `signal_action`, `signal_mask`, `signal_return`; signals 2, 9, 15 and 17
-- [ ] Sleeping calls return `EINTR`
-- [ ] Shell: `run` waits, Ctrl-C interrupts, `run ... &` does not wait
+- [ ] Step 1: `kill`, `signal_action`, `signal_mask`, `signal_return`; signals 2, 9, 15 and 17
+- [ ] Step 2: sleeping calls return `EINTR`; the signal for an ended child
+- [ ] Step 3: shell: `run` waits, Ctrl-C interrupts, `run ... &` does not wait
+- [ ] Step 4: remaining tests, deliberate mistakes, measurements
 - [ ] Until P4 a program may signal only itself and its descendants
 
 ### 3. Finish P3
@@ -361,7 +374,6 @@ D3.1, reading the device tree and bindings, needs no phone.
 
 - Files are read-only. There is no disk cache.
 - Threads stay on the CPU they start on. `exec` beside busy threads can take seconds with one CPU.
-- What a sleeping lock does when its queue is refused memory is not tested.
 - The context switch is about 15% slower than before reliability task F1 on real cores, and 33% under emulation.
 
 ## How to continue
