@@ -36,8 +36,8 @@ Both crates are `no_std` + `alloc` and `#![forbid(unsafe_code)]`.
   under another name, so a walk looks up at most 128 names (`LOOKUPS_MAX`);
   needing more is `NameTooLong`. Symbolic links are not followed: one
   on the way or at the end is `Unsupported`.
-- `OpenFile { reader, offset }` and `Descriptors` (at most 64; 0 to 2 are the console and
-  cannot be closed or replaced yet; the lowest free number is given out).
+- `OpenFile { reader, offset }` and `Descriptors` (at most 64; 0 to 2 start as the console but
+  are ordinary numbers since P3.4; the lowest free number is given out).
 - An open file can be read without moving its offset (`peek`, then `advance`), and directory
   entries taken without moving its cookie (`entries`, then `advance_to`). A file may be moved past
   its end, not before 0 or beyond `i64::MAX`. A directory can only be moved back to the start.
@@ -157,8 +157,9 @@ Usual work, also with 1 KiB blocks and measured in the same tests:
 | 15 | `fstat(fd, buf)` | fixed 32-byte little-endian record |
 | 16 | `getdents(fd, buf, len)` | whole records only; 0 at the end; `EINVAL` if not one fits |
 
-- A descriptor number above `u32::MAX` is `EBADF`, never cut short. 0 to 2 are `EBADF` for these
-  calls.
+- A descriptor number above `u32::MAX` is `EBADF`, never cut short. A descriptor may also be the
+  console or an end of a pipe ([`threads-pipes-signals.md`](threads-pipes-signals.md), P3.4): then `lseek` gives `ESPIPE`
+  and `getdents` `ENOTDIR`.
 - `open`: a length of 0 is `ENOENT`, over 4096 `ENAMETOOLONG`, both before the path is read.
 - `read` and `getdents` take at most 256 KiB. `read` uses a kernel buffer of at most what is left of the
   file, and a smaller one when the heap is short (`memory::piece_buffer`). `getdents` fills at most 4 KiB per call, so it may

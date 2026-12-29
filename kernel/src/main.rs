@@ -51,6 +51,7 @@ mod interrupts;
 mod iommu;
 mod memory;
 mod pci;
+mod pipe;
 mod power;
 mod process;
 mod rtc;

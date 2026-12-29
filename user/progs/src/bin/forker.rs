@@ -275,7 +275,7 @@ fn basic() -> i64 {
     if child == 0 {
         // The text of the program: not writable, shared or not.
         let text = main as fn() -> i64 as usize as u64;
-        expect!(8, sys::fstat_raw(0, text), sys::EBADF);
+        expect!(8, sys::fstat_raw(50, text), sys::EBADF);
         let fd = sys::open("/pattern.bin") as u64;
         expect!(9, sys::fstat_raw(fd, text), sys::EFAULT);
         return 0;

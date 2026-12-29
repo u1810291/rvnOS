@@ -6,11 +6,12 @@ use alloc::vec::Vec;
 
 use fdt::Fdt;
 
-use crate::process::Pid;
+use crate::files::Object;
+use crate::process::{Pid, SpawnError};
 
 pub fn run(fdt: &Fdt) -> ! {
     kprintln!("shell: type 'help'");
-    let mut line = [0u8; 64];
+    let mut line = [0u8; 128];
     let mut len = 0;
     // The programs `run` started that are not yet reported.
     let mut started = Vec::new();
@@ -144,23 +145,60 @@ fn report_finished(started: &mut Vec<Pid>) {
     });
 }
 
-/// `run PATH [ARGS...]`: starts the program and prints its pid. argv[0] is the path.
-fn run_program(words: &str, running: &mut Vec<Pid>) {
-    report_finished(running);
+/// Starts the programs of `A | B | ...`, each a path and its arguments, and tells `report` the path
+/// and the outcome of each. The output of one is the input of the next: a pipe as its 1 and the
+/// other's 0. Every other of the descriptors 0 to 2 is the console.
+///
+/// No end is kept here. So if one cannot start, the one before it gets `EPIPE` and the one after
+/// it the end of the data. `false` if one of them is empty; then nothing starts.
+pub fn start_pipeline(
+    command: &str,
+    mut report: impl FnMut(&str, Result<Pid, SpawnError>),
+) -> bool {
+    let stages = || command.split('|').map(str::trim_ascii);
+    if stages().any(str::is_empty) {
+        return false;
+    }
+    let mut input = Object::Console;
+    let mut stages = stages().peekable();
+    while let Some(stage) = stages.next() {
+        let path = stage.split_ascii_whitespace().next().unwrap_or_default();
+        let (output, next) = match stages.peek().map(|_| crate::pipe::new()) {
+            None => (Ok(Object::Console), Object::Console),
+            Some(Some((reader, writer))) => (Ok(Object::Writer(writer)), Object::Reader(reader)),
+            // The next one finds the end of the data at once: that is what the console gives.
+            Some(None) => (Err(SpawnError::NoMemory), Object::Console),
+        };
+        let input = core::mem::replace(&mut input, next);
+        report(
+            path,
+            output.and_then(|output| start_stage(path, stage, input, output)),
+        );
+    }
+    true
+}
+
+/// Starts one program of a pipeline. argv[0] is the path.
+fn start_stage(path: &str, words: &str, input: Object, output: Object) -> Result<Pid, SpawnError> {
     let mut args = proc::ArgBlock::new();
-    let mut words = words.split_ascii_whitespace();
-    let Some(path) = words.next() else {
+    for word in words.split_ascii_whitespace() {
+        args.push(word.as_bytes())?;
+    }
+    let mut files = crate::process::console_files()?;
+    for (number, object) in [(0, input), (1, output)] {
+        files.set(number, object)?;
+    }
+    crate::process::spawn_with_files(path.as_bytes(), &args, crate::process::next_cpu(), files)
+}
+
+/// `run PATH [ARGS...] [| PATH [ARGS...]]...`: starts the programs and prints their pids.
+fn run_programs(command: &str, running: &mut Vec<Pid>) {
+    report_finished(running);
+    if command.trim_ascii().is_empty() {
         kprintln!("run: no path");
         return;
-    };
-    let started = core::iter::once(path)
-        .chain(words)
-        .try_for_each(|word| args.push(word.as_bytes()))
-        .map_err(crate::process::SpawnError::from)
-        .and_then(|()| {
-            crate::process::spawn_path(path.as_bytes(), &args, crate::process::next_cpu())
-        });
-    match started {
+    }
+    let whole = start_pipeline(command, |path, started| match started {
         Ok(pid) => {
             kprintln!("started pid {pid}");
             // Without memory to remember it, its entry just stays.
@@ -168,7 +206,10 @@ fn run_program(words: &str, running: &mut Vec<Pid>) {
                 running.push(pid);
             }
         }
-        Err(e) => kprintln!("run: {e}"),
+        Err(e) => kprintln!("run: {path}: {e}"),
+    });
+    if !whole {
+        kprintln!("run: a program is missing before or after |");
     }
 }
 
@@ -176,7 +217,7 @@ fn execute(command: &str, fdt: &Fdt, started: &mut Vec<Pid>) {
     match command.trim() {
         "" => {}
         "help" => kprintln!(
-            "commands: uptime, cpus, threads, ps, timeline, mem, devices, bind PATH, unbind PATH, ls [PATH], cat PATH, run PATH [ARGS...], dt, date, selftest, poweroff, reboot"
+            "commands: uptime, cpus, threads, ps, timeline, mem, devices, bind PATH, unbind PATH, ls [PATH], cat PATH, run PATH [ARGS...] [| PATH [ARGS...]]..., dt, date, selftest, poweroff, reboot"
         ),
         "ls" => ls("/"),
         "cpus" => {
@@ -251,7 +292,7 @@ fn execute(command: &str, fdt: &Fdt, started: &mut Vec<Pid>) {
             Some(("bind", path)) => report(crate::devices::bind(path.trim())),
             Some(("ls", path)) => ls(path.trim()),
             Some(("cat", path)) => cat(path.trim()),
-            Some(("run", words)) => run_program(words, started),
+            Some(("run", words)) => run_programs(words, started),
             _ => kprintln!("unknown command: {other}"),
         },
     }

@@ -92,6 +92,7 @@ dependencies = [
  "mm",
  "mmio",
  "pci",
+ "pipe",
  "pl011",
  "pl031",
  "pl061",
@@ -125,6 +126,10 @@ dependencies = [
  "fdt",
  "mmio",
 ]
+
+[[package]]
+name = "pipe"
+version = "0.1.0"
 
 [[package]]
 name = "pl011"

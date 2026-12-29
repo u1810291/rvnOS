@@ -1,6 +1,6 @@
 # Threads, futexes, pipes and signals (P3)
 
-Status: approved on 2026-12-27 with the recommendations below; P3.0 to P3.3 implemented. Plan step P3 in
+Status: approved on 2026-12-27 with the recommendations below; P3.0 to P3.4 implemented. Plan step P3 in
 [`driver-and-linux-parity-plan.md`](../plans/driver-and-linux-parity-plan.md). Builds on
 [`processes-from-disk.md`](processes-from-disk.md).
 
@@ -239,6 +239,20 @@ dropping the last reference closes that end and wakes the other side. Ends are d
 - **Sleeping** holds no lock. The thread puts itself on the pipe's list in the step that finds nothing to do, and asks
   whether it must leave its process before it sleeps and when it wakes. The list can be refused memory; then the
   thread looks again after a millisecond. A change wakes all sleepers of the other side, who look again.
+
+**Details decided before the code** (2026-12-29):
+
+- The lowest free number is given out, so 0 to 2 as well once they are closed. `dup(n, n)` gives `n`; `new` above 63 is `EBADF`.
+- `write` to a file, and any call on a number that is not open, is `EBADF` (until now `write` gave `EINVAL`). A length of 0 gives 0.
+- `fstat` on a pipe or the console: inode 0, size 0, mode `0o010600` or `0o020600`.
+- Bytes go through a kernel buffer of 4096 in both directions, and the copy between it and the ring is made under the pipe's
+  spinlock. So no program's address is touched under a spinlock.
+- The lock of the reading side is never held while sleeping for data: another process may wait for it, and must stay killable.
+- `write` on a pipe goes on until everything is written. It runs with interrupts on and looks before every piece whether
+  the thread must leave.
+- New errors: `EPIPE` (-32), `ESPIPE` (-29).
+- One `read` from a pipe gives at most 256 KiB, as from a file, so that a fast writer cannot keep a reader in the kernel.
+- If the shell cannot start one program of a pipeline, the one before it gets `EPIPE` and the one after it the end of the data.
 
 **Shell:** `run a | b`, with arguments. The shell makes the pipes, gives each program its ends as 0 and 1, and keeps none.
 

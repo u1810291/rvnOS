@@ -1,0 +1,9 @@
+[package]
+name = "pipe"
+description = "The state of a pipe: what its ring holds, which ends are open and who sleeps at them"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

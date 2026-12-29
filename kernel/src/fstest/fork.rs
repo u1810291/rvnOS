@@ -131,7 +131,7 @@ fn framebuffer(r: &mut Results, cpu: usize) {
 }
 
 /// Takes every frame but `leave`.
-fn hog(leave: usize) -> Vec<kcore::mm::OwnedFrames> {
+pub(super) fn hog(leave: usize) -> Vec<kcore::mm::OwnedFrames> {
     let mut held = Vec::new();
     let mut chunk = 256;
     while chunk > 0 && kcore::mm::frame_stats().0 > leave {

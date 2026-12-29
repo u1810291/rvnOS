@@ -7,6 +7,7 @@
 //! * `futexer order`: how many are woken, and which.
 //! * `futexer apart`: other addresses, and the same one in another process.
 //! * `futexer hand-over N`: two threads take turns N times.
+//! * `futexer gap N`: a word changes just as a thread goes to sleep at it, N times.
 //! * `futexer race N`: wakes that race with time limits and changes of the word, each counted.
 //! * `futexer mutex N`, `condvar N`, `join N`, `fork N`: see there.
 //! * `futexer end HOW`: `exit` (code 5), `fault`, `exec` (code 9) or `kill` (by the kernel) while
@@ -76,6 +77,7 @@ fn main() -> i64 {
         Some(b"order") => order(),
         Some(b"apart") => apart(),
         Some(b"hand-over") => hand_over(count),
+        Some(b"gap") => gap(count),
         Some(b"race") => race(count),
         Some(b"mutex") => mutex(count),
         Some(b"condvar") => condvar(count),
@@ -434,6 +436,69 @@ fn hand_over(turns: u32) -> i64 {
         "futexer: {turns} hand-overs at varied times, {} after a sleep",
         get(&SLEPT)
     );
+    0
+}
+
+/// Pairs that `gap` runs at once, so that they also meet at the kernel's lock.
+const PAIRS: usize = 2;
+/// The word a pair's sleeper waits at, and the round it is in, each on a page of its own.
+static CHANGES: [OnePage; PAIRS] = [const { OnePage(AtomicU32::new(0)) }; PAIRS];
+static ROUNDS: [OnePage; PAIRS] = [const { OnePage(AtomicU32::new(0)) }; PAIRS];
+
+extern "C" fn sleeps_in_gap(i: u64) -> ! {
+    let (word, round) = (&CHANGES[i as usize].0, &ROUNDS[i as usize].0);
+    let mut random = Random(0x1234_5678 + i as u32);
+    for n in 0..get(&TURNS) {
+        set(round, n + 1);
+        random.delay(16);
+        while get(word) == n {
+            // One change and one wake: if that is missed, nothing else ends this.
+            match sys::futex_wait(word, n, FOREVER) {
+                0 | sys::EAGAIN => {}
+                r => fail("wait in the gap", r),
+            }
+        }
+    }
+    thread::exit()
+}
+
+/// Changes the word once in every round, when the other has just begun its call. The wakes before
+/// that make it shorter than the other's way: they leave the kernel's lock in this CPU's cache, so
+/// that the last one gets it at once, while the word is still in the other's. A kernel that reads
+/// the word before the thread is in the queue then has a gap in which this fits.
+extern "C" fn changes_in_gap(i: u64) -> ! {
+    let (word, round) = (&CHANGES[i as usize].0, &ROUNDS[i as usize].0);
+    let mut random = Random(0x8765_4321 - i as u32);
+    for n in 0..get(&TURNS) {
+        let mut looks = 0u32;
+        while get(round) != n + 1 {
+            looks += 1;
+            if looks.is_multiple_of(1000) {
+                sys::yield_now();
+            }
+            core::hint::spin_loop();
+        }
+        for _ in 0..random.below(4) {
+            sys::futex_wake(&OTHER, 1);
+        }
+        random.delay(64);
+        set(word, n + 1);
+        sys::futex_wake(word, 1);
+    }
+    thread::exit()
+}
+
+fn gap(rounds: u32) -> i64 {
+    set(&TURNS, rounds);
+    let mut team = Team::new();
+    for i in 0..PAIRS as u64 {
+        team.start(sleeps_in_gap, i);
+        team.start(changes_in_gap, i);
+    }
+    team.join();
+    for i in 0..PAIRS {
+        expect!(1, (get(&CHANGES[i].0), get(&ROUNDS[i].0)), (rounds, rounds));
+    }
     0
 }
 

@@ -126,6 +126,33 @@ Sleeps there have no time limit: a lost wake-up makes the row fail after 30 s. T
 hand-over between two CPUs and of locking a free mutex, for information. The queue has host tests and a part in the random
 interleavings of `crates/proctable`.
 
+P3.4 adds the `fstest` rows `pipe-basic`, `pipe-dup`, `pipe-spawn`, `pipe-fork`, `pipe-chain`, `pipe-chain-broken`,
+`pipe-stream` (100 MB with a checksum), `pipe-memory` (refused memory), `pipe-close` (ends closed at every moment),
+`pipe-end` (a process ends while its threads sleep at pipes) and `pipe-leak` (`kernel/src/fstest/pipe.rs`,
+`user/progs/src/bin/piper.rs`), and host tests of the state in `crates/pipe`. With `threads=1`, `pipe-close` and
+`pipe-end` are left out. The new row `futex-gap` changes a word just as a thread goes to sleep there.
+
+Twelve deliberate mistakes were put into the pipes one at a time (2026-12-29, four CPUs, HVF, one run each):
+
+| Mistake | Caught by |
+|---|---|
+| A reader enters the list without looking again | host tests, `pipe-close`, `pipe-leak` |
+| Reading does not wake writers | host tests, `pipe-fork`, `pipe-chain`, `pipe-stream` and others |
+| Closing the end to write wakes nobody | host tests, `pipe-stream`, `pipe-close`, `pipe-end` |
+| Closing the end to read wakes nobody | host tests, `pipe-close`, `pipe-end` |
+| Bytes leave the ring before the program has them | `pipe-basic` |
+| Two readers copy at once | `pipe-close` |
+| A piece enters in parts | `pipe-fork` |
+| A sleeper does not ask whether it must leave | `pipe-end` |
+| The reading lock is kept while sleeping | `pipe-end` |
+| A sleeper refused its place sleeps without a limit | `pipe-memory` |
+| `pipe` with a bad address leaves its descriptors open | `pipe-basic` |
+| The shell keeps a copy of an end | `pipe-chain`, `pipe-chain-broken` |
+
+`futex-gap` caught a kernel that reads the word before it enters the queue in 5 of 5 boots (four CPUs, HVF). Limits: with
+one CPU a close never came before the other side's call, so `pipe-close` needs two for its full sweep; and a program gets
+`ENOMEM` from `pipe` only through missing frames, as the refused heap allocations are tested from a kernel thread.
+
 `scripts/test-qemu.sh` adds
 `files and programs from disk` on three transports, with one CPU, with `threads=1` and, on Apple
 Silicon, under HVF; `init` from

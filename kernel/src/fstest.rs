@@ -7,6 +7,7 @@ mod exec;
 mod fork;
 mod futex;
 mod map;
+mod pipe;
 mod thread;
 
 use alloc::format;
@@ -78,6 +79,7 @@ pub fn run() -> bool {
     map::rows(&mut r, other);
     thread::rows(&mut r, other);
     futex::rows(&mut r, other);
+    pipe::rows(&mut r, other);
     unbind(&mut r, other); // last: the mount is dead afterwards
     kprintln!("fstest: {}/{} passed", r.passed, r.total);
     r.passed == r.total
