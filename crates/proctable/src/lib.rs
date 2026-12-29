@@ -15,6 +15,11 @@
 //! or that lets a member take it. A call that sleeps ends for a signal only in a member that has
 //! claimed it ([`Table::interrupted`]), so no other member can take it meanwhile.
 //!
+//! Processes can be signalled as a [`Job`]: those the kernel started for one purpose and all their
+//! descendants. An entry holds the number of its job, so that a process whose parent has ended is
+//! still reached. A process that is ending gets no more children, so signal 9 to a job leaves none
+//! of it ([`Table::signal_job`]).
+//!
 //! An entry is running, or finished with a status, or dead: finished with nobody left who may
 //! ask for it. A dead entry is invisible to every lookup and only waits for [`Table::collect`],
 //! so that [`Table::finish`] needs no memory however many entries it ends.
@@ -33,6 +38,8 @@ pub use members::{AddError, Exec, Futex, Key, Left, Next};
 use signal::{Action, Change, Set, Signal};
 
 pub type Pid = u64;
+/// The number of a job; 0 for a process that belongs to none.
+pub type Job = u64;
 
 /// Entries at most, running and finished together.
 pub const MAX_ENTRIES: usize = 256;
@@ -47,6 +54,8 @@ pub enum InsertError {
     /// As many entries as the parent may fill the table to exist ([`Table::is_full`]).
     Full,
     NoMemory,
+    /// The parent is ending, or has ended.
+    ParentEnding,
 }
 
 /// What [`Table::wait`] found.
@@ -110,6 +119,8 @@ enum State<S> {
 struct Entry<P, S, T, M> {
     pid: Pid,
     parent: Parent,
+    /// Kept when the parent ends.
+    job: Job,
     state: State<S>,
     /// A thread of the parent has found it finished and is reporting it.
     taken: bool,
@@ -177,11 +188,39 @@ impl<P, S: Copy + BySignal, T: Copy, M> Table<P, S, T, M> {
         self.entries.get_mut(at)
     }
 
-    /// Adds a running process, a child of the process `parent` or of the kernel (`None`), with
-    /// one member, whose key is returned with the pid. What is refused comes back.
+    /// Adds a running process, a child of the process `parent`, whose job it shares, or of the kernel
+    /// (`None`), with one member, whose key is returned with the pid. What is refused comes back.
+    ///
+    /// A parent that is ending gets no child: a signal 9 sent to its job has not reached the child,
+    /// and will not. Linux refuses for the same reason (`copy_process` in `kernel/fork.c`).
     pub fn insert(
         &mut self,
         parent: Option<Pid>,
+        payload: P,
+        start: M,
+    ) -> Result<(Pid, Key), (InsertError, P, M)> {
+        let job = match parent.map(|p| self.entry(p)) {
+            None => 0,
+            Some(Some(e)) if e.members.ending().is_none() => e.job,
+            Some(_) => return Err((InsertError::ParentEnding, payload, start)),
+        };
+        self.add_entry(parent, job, payload, start)
+    }
+
+    /// [`Self::insert`] for a child of the kernel that belongs to `job`.
+    pub fn insert_in_job(
+        &mut self,
+        job: Job,
+        payload: P,
+        start: M,
+    ) -> Result<(Pid, Key), (InsertError, P, M)> {
+        self.add_entry(None, job, payload, start)
+    }
+
+    fn add_entry(
+        &mut self,
+        parent: Option<Pid>,
+        job: Job,
         payload: P,
         start: M,
     ) -> Result<(Pid, Key), (InsertError, P, M)> {
@@ -199,15 +238,11 @@ impl<P, S: Copy + BySignal, T: Copy, M> Table<P, S, T, M> {
             return Err((InsertError::NoMemory, payload, start));
         }
         self.last_key += 1;
-        let parent = match parent {
-            None => Parent::Kernel,
-            Some(p) if self.status(p).is_some_and(|s| s.is_none()) => Parent::Process(p),
-            Some(_) => Parent::Nobody,
-        };
         self.last += 1;
         self.entries.push(Entry {
             pid: self.last,
-            parent,
+            parent: parent.map_or(Parent::Kernel, Parent::Process),
+            job,
             state: State::Running,
             taken: false,
             watcher: None,
@@ -486,6 +521,25 @@ impl<P, S: Copy + BySignal, T: Copy, M> Table<P, S, T, M> {
             self.deliver(pid, signal);
         }
         Ok(())
+    }
+
+    /// [`Self::send`] by the kernel, which may signal every process. `false` if there is no such
+    /// process.
+    pub fn send_from_kernel(&mut self, pid: Pid, signal: Signal) -> bool {
+        let known = self.entry(pid).is_some();
+        self.deliver(pid, signal);
+        known
+    }
+
+    /// Sends `signal` to every running process of `job`, in one step, and says to how many. Job 0
+    /// is none, so nobody is reached. After signal 9 no process of the job runs its program again,
+    /// and none is added by one of them. Threads to wake are flagged.
+    pub fn signal_job(&mut self, job: Job, signal: Signal) -> usize {
+        let reached = self
+            .entries
+            .iter_mut()
+            .filter(|e| job != 0 && e.job == job && matches!(e.state, State::Running));
+        reached.map(|e| e.members.send(signal)).count()
     }
 
     /// Sends `signal` to `pid`, if it runs. Threads to wake are flagged.

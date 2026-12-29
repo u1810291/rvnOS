@@ -49,7 +49,7 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 
 use kcore::exception::{Esr, TrapFrame, UserFault};
 use kcore::mm::{
@@ -59,6 +59,7 @@ use kcore::sync::IrqCell;
 use kcore::try_arc::TryArc;
 use mm::paging::Attributes;
 use proc::{ArgBlock, ArgError, Name};
+pub use proctable::Job;
 use proctable::{AddError, BySignal, Exec, Futex, InsertError, Key, Left, Table, Wait, Watch};
 use signal::Signal;
 use vfs::{Descriptors, OpenFile, PATH_MAX};
@@ -424,6 +425,8 @@ pub enum SpawnError {
     NoMemory,
     /// The process table is full.
     TooManyProcesses,
+    /// The process that wants a child is ending.
+    ParentEnding,
 }
 
 impl SpawnError {
@@ -438,6 +441,8 @@ impl SpawnError {
             Self::File(e) => crate::files::errno(e),
             Self::BadArguments => sys::E2BIG,
             Self::MalformedArguments => sys::EINVAL,
+            // Never seen: the thread ends on the way back to EL0.
+            Self::ParentEnding => sys::EINTR,
         }
     }
 }
@@ -456,6 +461,7 @@ impl core::fmt::Display for SpawnError {
             Self::MalformedArguments => f.write_str("arguments not NUL-terminated"),
             Self::NoMemory => f.write_str("out of memory"),
             Self::TooManyProcesses => f.write_str("too many processes"),
+            Self::ParentEnding => f.write_str("the parent is ending"),
         }
     }
 }
@@ -606,10 +612,11 @@ fn heap_reserve() -> Result<(), SpawnError> {
     Ok(())
 }
 
-/// Gives a loaded program a process, a child of `parent` (`None`: of the kernel), and a thread
-/// on `cpu`.
+/// Gives a loaded program a process, a child of `parent` or, in `job`, of the kernel (`None`), and a
+/// thread on `cpu`. A child of a process is in the job of its parent.
 fn start(
     parent: Option<Pid>,
+    job: Job,
     name: Name,
     (aspace, start): (Arc<AddressSpace>, Start),
     files: Descriptors<Object>,
@@ -631,11 +638,13 @@ fn start(
     let (pid, key) = PROCS
         .with(|p| match (parent, forker) {
             (Some(parent), Some(key)) => p.insert_forked(parent, key, process, start),
-            _ => p.insert(parent, process, start),
+            (Some(_), None) => p.insert(parent, process, start),
+            (None, _) => p.insert_in_job(job, process, start),
         })
         .map_err(|(e, ..)| match e {
             InsertError::Full => SpawnError::TooManyProcesses,
             InsertError::NoMemory => SpawnError::NoMemory,
+            InsertError::ParentEnding => SpawnError::ParentEnding,
         })?;
     let spawned = if forker.is_some() {
         sched::spawn_forked(
@@ -683,27 +692,36 @@ pub fn spawn(
     let mut source = bytes;
     let (aspace, entry) = load(&mut source, &args)?;
     let loaded = (aspace, Start::Program(entry));
-    start(None, name, loaded, console_files()?, cpu)
+    start(None, 0, name, loaded, console_files()?, cpu)
 }
 
 /// Starts the program at `path` as a new process of the kernel on `cpu`. Reads the disk, so it
 /// sleeps.
 pub fn spawn_path(path: &[u8], args: &ArgBlock, cpu: usize) -> Result<Pid, SpawnError> {
-    spawn_with_files(path, args, cpu, console_files()?)
+    spawn_in_job(0, path, args, cpu, console_files()?)
 }
 
-/// [`spawn_path`] with these descriptors. On an error they are dropped.
-pub fn spawn_with_files(
+/// The number of a job that has no process yet. Never given out again.
+pub fn new_job() -> Job {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// [`spawn_path`] of a program that belongs to `job`, with these descriptors. On an error they are
+/// dropped.
+pub fn spawn_in_job(
+    job: Job,
     path: &[u8],
     args: &ArgBlock,
     cpu: usize,
     files: Descriptors<Object>,
 ) -> Result<Pid, SpawnError> {
-    spawn_child(None, path, args, cpu, files)
+    spawn_child(None, job, path, args, cpu, files)
 }
 
 fn spawn_child(
     parent: Option<Pid>,
+    job: Job,
     path: &[u8],
     args: &ArgBlock,
     cpu: usize,
@@ -712,7 +730,7 @@ fn spawn_child(
     admit(parent)?;
     let (aspace, entry) = load_file(path, args)?;
     let loaded = (aspace, Start::Program(entry));
-    start(parent, Name::of_path(path), loaded, files, cpu)
+    start(parent, job, Name::of_path(path), loaded, files, cpu)
 }
 
 /// An open program file as [`load`] reads it.
@@ -1103,7 +1121,7 @@ fn sys_spawn(path: u64, len: u64, args: u64, args_len: u64) -> Result<i64, i64> 
     let (name, args) = program_args(path, len, args, args_len)?;
     let parent = current_pid().ok_or(sys::EINVAL)?;
     let files = with_files(|files| files.try_clone_first(STANDARD)).map_err(crate::files::errno)?;
-    with_irqs(|| spawn_child(Some(parent), &name, &args, next_cpu(), files))
+    with_irqs(|| spawn_child(Some(parent), 0, &name, &args, next_cpu(), files))
         .map(|pid| pid as i64)
         .map_err(SpawnError::errno)
 }
@@ -1142,7 +1160,7 @@ fn sys_fork(frame: &TrapFrame) -> Result<i64, i64> {
             cpu => cpu,
         };
         let start_at = (child, Start::Forked(registers, me.key));
-        start(Some(parent), name, start_at, files, cpu)
+        start(Some(parent), 0, name, start_at, files, cpu)
             .map(|pid| pid as i64)
             .map_err(SpawnError::errno)
     })
@@ -1635,6 +1653,21 @@ pub fn kill(pid: Pid) -> bool {
     let running = PROCS.with(|p| p.end(pid, Status::KILLED, None)).is_some();
     wake_flagged();
     running
+}
+
+/// Sends `signal` to `pid`, whoever its parent is. `false` if there is no such process.
+pub fn send(pid: Pid, signal: Signal) -> bool {
+    let known = PROCS.with(|p| p.send_from_kernel(pid, signal));
+    wake_flagged();
+    known
+}
+
+/// Sends `signal` to all processes of `job` that run, descendants whose parent has ended too, and
+/// says to how many. After signal 9 none of them runs its program again or gets a child.
+pub fn signal_job(job: Job, signal: Signal) -> usize {
+    let reached = PROCS.with(|p| p.signal_job(job, signal));
+    wake_flagged();
+    reached
 }
 
 pub fn status(pid: Pid) -> Option<Status> {

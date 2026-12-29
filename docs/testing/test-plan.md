@@ -202,6 +202,22 @@ Five more for step 2, in the same way:
 Six boots of the benchmarks before and after, alternating (one CPU, HVF): `getpid` 56.6 and 56.1 ns, a yield between two
 processes 321.7 and 318.7 ns; no difference beyond the noise.
 
+Step 3 adds the row `signal-job`: 100 jobs, twice, each with two programs of which one is always in a `fork`, in several
+descendants with and without a parent, and one always in a `spawn`. One signal 9 at a moment that changes leaves none of them
+and loses nothing; a program of another job goes on; job 0, which is none, reaches nobody. The host tests of `crates/proctable`
+signal jobs and refuse children in the random interleavings too. The keys kept and thrown away, the line, `&` and the arguments
+of `kill` have host tests in `crates/cmdline`. The job `shell_signals` of `scripts/test-qemu.sh` types all this on the console:
+Ctrl-C to two programs joined by a pipe, one asleep and one waiting for its data, to a family with an orphan, to a program that
+handles it, which Ctrl-\ then ends, and at the prompt; `&`, `kill` and its refusals; keys typed ahead. `ps` shows nothing left
+in the end.
+
+| Mistake (2026-12-29, one at a time, one run each) | Caught by |
+|---|---|
+| A process that is ending may get a child | host tests, `signal-job` |
+| An orphan loses its job | host tests, `signal-job`, `shell_signals` |
+| `run` returns when the first program has ended | `shell_signals` |
+| Ctrl-C does not throw away what was typed before it | host tests, `shell_signals` |
+
 The self-test row `sleep-lock-memory` (`kernel/src/selftest/lock.rs`) refuses a thread its place in the queue of a
 `SleepLock`, alone and behind a full queue: it does not get the lock while that is held, then gets it once although nobody
 wakes it, and so do the others. Two deliberate mistakes, one at a time (2026-12-29, four CPUs, HVF, one run each), both
@@ -211,7 +227,7 @@ fail the row: the refused thread sleeps without a limit, or gives up.
 `files and programs from disk` on three transports, with one CPU, with `threads=1` and, on Apple
 Silicon, under HVF; `init` from
 `/sbin/init`; the embedded `init` on a disk without it; a `root=` disk that is not ext2; and
-`ls`/`cat` typed into the shell. Without `mke2fs` the cases that need the image print `SKIP`. See
+`ls`/`cat`, and `run`, Ctrl-C and `kill`, typed into the shell. Without `mke2fs` the cases that need the image print `SKIP`. See
 [`filesystem.md`](../design/filesystem.md) and
 [`processes-from-disk.md`](../design/processes-from-disk.md).
 

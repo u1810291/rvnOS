@@ -49,13 +49,15 @@ scripts/test-qemu.sh           # acceptance (4 CPUs): {EL1,EL2} × {A55,A76} + H
                                # behind an SMMUv3 (DMA isolation), the same devices with direct DMA,
                                # memory layouts, device-graph fault isolation, virtio, RTC alarm IRQ, power key,
                                # key-injection session with screenshot (M2-M4), UP, crash, shell
-scripts/qemu.sh                # interactive: shell on the console (Ctrl-A x to quit)
+scripts/qemu.sh                # interactive: shell on the console; Ctrl-C and Ctrl-\ go to it,
+                               # Ctrl-A x quits QEMU
 scripts/qemu.sh --devices      # + virtio disk, GPU and keyboard; in the QEMU monitor (Ctrl-A c):
                                # `sendkey a` types, `screendump out.ppm` captures the display
 scripts/qemu.sh --pci          # the same devices as PCI functions behind an SMMUv3 (--no-iommu: direct)
 scripts/qemu.sh --el2 --append "selftest"
 scripts/qemu.sh --hvf --smp 4 --append "selftest devgraph.verbose"   # real cores (Apple Silicon)
-scripts/qemu.sh --devices --disk my-ext2.img --append "root=0"   # then `ls /`, `cat PATH` (read-only)
+scripts/qemu.sh --devices --disk my-ext2.img --append "root=0"   # then `ls /`, `cat PATH` (read-only),
+                               # `run PATH [ARGS] [| PATH [ARGS]] [&]`, `kill PID [SIGNAL]`
 ```
 
 ### CI

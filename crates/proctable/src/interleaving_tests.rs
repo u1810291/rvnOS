@@ -92,7 +92,13 @@ impl World {
         if self.closing || self.t.len() >= PROCESSES {
             return;
         }
-        let (pid, key) = self.t.insert(parent, (), ()).unwrap();
+        let ending = parent.is_some_and(|p| self.process(p).first_cause.is_some());
+        let made = self.t.insert(parent, (), ());
+        if ending {
+            assert_eq!(made, Err((InsertError::ParentEnding, (), ())));
+            return;
+        }
+        let (pid, key) = made.unwrap();
         self.processes.push(Process {
             pid,
             first_cause: None,

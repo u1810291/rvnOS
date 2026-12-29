@@ -1,0 +1,12 @@
+[package]
+name = "cmdline"
+description = "What is typed at the debug shell: the line, keys typed ahead, `&` and the arguments of `kill`"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+signal.workspace = true
+
+[lints]
+workspace = true

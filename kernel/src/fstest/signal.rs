@@ -6,17 +6,21 @@ use alloc::vec::Vec;
 use core::cell::Cell;
 use core::sync::atomic::Ordering;
 
+use signal::Signal;
+
 use super::pipe::{known, no_pipe_left, others};
 use super::spawn_disk;
 use super::thread::no_thread_lost;
-use crate::process::{self, FORK_CPU, Status};
-use crate::selftest::Results;
+use crate::process::{self, FORK_CPU, Job, Pid, Status};
+use crate::selftest::{Results, wait_until};
 
 const LIMIT_MS: u64 = 60_000;
 /// Children with a hostile frame, per round; there are two rounds.
 const FRAMES: u64 = 1000;
 /// Signals to each call that sleeps.
 const ROUNDS: &[u8] = b"400";
+/// Jobs ended while they fork and spawn, twice.
+const JOBS: u64 = 100;
 
 pub(super) fn rows(r: &mut Results, cpu: usize) {
     let cpus = crate::smp::cpus().len().max(1);
@@ -82,6 +86,80 @@ pub(super) fn rows(r: &mut Results, cpu: usize) {
             round.get() * FRAMES
         ),
     );
+    let ended = no_thread_lost(|| jobs(cpu, apart));
+    r.check(
+        "signal-job",
+        ended.is_ok(),
+        format_args!(
+            "{JOBS} jobs, twice, always in a fork and a spawn, with children, grandchildren and orphans: one signal 9 leaves none of them, another job goes on, and no pipe, file, frame, heap byte, ASID, process or thread is lost; ms {ended:?}"
+        ),
+    );
+}
+
+fn start_in(job: Job, cpu: usize, mode: &[u8]) -> Result<Pid, String> {
+    let mut args = proc::ArgBlock::new();
+    for arg in [b"/bin/signaler", mode] {
+        args.push(arg).map_err(|e| format!("{e:?}"))?;
+    }
+    let files = process::console_files().map_err(|e| format!("{e}"))?;
+    process::spawn_in_job(job, b"/bin/signaler", &args, cpu, files).map_err(|e| format!("{e}"))
+}
+
+/// Ends [`JOBS`] jobs one after the other, beside one that must not notice.
+fn jobs(cpu: usize, apart: usize) -> Result<(), String> {
+    let known = known();
+    let job = process::new_job();
+    let other = start_in(job, apart, b"asleep")?;
+    let ended = (0..JOBS).try_for_each(|round| end_job(round, cpu, apart));
+    let unharmed = process::status(other);
+    let reached = process::signal_job(job, Signal::Interrupt);
+    let status = process::wait_reap(other, LIMIT_MS);
+    ended?;
+    let interrupted = Some(Status::Signalled(Signal::Interrupt.number()));
+    if (unharmed, reached, status) != (Some(Status::Running), 1, interrupted) {
+        return Err(format!("another job: {unharmed:?}, {reached}, {status:?}"));
+    }
+    no_pipe_left(known.len())
+}
+
+fn end_job(round: u64, cpu: usize, apart: usize) -> Result<(), String> {
+    let known = known();
+    let job = process::new_job();
+    let programs = [
+        start_in(job, cpu, b"hoppers")?,
+        start_in(job, apart, b"respawn")?,
+    ];
+    // Five that go on and one that spawns, and the ended ones whose parent goes on: the first of each
+    // that hops and the program that spawned.
+    let going = wait_until(LIMIT_MS, || others(&known).len() >= 10);
+    // At another moment of a `fork` or `spawn` each time.
+    let from = kcore::timer::counter();
+    let delay = kcore::timer::frequency() * (round * 37 % 100) / 100_000;
+    while kcore::timer::counter() - from < delay {
+        core::hint::spin_loop();
+    }
+    let none = process::signal_job(0, Signal::Kill);
+    let reached = process::signal_job(job, Signal::Kill);
+    let ended = programs.map(|pid| {
+        process::wait(pid, LIMIT_MS);
+        process::reap(pid)
+    });
+    let killed = matches!(
+        ended[0],
+        Some(Status::Killed {
+            reason: "killed",
+            ..
+        })
+    );
+    let gone = wait_until(5000, || others(&known).is_empty());
+    let left = others(&known).len();
+    end_others(&known);
+    if going && gone && none == 0 && reached >= 4 && killed {
+        return Ok(());
+    }
+    Err(format!(
+        "job {round}: {reached} reached, {ended:?}, {left} left; job 0: {none}"
+    ))
 }
 
 /// Runs `signaler ARGS` with its children on another CPU, then all on `cpu`.
@@ -103,8 +181,17 @@ fn run(cpu: usize, args: &[&[u8]]) -> Result<(), String> {
     let status = process::wait_reap(pid, LIMIT_MS);
     // A child with a hostile frame may have run wild and called `fork`, and one of a program that
     // failed goes on. They are nobody's.
+    end_others(&known);
+    if status != Some(Status::Exited(0)) {
+        return Err(format!("{status:?}"));
+    }
+    no_pipe_left(known.len())
+}
+
+/// Kills every process that is not among these.
+fn end_others(known: &[Pid]) {
     for _ in 0..100 {
-        let wild = others(&known);
+        let wild = others(known);
         if wild.is_empty() {
             break;
         }
@@ -113,10 +200,6 @@ fn run(cpu: usize, args: &[&[u8]]) -> Result<(), String> {
         }
         crate::sched::sleep_ms(1);
     }
-    if status != Some(Status::Exited(0)) {
-        return Err(format!("{status:?}"));
-    }
-    no_pipe_left(known.len())
 }
 
 fn hostile(cpu: usize, seed: u64) -> Result<(), String> {

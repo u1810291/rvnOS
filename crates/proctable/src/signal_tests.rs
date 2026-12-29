@@ -457,6 +457,114 @@ fn a_chosen_futex_waiter_is_not_interrupted() {
     assert_eq!(t.next_signal(pid, key), handler(Interrupt, Set::EMPTY));
 }
 
+/// A process of `job` with one thread, and a child, a grandchild and an orphan of its own.
+fn family(t: &mut T, job: Job, first: usize) -> [(Pid, Key); 4] {
+    let (pid, key) = t.insert_in_job(job, (), ()).unwrap();
+    assert_eq!(t.begin(key, first), Some((pid, ())));
+    let (child, child_keys) = process(t, Some(pid), first + 1, 1);
+    let (grandchild, keys) = process(t, Some(child), first + 2, 1);
+    let (leaves, leaves_keys) = process(t, Some(pid), first + 3, 1);
+    let (orphan, orphan_key) = t.insert_forked(leaves, leaves_keys[0], (), ()).unwrap();
+    assert_eq!(t.begin(orphan_key, first + 4), Some((orphan, ())));
+    assert_eq!(t.leave(leaves, leaves_keys[0], 0), Left::Last(0));
+    assert!(t.finish(leaves));
+    woken(t);
+    [
+        (pid, key),
+        (child, child_keys[0]),
+        (grandchild, keys[0]),
+        (orphan, orphan_key),
+    ]
+}
+
+fn ending(t: &T, pid: Pid) -> Option<u32> {
+    t.entry(pid).unwrap().members.ending()
+}
+
+#[test]
+fn a_job_is_signalled_with_all_its_descendants_and_nobody_else() {
+    for signal in [Kill, Interrupt] {
+        let mut t = T::new();
+        let first = family(&mut t, 1, 10);
+        let same = family(&mut t, 1, 20);
+        let other = family(&mut t, 2, 30);
+        let none = family(&mut t, 0, 40);
+        assert_eq!(t.signal_job(0, signal), 0, "job 0 is none");
+        assert_eq!(t.signal_job(3, signal), 0);
+        // exec keeps the job.
+        let (pid, key) = first[0];
+        assert!(t.begin_exec(pid, key));
+        assert_eq!(t.poll_exec(pid, key), Exec::Alone);
+        woken(&mut t);
+        assert_eq!(t.signal_job(1, signal), 8);
+        for (pid, key) in first.into_iter().chain(same) {
+            assert_eq!(ending(&t, pid), Some(u32::by_signal(signal)));
+            assert_eq!(t.next_signal(pid, key), Next::Leave);
+            // The call it was in goes on for a while, and may be `fork` or `spawn`.
+            let refused = Err((InsertError::ParentEnding, (), ()));
+            assert_eq!(t.insert_forked(pid, key, (), ()), refused);
+            assert_eq!(t.insert(Some(pid), (), ()), refused);
+        }
+        let mut flagged = woken(&mut t);
+        flagged.sort_unstable();
+        assert_eq!(flagged, [10, 11, 12, 14, 20, 21, 22, 24]);
+        for (pid, key) in other.into_iter().chain(none) {
+            assert_eq!(ending(&t, pid), None);
+            assert_eq!(t.next_signal(pid, key), Next::Nothing);
+        }
+    }
+}
+
+#[test]
+fn a_job_that_handles_or_ignores_a_signal_goes_on() {
+    let mut t = T::new();
+    let [(handles, key), (ignores, other_key), (default, _), _] = family(&mut t, 7, 10);
+    t.set_action(handles, Interrupt, HANDLER);
+    t.set_action(ignores, Interrupt, Action::Ignore);
+    assert_eq!(t.signal_job(7, Interrupt), 4);
+    assert_eq!(ending(&t, default), Some(u32::by_signal(Interrupt)));
+    // The handler has not run yet: a child made now comes after the signal and does not get it.
+    let (child, child_key) = t.insert_forked(handles, key, (), ()).unwrap();
+    t.begin(child_key, 50);
+    assert_eq!(t.next_signal(child, child_key), Next::Nothing);
+    assert_eq!(t.next_signal(handles, key), handler(Interrupt, Set::EMPTY));
+    assert_eq!(t.next_signal(ignores, other_key), Next::Nothing);
+    // Nothing keeps signal 9 out. The two that are ending count, as they still run.
+    assert_eq!(t.signal_job(7, Kill), 5);
+    for pid in [handles, ignores, child] {
+        assert_eq!(ending(&t, pid), Some(u32::by_signal(Kill)));
+    }
+}
+
+#[test]
+fn a_process_that_is_ending_gets_no_child_whatever_ends_it() {
+    let mut t = T::new();
+    let (pid, keys) = process(&mut t, None, 1, 2);
+    t.end(pid, 5, Some(keys[0])); // `exit` in the first thread, `fork` in the second
+    let refused = Err((InsertError::ParentEnding, (), ()));
+    assert_eq!(t.insert_forked(pid, keys[1], (), ()), refused);
+    let before = t.len();
+    for &key in &keys {
+        t.leave(pid, key, 0);
+    }
+    assert_eq!(t.insert(Some(pid), (), ()), refused);
+    assert!(t.finish(pid));
+    assert_eq!(t.insert(Some(pid), (), ()), refused);
+    assert_eq!(t.insert(Some(pid + 1), (), ()), refused, "no such parent");
+    assert_eq!(t.len(), before, "nothing was added");
+}
+
+#[test]
+fn the_kernel_signals_any_process() {
+    let mut t = T::new();
+    let [_, (child, _), _, (orphan, _)] = family(&mut t, 0, 10);
+    for pid in [child, orphan] {
+        assert!(t.send_from_kernel(pid, Terminate));
+        assert_eq!(ending(&t, pid), Some(u32::by_signal(Terminate)));
+    }
+    assert!(!t.send_from_kernel(1 << 40, Kill));
+}
+
 /// A call that sleeps.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Call {
@@ -477,6 +585,8 @@ enum At {
     /// It has looked, and is about to sleep.
     SleepSoon(Call),
     Asleep(Call),
+    /// In `fork` or, if not, in `spawn`, which take long before they add the child.
+    Forks(bool),
     /// Interrupted, and still on the queue of the futex.
     GivesUp,
     ExecSoon,
@@ -509,6 +619,8 @@ struct Process {
     published: bool,
     /// Its parent has waited for it.
     removed: bool,
+    job: Job,
+    kernels: bool,
 }
 
 impl Process {
@@ -548,6 +660,12 @@ struct Seen {
     again: usize,
     children: usize,
     woken: usize,
+    /// Signals to a job, how many processes they reached whose parent is another or has ended, and
+    /// children refused to a process that is ending.
+    jobs: usize,
+    descendants: usize,
+    orphans: usize,
+    refused_children: usize,
 }
 
 struct World {
@@ -556,6 +674,9 @@ struct World {
     processes: Vec<Process>,
     seed: u64,
     cause: u32,
+    /// The last number of a job, and whether signal 9 was sent to that job.
+    last_job: Job,
+    job_ended: bool,
     seen: Seen,
 }
 
@@ -594,11 +715,13 @@ impl World {
     }
 
     fn start(&mut self, parent: Option<Pid>, forker: Option<usize>) {
-        if self.t.len() >= 6 {
+        let ending = parent.is_some_and(|p| self.process(p).ending.is_some());
+        if self.t.len() >= 6 && !ending {
             return;
         }
         let mut actions = [Action::Default; 3];
         let mut mask = Set::EMPTY;
+        let mut job = 0;
         let made = match forker {
             Some(tid) => {
                 let (pid, key) = (self.threads[tid].pid, self.threads[tid].key);
@@ -606,8 +729,29 @@ impl World {
                 actions = self.process(pid).actions;
                 self.t.insert_forked(pid, key, (), ())
             }
-            None => self.t.insert(parent, (), ()),
+            None if parent.is_some() => self.t.insert(parent, (), ()),
+            None => {
+                // Of no job, the first one of a job, or one more, as the shell starts them.
+                match self.random(4) {
+                    0 => {}
+                    1 if self.last_job != 0 && !self.job_ended => job = self.last_job,
+                    _ => {
+                        self.last_job += 1;
+                        self.job_ended = false;
+                        job = self.last_job;
+                    }
+                }
+                self.t.insert_in_job(job, (), ())
+            }
         };
+        if let Some(parent) = parent {
+            job = self.process(parent).job;
+            if ending {
+                self.seen.refused_children += 1;
+                assert_eq!(made, Err((InsertError::ParentEnding, (), ())));
+                return;
+            }
+        }
         let (pid, key) = made.unwrap();
         self.processes.push(Process {
             pid,
@@ -618,6 +762,8 @@ impl World {
             exec: None,
             published: false,
             removed: false,
+            job,
+            kernels: parent.is_none(),
         });
         self.new_thread(pid, key, mask);
     }
@@ -694,7 +840,34 @@ impl World {
             return;
         }
         assert_eq!(result, Ok(()));
-        let Some(signal) = signal else { return };
+        if let Some(signal) = signal {
+            self.reached(pid, signal);
+        }
+    }
+
+    /// Signals the last job; signal 9 only now and then.
+    fn signal_job(&mut self) {
+        let job = self.last_job;
+        let signal = match self.random(3) {
+            0 => Kill,
+            _ => self.signal(),
+        };
+        let of_job = |p: &&Process| job != 0 && p.job == job && !p.published;
+        let members = self.processes.iter().filter(of_job);
+        let orphan = |p: &&Process| !p.kernels && p.parent.is_none();
+        self.seen.jobs += 1;
+        self.seen.descendants += members.clone().filter(|p| p.parent.is_some()).count();
+        self.seen.orphans += members.clone().filter(orphan).count();
+        let members: Vec<Pid> = members.map(|p| p.pid).collect();
+        assert_eq!(self.t.signal_job(job, signal), members.len());
+        for pid in members {
+            self.reached(pid, signal);
+        }
+        self.job_ended |= job != 0 && signal == Kill;
+    }
+
+    /// `signal` was sent to `pid`.
+    fn reached(&mut self, pid: Pid, signal: Signal) {
         let p = self.process(pid);
         if p.published || p.ending.is_some() {
             return;
@@ -1005,6 +1178,11 @@ impl World {
             At::Kernel => self.look(tid),
             At::User => self.call(tid),
             At::Looks(call) => self.look_in_call(tid, call),
+            At::Forks(_) if self.random(4) != 0 => {}
+            At::Forks(fork) => {
+                self.start(Some(pid), fork.then_some(tid));
+                self.threads[tid].at = At::Kernel;
+            }
             At::SleepSoon(call) => {
                 self.threads[tid].at = if core::mem::take(&mut self.threads[tid].token) {
                     At::Looks(call)
@@ -1143,8 +1321,8 @@ impl World {
                 }
             }
             35 if self.random(3) == 0 => self.leave(tid),
-            36 | 37 => self.start(Some(pid), Some(tid)),
-            38 => self.start(Some(pid), None),
+            36 | 37 => self.threads[tid].at = At::Forks(true),
+            38 => self.threads[tid].at = At::Forks(false),
             _ if self.random(3) != 0 => {}
             _ => {
                 if self.t.begin_exec(pid, key) {
@@ -1159,6 +1337,10 @@ impl World {
     /// to look.
     fn check(&mut self) {
         while self.wake_one() {}
+        for e in &self.t.entries {
+            let ended = e.job == self.last_job && self.job_ended;
+            assert!(!ended || e.members.ending().is_some(), "{} escaped", e.pid);
+        }
         for p in &self.processes {
             if p.ending.is_some() || p.published {
                 continue;
@@ -1199,11 +1381,15 @@ fn run(seed: u64) -> Seen {
         processes: Vec::new(),
         seed,
         cause: 0,
+        last_job: 0,
+        job_ended: false,
         seen: Seen::default(),
     };
     for step in 0..4000 {
         match w.random(32) {
-            0 => w.start(None, None),
+            0 if w.t.is_empty() || w.random(4) == 0 => w.start(None, None),
+            0 => {}
+            1 if w.random(16) == 0 => w.signal_job(),
             1..=6 => {
                 w.wake_one();
             }
@@ -1233,7 +1419,7 @@ fn run(seed: u64) -> Seen {
 
 #[test]
 fn random_interleavings_give_each_signal_to_one_thread_that_wants_it() {
-    let mut sum = [0; 16];
+    let mut sum = [0; 20];
     for seed in 1..400u64 {
         let s = run(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         let seen = [
@@ -1253,6 +1439,10 @@ fn random_interleavings_give_each_signal_to_one_thread_that_wants_it() {
             s.again,
             s.children,
             s.woken,
+            s.jobs,
+            s.descendants,
+            s.orphans,
+            s.refused_children,
         ];
         assert!(s.taken <= s.sent + s.put_back);
         // None is lost: the rest is still claimed as the run stops.
@@ -1263,7 +1453,8 @@ fn random_interleavings_give_each_signal_to_one_thread_that_wants_it() {
         }
     }
     let least = [
-        8000, 6000, 2000, 50, 300, 2000, 1000, 1000, 800, 10, 1, 100, 5, 200, 200, 100,
+        8000, 6000, 2000, 50, 300, 2000, 1000, 1000, 800, 10, 1, 100, 5, 200, 200, 100, 1000, 300,
+        40, 50,
     ];
     assert!(sum.iter().zip(least).all(|(&n, l)| n > l), "{sum:?}");
 }

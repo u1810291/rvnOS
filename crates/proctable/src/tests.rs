@@ -295,9 +295,12 @@ fn random_sequences_match_a_naive_model() {
                     .iter()
                     .find(|e| e.0 == a && e.2.is_none())
                     .map(|e| e.0);
+                let ending = m.live.iter().any(|e| Some(e.0) == parent && e.3.is_some());
                 let got = t.insert(parent, 0, ()).map(|(pid, _)| pid);
                 let limit = MAX_ENTRIES - parent.map_or(0, |_| KERNEL_ENTRIES);
-                if m.live.len() >= limit {
+                if ending {
+                    assert_eq!(got, Err((InsertError::ParentEnding, 0, ())), "step {step}");
+                } else if m.live.len() >= limit {
                     assert_eq!(got, Err((InsertError::Full, 0, ())), "step {step}");
                 } else {
                     m.last += 1;

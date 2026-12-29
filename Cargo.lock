@@ -18,6 +18,13 @@ name = "blockdev"
 version = "0.1.0"
 
 [[package]]
+name = "cmdline"
+version = "0.1.0"
+dependencies = [
+ "signal",
+]
+
+[[package]]
 name = "devgraph"
 version = "0.1.0"
 dependencies = [
@@ -80,6 +87,7 @@ version = "0.1.0"
 dependencies = [
  "benchcore",
  "blockdev",
+ "cmdline",
  "devgraph",
  "displaydev",
  "elf",

@@ -258,9 +258,9 @@ dropping the last reference closes that end and wakes the other side. Ends are d
 
 ## P3.5: signals
 
-Status: detailed design **approved on 2026-12-29** with the recommendations below. Steps 1 and 2 of 4 are implemented (`crates/signal`,
+Status: detailed design **approved on 2026-12-29** with the recommendations below. Steps 1 to 3 of 4 are implemented (`crates/signal`,
 `crates/proctable`, `kernel/src/process/signals.rs`, `ulib::signal`): the calls, delivery and return, sleeping calls that end
-with `EINTR`, and the signal for a child that has ended. The shell does not use signals yet.
+with `EINTR`, the signal for a child that has ended, and the shell (`kernel/src/shell.rs`, `crates/cmdline`).
 
 A signal asks a process to do something: stop (Ctrl-C), or look at a child that has ended. A program can react with a function
 of its own, a handler. Without one the default happens.
@@ -374,11 +374,23 @@ only the shell can signal them.
 
 ### Shell
 
-- `run A | B` waits until all its programs have ended. `run A | B &` does not, and reports them later as today.
+- `run A | B` waits until all its programs have ended, not their descendants. `run A | B &` does not wait, and reports them
+  before a later prompt. Only a `&` at the very end counts; any other is an argument.
 - While it waits, Ctrl-C (byte 3) sends signal 2, and Ctrl-\ (byte 28) signal 9 (questions 1 and 2). At the prompt Ctrl-C
-  empties the line.
-- Other keys typed meanwhile are kept, up to 128, and read when the programs have ended. A program still finds the console at its end.
-- Commands typed after `run` in today's tests expect it not to wait: they get `&` or wait for the prompt.
+  empties the line and Ctrl-\ does nothing.
+- Other keys typed meanwhile are kept, up to 128, and read when the programs have ended. Ctrl-C and Ctrl-\ throw away what
+  was typed before them, as a Linux terminal does, so a pasted list of commands does not go on. A program still finds the
+  console at its end.
+- `kill PID [SIGNAL]` sends signal 15, or the one given, to any process: nothing else reaches the programs of `&` and
+  processes whose parent has ended.
+- **Jobs.** The programs of one command and all their descendants are a job: a number in the process table, new for each
+  command, which `fork` and `spawn` hand on and `exec` keeps. It stays when the parent ends, so orphans are reached, where
+  a walk over parents would lose them. A signal goes to all processes of the job in one step (`Table::signal_job`). Those the
+  kernel starts otherwise have none.
+- **A process that is ending gets no child.** `fork` and `spawn` take long, and one under way while signal 9 is sent would
+  add a child that the signal has missed. So the step that adds the child refuses it (`EINTR`, never seen, as the caller ends
+  on its way out). Linux refuses for the same reason (`copy_process` in `kernel/fork.c`). A process with a handler that has
+  not run yet may fork: that child came after the signal.
 
 ### Library
 
@@ -399,6 +411,7 @@ may hold it; the documentation says so.
 | `signal-child` | Many children end at once; `wait` in the handler finds all |
 | `signal-family` | `fork`, `exec`, `spawn` and threads as in the table; `kill` on strangers is refused |
 | `signal-end`, `signal-leak` | Signals during `exec`, `exit`, faults and pipe streams: one status, nothing left behind |
+| `signal-job` | One signal 9 ends a job that is always in a `fork` and a `spawn`, orphans included; another job goes on |
 | Shell test in `test-qemu.sh` | Ctrl-C ends two programs joined by a pipe, one asleep and one waiting for its data; Ctrl-\ ends a program that catches Ctrl-C, `&` does not wait |
 
 Deliberate mistakes to be caught: x30 or a q register not saved, flags not restored, the whole of SPSR taken from the frame

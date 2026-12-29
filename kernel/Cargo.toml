@@ -26,6 +26,7 @@ elf.workspace = true
 proc.workspace = true
 proctable.workspace = true
 signal.workspace = true
+cmdline.workspace = true
 pipe.workspace = true
 pl031.workspace = true
 pl061.workspace = true

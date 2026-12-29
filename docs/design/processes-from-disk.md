@@ -71,8 +71,8 @@ As implemented (`crates/proctable`, `kernel/src/process.rs`):
   keeping other programs from starting others: per-user limits are plan step P4.
 - An entry nobody can ask for is first marked dead (invisible to every lookup) and then taken out
   one at a time, so ending a process allocates nothing.
-- The shell reaps the programs it started, before each prompt and at the next `run`, and says once
-  how each ended. Kernel tests and benchmarks reap what they spawn.
+- The shell waits for the programs it started, or with `&` reaps them before each prompt and at the
+  next `run`, and says once how each ended. Kernel tests and benchmarks reap what they spawn.
 - `spawn` is also refused (`ENOMEM`) while less than an eighth of the kernel heap is free, as some
   of what a start allocates cannot be refused (see "Kernel heap" below).
 - The scheduler's table holds only threads that exist, sorted by id (ids are never reused). It used
@@ -203,7 +203,8 @@ The path of `spawn` follows `open`'s rules and errnos (the path need not end in 
 NUL; `args` is not looked at when `args_len` is 0). Its own errnos: `ENOEXEC` (not a loadable
 program or a bad segment), `E2BIG` (too many or too long arguments), `EINVAL`
 (an argument block that does not end with a NUL), `EAGAIN` (no ASID, no thread or no table
-entry), `ENOMEM`. The shell's `run PATH [ARGS...]` does the same as the call.
+entry), `ENOMEM`, and `EINTR`, never seen, if the caller is ending. The shell's
+`run PATH [ARGS...]` does the same as the call, and waits for the program.
 
 `wait`: `pid` is -1 (any child) or a child's pid; `flags` is 0 or 1; `status` is the address of a
 u32 (any alignment) or 0. `EINVAL` (other pid or flags), `ECHILD` (no such child, which includes

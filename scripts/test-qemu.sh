@@ -207,7 +207,8 @@ fs_rows() { # reads $log
     futex-condvar futex-join futex-fork futex-end-exit futex-end-fault futex-end-exec \
     futex-end-kill futex-last futex-churn futex-gap pipe-basic pipe-dup pipe-spawn pipe-fork \
     pipe-chain pipe-chain-broken pipe-stream pipe-memory pipe-close pipe-end pipe-leak \
-    signal-basic signal-registers signal-frame signal-sleep signal-child signal-family fs-unbind; do
+    signal-basic signal-registers signal-frame signal-sleep signal-child signal-family signal-job \
+    fs-unbind; do
     grep -q "TEST $test: PASS" "$log" || return 1
   done
   # Without a display these say they were skipped.
@@ -477,6 +478,87 @@ fs_shell() {
     '[[ $status -eq 0 ]] && grep -Eq "^d +[0-9]+ dir" "$log" && grep -Eq "^- +17 hello.txt" "$log" && grep -Eq "^- +100000 pattern.bin" "$log" && grep -Eq "^l +9 link" "$log" && grep -q "^Hello from ext2!" "$log" && cmp -s "$shell_image" "$DIR/ext2.img"'
 }
 job fs_shell
+
+# `run` waits, Ctrl-C and Ctrl-\ reach its programs and all their descendants, `&` does not wait, and
+# `kill`. Every program of a line has said that it runs before a key is sent to it.
+shell_signals() { # qemu.sh args...
+  log="$OUT/shell-signals.log"; status=0
+  local fifo n pid; fifo="$(mktemp -u "${TMPDIR:-/tmp}/qemu-console.XXXXXX")"
+  mkfifo "$fifo"
+  exec 3<>"$fifo" # the shell's input, held open
+  cp "$fs_image" "$DIR/ext2.img"
+  # No --timeout: qemu.sh would run QEMU in the background, without this input.
+  scripts/qemu.sh --smp 4 --devices "$@" --disk "$DIR/ext2.img" --append "root=0" <"$fifo" >"$log" 2>&1 &
+  qpid=$!
+  if log_has "shell: type" 1 && log_has "waiting for input" 1; then
+    printf 'run /bin/signaler asleep | /bin/cat\r' >&3 # cat shows what the other says, and waits
+    log_has "signaler: asleep" 1 || true
+    printf '\003' >&3
+    log_has "exited: Signalled(2)" 2 || true
+
+    printf 'run /bin/signaler family-asleep\r' >&3
+    log_has "a child and an orphan" 1 || true
+    printf '\003' >&3
+    log_has "exited: Signalled(2)" 3 || true
+
+    printf 'run /bin/signaler stubborn\r' >&3
+    log_has "signaler: stubborn" 1 || true
+    for n in 1 2; do printf '\003' >&3; log_has "signal 2 does not end me" "$n" || true; done
+    printf 'thrown-away-1\r\034' >&3
+    log_has "exited: Killed" 1 || true
+
+    # Typed ahead: run in turn once both have ended by themselves, the first long before the second.
+    printf 'run /bin/signaler asleep 1 | /bin/signaler asleep 1000\r' >&3
+    log_has "signaler: asleep" 2 || true
+    printf 'run /bin/signaler asleep 100\rcat /hello.txt\r' >&3
+    log_has "Hello from ext2!" 1 || true
+
+    # Thrown away, with the command that waits behind the one that runs.
+    printf 'run /bin/signaler asleep\r' >&3
+    log_has "signaler: asleep" 4 || true
+    printf 'run /bin/signaler asleep\rthrown-away-2\r\003' >&3
+    log_has "exited: Signalled(2)" 4 || true
+
+    printf 'thrown-away-3' >&3
+    log_has "> thrown-away-3" 1 || true
+    printf '\003\034unknown-1\r' >&3 # Ctrl-\ does nothing here
+    log_has "unknown command: unknown-1" 1 || true
+
+    for n in 1 2; do
+      printf 'run /bin/signaler asleep &\r' >&3
+      log_has "signaler: asleep" $((4 + n)) || true
+      printf 'ps\r' >&3
+      log_has "signaler Running" "$n" || true
+      pid=$(awk '/started pid/ {pid = $NF} END {print pid + 0}' "$log")
+      if [[ $n == 1 ]]; then printf 'kill %s\r' "$pid" >&3; else printf 'kill %s 9\r' "$pid" >&3; fi
+      # It is reported before a prompt, so ask for one until it is.
+      for _ in $(seq 1 100); do
+        grep -q "pid $pid exited" "$log" && break
+        printf '\r' >&3; sleep 0.1
+      done
+    done
+    printf 'kill 99999\rkill\rkill x\rkill 1 3\rrun &\rps\runknown-2\r' >&3
+    log_has "unknown command: unknown-2" 1 || true
+    printf 'poweroff\r' >&3
+  fi
+  for _ in $(seq 1 100); do kill -0 "$qpid" 2>/dev/null || break; sleep 0.1; done
+  kill -KILL "$qpid" 2>/dev/null || true
+  wait "$qpid" || status=$?
+  exec 3>&-
+  rm -f "$fifo"
+  # In the output between the last two commands `ps` shows init and nothing else.
+  check "Ctrl-C, Ctrl-\\, & and kill in the shell" \
+    '[[ $status -eq 0 ]] && ! grep -q -e "KERNEL PANIC" -e "command: thrown-away" "$log" &&
+     [[ $(grep -c "exited: Signalled(2)" "$log") == 4 && $(grep -c "exited: Killed" "$log") == 2 &&
+        $(grep -c "exited: Signalled(15)" "$log") == 1 && $(grep -c "exited: Exited(0)" "$log") == 3 &&
+        $(grep -c "signaler: asleep" "$log") == 6 ]] &&
+     awk "/exited: Exited\(0\)/ {ended++} /^Hello from ext2!/ {hello = ended} END {exit hello != 3}" "$log" &&
+     grep -q "kill: no process 99999" "$log" && grep -q "kill: usage: kill PID" "$log" &&
+     grep -q "kill: x: not a number" "$log" && grep -q "kill: no signal 3" "$log" && grep -q "run: no path" "$log" &&
+     sed -n "/run: no path/,\$p" "$log" | grep -q " init .*Running" &&
+     ! sed -n "/run: no path/,\$p" "$log" | grep -qE " (signaler|cat) "'
+}
+[[ $root_image == 1 ]] && job shell_signals
 
 # SPI interrupt path end to end: PL031 alarm (SPI) -> GIC distributor -> handler; the same
 # slow run does the 1,000,000-round lost-wake-up test (K5 acceptance).

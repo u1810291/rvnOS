@@ -8,6 +8,11 @@
 //! a child in each call that sleeps, at every moment. child N: the signal for ended children. family:
 //! what fork, exec, spawn and threads take over, and who may signal whom; kept, kept-end and fresh
 //! are the programs it starts.
+//!
+//! These go on until a signal ends them. hoppers and respawn: always in a fork or a spawn, for signals
+//! to a job. For the shell (scripts/test-qemu.sh): asleep [MS], which ends
+//! itself after MS if it is given; stubborn, which handles Ctrl-C; family-asleep, with a child and an
+//! orphan.
 
 #![no_std]
 #![no_main]
@@ -68,6 +73,11 @@ fn main() -> i64 {
             0
         }
         Some(b"fresh") => fresh(),
+        Some(b"hoppers") => hoppers(),
+        Some(b"respawn") => respawn(),
+        Some(b"asleep") => asleep(number()),
+        Some(b"stubborn") => stubborn(),
+        Some(b"family-asleep") => family_asleep(),
         _ => 99,
     }
 }
@@ -1870,4 +1880,77 @@ fn shared_by_threads() -> i64 {
     }
     sig::unblock(ALL);
     0
+}
+
+/// Goes on in a child of its own again and again, so that nearly always a `fork` is under way, and
+/// the process has no parent soon.
+fn hop() -> ! {
+    loop {
+        match sys::fork() {
+            0 => {}
+            child if child < 0 => _ = sys::sleep_ms(1),
+            _ => sys::exit(0),
+        }
+    }
+}
+
+/// Two children that hop, and one that sleeps and has a child that hops.
+fn hoppers() -> ! {
+    for _ in 0..2 {
+        if sys::fork() == 0 {
+            hop();
+        }
+    }
+    if sys::fork() == 0 && sys::fork() == 0 {
+        hop();
+    }
+    sleep_on()
+}
+
+/// As [`hop`], by `spawn` of this program.
+fn respawn() -> ! {
+    while sys::spawn("/bin/signaler", b"/bin/signaler\0respawn\0") < 0 {
+        sys::sleep_ms(1);
+    }
+    sys::exit(0)
+}
+
+fn sleep_on() -> ! {
+    loop {
+        sys::sleep_ms(60_000);
+    }
+}
+
+fn asleep(ms: u64) -> i64 {
+    println!("signaler: asleep");
+    if ms == 0 {
+        sleep_on();
+    }
+    sys::sleep_ms(ms);
+    0
+}
+
+fn stubborn() -> ! {
+    extern "C" fn refuse(signal: u64, _: u64) {
+        println!("signaler: signal {signal} does not end me");
+    }
+    sig::handle(INTERRUPT, refuse);
+    println!("signaler: stubborn");
+    sleep_on()
+}
+
+fn family_asleep() -> i64 {
+    if sys::fork() == 0 {
+        sleep_on();
+    }
+    let parent = sys::fork();
+    if parent == 0 {
+        if sys::fork() == 0 {
+            sleep_on();
+        }
+        sys::exit(0);
+    }
+    expect!(440, end_of(parent), 0);
+    println!("signaler: a child and an orphan");
+    sleep_on()
 }
