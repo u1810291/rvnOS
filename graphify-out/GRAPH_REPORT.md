@@ -1,17 +1,17 @@
-# Graph Report - OperatingSystems  (2026-12-28)
+# Graph Report - OperatingSystems  (2026-12-29)
 
 ## Corpus Check
-- 257 files · ~390,992 words
+- 265 files · ~405,665 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 18 file(s) not represented in the graph (top: .img 6, .s 5, .toml 3)
 
 ## Summary
-- 6477 nodes · 12976 edges · 297 communities (266 shown, 31 thin omitted)
-- Extraction: 97% EXTRACTED · 3% INFERRED · 0% AMBIGUOUS · INFERRED: 339 edges (avg confidence: 0.77)
+- 6760 nodes · 13677 edges · 312 communities (274 shown, 38 thin omitted)
+- Extraction: 97% EXTRACTED · 3% INFERRED · 0% AMBIGUOUS · INFERRED: 356 edges (avg confidence: 0.77)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `585dbc73`
+- Built from commit: `7f1e5950`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -19,7 +19,7 @@
 - vec
 - smmu-v3/src/lib.rs
 - selftest.rs
-- C. Ranked findings
+- Algorithmic complexity and performance audit of the Rust kernel
 - input.rs
 - DT Node Navigation
 - Scheduler<C>
@@ -31,7 +31,7 @@
 - PL061 GPIO Driver
 - with
 - cpu.rs
-- Error
+- vfs/src/tests.rs
 - PhysRange
 - futexer.rs
 - input.rs
@@ -40,7 +40,7 @@
 - process.rs
 - virtio-gpu/src/lib.rs
 - Node<'a>
-- displays.rs
+- pipe/src/tests.rs
 - ci.yml
 - model_tests.rs
 - queue.rs
@@ -63,9 +63,9 @@
 - GICv3 Driver Registers
 - pl011/src/lib.rs
 - virtio/src/lib.rs
-- syscall
+- me
 - mmio.rs
-- BindError
+- piper.rs
 - pci/src/dt.rs
 - pci/src/lib.rs
 - sched/src/lib.rs
@@ -75,7 +75,7 @@
 - DmaBuffer
 - console.rs
 - pagetable.rs
-- MockRam
+- mod.rs
 - threader.rs
 - fatal.rs
 - proctable/src/lib.rs
@@ -83,17 +83,17 @@
 - Fdt
 - FakeFunction
 - Per-CPU Timer Tick
-- Kind
+- vec
 - Pixel Hardware And Camera Inventory
 - plan.rs
 - Transport
 - input.rs
 - Function<C>
-- Rect
-- run_threads
+- expect!
+- input_unbind_reader_test
 - display.rs
 - Error
-- .find_node
+- Fdt<'a>
 - thread.rs
 - 2. Evidence ledger
 - power.rs
@@ -109,7 +109,7 @@
 - Buffer
 - tick.rs
 - IoPageTable<M>
-- fstest.rs
+- fstest/pipe.rs
 - files.rs
 - Reliability and energy roadmap (phase 1: proposals only)
 - Q15 — Historical mobile operating systems (Firefox OS, Ubuntu Touch, Windows Phone, Tizen, Sailfish OS)
@@ -119,8 +119,8 @@
 - pl031/src/lib.rs
 - interleaving_tests.rs
 - zones.rs
-- plan.rs
-- displaydev/src/lib.rs
+- fork.rs
+- displays.rs
 - kernel/src/watchdog.rs
 - Window
 - scripts/build.sh (Image + Image.lz4, header-checked)
@@ -131,7 +131,7 @@
 - Attributes
 - Pid
 - Tid
-- ext2/src/lib.rs
+- memory.rs
 - main
 - mmio/src/mock.rs
 - BitmapAllocator<'a>
@@ -143,7 +143,7 @@
 - Reliability, energy and performance: architecture research (phase 1)
 - 4. Deliverable 2: ranked new scenarios
 - bars_are_sized_and_placed
-- .new
+- IrqError
 - Key
 - RamDisk
 - IommuError
@@ -156,7 +156,7 @@
 - 10. Полный реестр источников
 - Q7–Q8: ОС, написанные преимущественно на Rust, и Rust-ОС на реальных смартфонах
 - Pl061<I>
-- sched/src/watchdog.rs
+- tests/engine.rs
 - Condvar
 - .new
 - sched/src/watchdog.rs
@@ -172,20 +172,20 @@
 - main
 - Config
 - Kernel architecture
-- shell.rs
+- Pid
 - test-qemu.sh
 - Fdt<'a>
 - Relative
-- Esr
+- TrapFrame
 - Kernel stack guard pages (F3)
 - fuzz.rs
 - aspace.rs
 - conventions.rs
 - .io
-- DisplayDevice
-- Access
-- copy_to_user
-- .io
+- SpinLock
+- MmioRegion
+- Cmdline<'a>
+- fork
 - user_fault
 - Next-generation test plan
 - linux-kernel
@@ -205,7 +205,7 @@
 - build.sh
 - qemu.sh
 - fstest/thread.rs
-- check-image.py
+- src/pipe.rs
 - ProbeError
 - interleaving_tests.rs
 - proctable/src/tests.rs
@@ -215,12 +215,12 @@
 - 2. Методология и границы исследования
 - 3. Pixel 6 Pro: таблица поддержки
 - Error
-- &T
+- gpio.rs
 - virtio-blk/src/lib.rs
-- Error
+- .node_at
 - Results
 - TestDisk
-- Resolved
+- C. Ranked findings
 - CountdownTimer<I>
 - 1. Краткое резюме
 - First boot on the Pixel 6 Pro (experiment E3 / V3)
@@ -232,7 +232,7 @@
 - align_down
 - 7. Практическая дорожная карта (вопрос 19)
 - plan.rs
-- make_and_join
+- rtc.rs
 - Mapped
 - qmon.py
 - make-initramfs.py
@@ -252,7 +252,7 @@
 - 5. Архитектура мобильной ОС
 - Threads, futexes, pipes and signals (P3)
 - bench-versions.sh
-- NodePath
+- Node
 - ordering
 - align_down
 - block_requests_stay_inside_their_regions
@@ -264,8 +264,8 @@
 - Address
 - Descriptors<T>
 - println
-- E. Roadmap
-- Error
+- Region
+- be32
 - ext2-common.sh
 - fault.rs
 - cross_child
@@ -273,54 +273,68 @@
 - Files from disk, read-only (P1)
 - Pages
 - word
-- user_fault
-- super
-- Config
+- main
+- C. Ranked findings
+- Algorithmic complexity and performance audit of the Rust kernel
 - .new
 - fresh.rs
-- phys_to_virt
+- TableMemory
 - Context<M>
 - irq.rs
-- Framebuffer
+- wc.rs
 - Verification record: sleep deadlines, SYS-001, SCH-003, FUZ-001, SCH-001
-- Console
+- Output
 - Policy
 - parse.rs
-- Resolved
-- align_down
+- close
+- Address
 - large.rs
 - Q9–Q11: Rust OS papers, Rust-for-Linux mainline status, Rust vs C/C++ memory-safety data
-- panic
+- Next-generation test plan
 - enabled
 - Mapping
 - State
-- get
+- start_asleep
 - devices.rs
 - UnmapError
+- OwnedMmio
 - getdents
 - AtomicU32
 - spawner.rs
 - run
-- Region
+- shared
 - Esr
 - Typed kernel errors (F6 and F7, risk R8)
+- Io
+- Next-generation test plan
+- &T
 - InputDevice
 - T
-- FakeMemory
+- sys_sweep
 - Pixel 6 Pro: install, test, rollback (simplified)
+- CountdownTimer<I>
 - Waiter
+- Closed
+- with_files
+- .id_map
+- PageError
+- Event
+- .write16
+- bench_sleep
+- Args
+- exec_again
 
 ## God Nodes (most connected - your core abstractions)
-1. `Results` - 111 edges
-2. `IrqCell` - 73 edges
-3. `Pid` - 56 edges
-4. `Tid` - 55 edges
-5. `wait_until()` - 50 edges
+1. `Results` - 118 edges
+2. `IrqCell` - 78 edges
+3. `Tid` - 61 edges
+4. `Pid` - 56 edges
+5. `wait_until()` - 55 edges
 6. `AddressSpace` - 49 edges
-7. `MockIo` - 43 edges
-8. `Node` - 41 edges
-9. `Key` - 41 edges
-10. `ProbeError` - 40 edges
+7. `Pid` - 47 edges
+8. `MockIo` - 43 edges
+9. `Node` - 41 edges
+10. `Key` - 41 edges
 
 ## Surprising Connections (you probably didn't know these)
 - `C.3 Examined and accepted: bounded, no change recommended` --references--> `collect()`  [INFERRED]
@@ -342,6 +356,9 @@
 - 2-file cycle: `kernel/src/devices.rs -> kernel/src/pci.rs -> kernel/src/devices.rs`
 - 2-file cycle: `crates/drivers/virtio/src/lib.rs -> crates/drivers/virtio/src/mmio.rs -> crates/drivers/virtio/src/lib.rs`
 - 2-file cycle: `kernel/src/pci.rs -> kernel/src/virtio.rs -> kernel/src/pci.rs`
+- 2-file cycle: `kernel/src/files.rs -> kernel/src/process.rs -> kernel/src/files.rs`
+- 2-file cycle: `kernel/src/fstest/pipe.rs -> kernel/src/process.rs -> kernel/src/fstest/pipe.rs`
+- 2-file cycle: `kernel/src/files.rs -> kernel/src/pipe.rs -> kernel/src/files.rs`
 - 2-file cycle: `crates/kcore/src/mm.rs -> crates/kcore/src/mm/kstack.rs -> crates/kcore/src/mm.rs`
 - 2-file cycle: `crates/blockdev/src/lib.rs -> crates/blockdev/src/ram.rs -> crates/blockdev/src/lib.rs`
 - 2-file cycle: `crates/vfs/src/file.rs -> crates/vfs/src/lib.rs -> crates/vfs/src/file.rs`
@@ -350,17 +367,17 @@
 - 3-file cycle: `kernel/src/devices.rs -> kernel/src/pci.rs -> kernel/src/interrupts.rs -> kernel/src/devices.rs`
 - 3-file cycle: `kernel/src/devices.rs -> kernel/src/pci.rs -> kernel/src/virtio.rs -> kernel/src/devices.rs`
 - 3-file cycle: `crates/drivers/virtio/src/lib.rs -> kernel/src/virtio.rs -> crates/drivers/virtio/src/mmio.rs -> crates/drivers/virtio/src/lib.rs`
-- 4-file cycle: `kernel/src/devices.rs -> kernel/src/pci.rs -> kernel/src/virtio.rs -> kernel/src/interrupts.rs -> kernel/src/devices.rs`
-- 4-file cycle: `kernel/src/devices.rs -> kernel/src/pci.rs -> kernel/src/virtio.rs -> kernel/src/iommu.rs -> kernel/src/devices.rs`
+- 3-file cycle: `kernel/src/files.rs -> kernel/src/fstest/pipe.rs -> kernel/src/process.rs -> kernel/src/files.rs`
+- 3-file cycle: `kernel/src/files.rs -> kernel/src/pipe.rs -> kernel/src/process.rs -> kernel/src/files.rs`
 
 ## Hyperedges (group relationships)
 - **DT fixtures used as untrusted test input** — crates_fdt_tests_fixtures_readme_qemu_virt_gicv3_dtb, crates_fdt_tests_fixtures_readme_qemu_virt_gicv3_el2_dtb, crates_fdt_tests_fixtures_readme_qemu_virt_gicv3_smp4_dtb, crates_fdt_tests_fixtures_readme_qemu_virt_gicv3_smmuv3_dtb, crates_fdt_tests_fixtures_readme_gs101_raven_mainline_dtb [EXTRACTED 1.00]
 
-## Communities (297 total, 31 thin omitted)
+## Communities (312 total, 38 thin omitted)
 
 ### Community 0 - "vec"
 Cohesion: 0.08
-Nodes (22): a_consumer_works_through_the_trait_only(), a_handle_outlives_unregistration(), BlockDevice, Error, Device, NotBound, NotWholeSectors, OutOfRange (+14 more)
+Nodes (21): a_consumer_works_through_the_trait_only(), a_handle_outlives_unregistration(), BlockDevice, Error, Device, NotBound, NotWholeSectors, OutOfRange (+13 more)
 
 ### Community 1 - "smmu-v3/src/lib.rs"
 Cohesion: 0.03
@@ -368,19 +385,19 @@ Nodes (74): ADDR_MASK_51_4, ADDR_MASK_51_5, ADDR_MASK_51_6, CACHE_WB, CD_A, CD_A
 
 ### Community 2 - "selftest.rs"
 Cohesion: 0.03
-Nodes (86): alarm_arrives(), BRK_HITS, BUSY_BAD, BUSY_GOOD, BUSY_NOT_BOUND, BUSY_OLD, busy_read(), busy_reader() (+78 more)
+Nodes (85): alarm_arrives(), BRK_HITS, BUSY_BAD, BUSY_GOOD, BUSY_NOT_BOUND, BUSY_OLD, busy_read(), busy_reader() (+77 more)
 
-### Community 3 - "C. Ranked findings"
-Cohesion: 0.08
-Nodes (26): A. Executive summary, Algorithmic complexity and performance audit of the Rust kernel, C.1 Defects (wrong or misleading, not merely slow), C.2 Performance findings, C.3 Examined and accepted: bounded, no change recommended, C. Ranked findings, D. Current design against alternatives, F1 and F2. File system reads (+18 more)
+### Community 3 - "Algorithmic complexity and performance audit of the Rust kernel"
+Cohesion: 0.15
+Nodes (13): A. Executive summary, Algorithmic complexity and performance audit of the Rust kernel, D. Current design against alternatives, F1 and F2. File system reads, F3. Thread table, F4. Allocator search, F5. User copy, F6. Page list: no defensible replacement yet (+5 more)
 
 ### Community 4 - "input.rs"
-Cohesion: 0.10
-Nodes (14): BindError, Device, Driver, NoMemory, first_parts(), Input, InputDevice, probe() (+6 more)
+Cohesion: 0.13
+Nodes (9): BindError, Device, Driver, NoMemory, first_parts(), Input, InputDevice, probe() (+1 more)
 
 ### Community 5 - "DT Node Navigation"
 Cohesion: 0.04
-Nodes (51): ALLOCATOR, BATCH, COPY_RESERVE_FRACTION, __data_start, EARLY_POOL_PAGES, enable(), enable_mmu(), frame_stats() (+43 more)
+Nodes (52): ALLOCATOR, BATCH, COPY_RESERVE_FRACTION, __data_start, EARLY_POOL_PAGES, enable(), enable_mmu(), frame_stats() (+44 more)
 
 ### Community 6 - "Scheduler<C>"
 Cohesion: 0.17
@@ -395,12 +412,12 @@ Cohesion: 0.07
 Nodes (33): After the fix: absolute counter deadlines, Sleep sweep (TMR-001), attach(), claim_tid(), deadline_in(), exit(), EXITED, init() (+25 more)
 
 ### Community 9 - "dt_fixtures.rs"
-Cohesion: 0.16
-Nodes (19): Binding, build(), device_of(), DriverMatch, DtGraph, is_within(), Unmanaged, CMUS (+11 more)
+Cohesion: 0.15
+Nodes (17): Binding, build(), device_of(), DriverMatch, DtGraph, is_within(), CMUS, deps() (+9 more)
 
 ### Community 10 - "interrupts.rs"
-Cohesion: 0.07
-Nodes (40): decode_specifier(), Trigger, Edge, Level, DIST_LOCK, enable(), FRAMES, Gic (+32 more)
+Cohesion: 0.09
+Nodes (34): decode_specifier(), Redistributor, Trigger, Edge, Level, DIST_LOCK, enable(), FnHandler (+26 more)
 
 ### Community 11 - "inode.rs"
 Cohesion: 0.05
@@ -408,7 +425,7 @@ Nodes (41): Entry, HEADER, Inode, parse(), a_failed_read_leaves_no_pointer_block
 
 ### Community 12 - "PL061 GPIO Driver"
 Cohesion: 0.05
-Nodes (32): CTLR, CTLR_ARE_NS, CTLR_ENABLE_G1, CTLR_ENABLE_G1A, CTLR_RWP, DEFAULT_POLL_LIMIT, DEFAULT_PRIORITY, finds_redistributor_by_affinity() (+24 more)
+Nodes (38): CTLR, CTLR_ARE_NS, CTLR_ENABLE_G1, CTLR_ENABLE_G1A, CTLR_RWP, DEFAULT_POLL_LIMIT, DEFAULT_PRIORITY, Distributor (+30 more)
 
 ### Community 13 - "with"
 Cohesion: 0.06
@@ -418,17 +435,17 @@ Nodes (33): concurrency, cancel-in-progress, group, env, CARGO_INCREMENTAL, CARG
 Cohesion: 0.13
 Nodes (6): affinity(), enable_pan(), has_pan(), mpidr(), pan_active(), SELFTEST_BRK_IMM
 
-### Community 15 - "Error"
-Cohesion: 0.03
-Nodes (45): OFFSET_MAX, OpenFile, Whence, Current, End, Start, Error, BadDescriptor (+37 more)
+### Community 15 - "vfs/src/tests.rs"
+Cohesion: 0.06
+Nodes (18): OpenFile, FileSystem, walk(), a_directory_is_listed_and_rewound_only(), an_entry_is_not_passed_until_the_cookie_moves(), entries_go_on_until_the_visitor_stops_and_move_nothing(), id(), loop_walk() (+10 more)
 
 ### Community 16 - "PhysRange"
-Cohesion: 0.14
-Nodes (9): add_merges_overlapping_and_adjacent(), Builder, Builder<N>, capacity_error_leaves_set_unchanged(), CapacityError, PhysRange, r(), RangeSet<N> (+1 more)
+Cohesion: 0.11
+Nodes (13): map_device(), map_linear(), add_merges_overlapping_and_adjacent(), align_down(), align_up(), Builder, Builder<N>, capacity_error_leaves_set_unchanged() (+5 more)
 
 ### Community 17 - "futexer.rs"
-Cohesion: 0.07
-Nodes (42): CAME, CHANGED, COUNTED, EACH, ID, IDS, ITEMS, KERNEL (+34 more)
+Cohesion: 0.06
+Nodes (46): CAME, CHANGED, CHANGES, COUNTED, EACH, ID, IDS, ITEMS (+38 more)
 
 ### Community 18 - "input.rs"
 Cohesion: 0.05
@@ -436,7 +453,7 @@ Nodes (35): BLK_1M_OPS, BLK_4K_OPS, block_requests_stay_inside_their_regions(), 
 
 ### Community 19 - "ulib/src/lib.rs"
 Cohesion: 0.03
-Nodes (73): ANY, ARGC, Args, args(), ARGV, BASE, CLOCK, CLOSE (+65 more)
+Nodes (76): ANY, ARGC, ARGV, BASE, CLOCK, CLOSE, DISPLAY_INFO, DT_DIR (+68 more)
 
 ### Community 20 - "virtio/src/pci.rs"
 Cohesion: 0.07
@@ -444,19 +461,15 @@ Nodes (24): ack_interrupt(), CACHED_QUEUES, CAP_COMMON, CAP_DEVICE, CAP_ISR, CAP
 
 ### Community 21 - "process.rs"
 Cohesion: 0.03
-Nodes (71): bytes_written(), CLOCK, CLOSE, DISPLAY_INFO, E2BIG, EAGAIN, EBADF, EBUSY (+63 more)
+Nodes (73): CLOCK, CLOSE, DISPLAY_INFO, DUP, E2BIG, EAGAIN, EBADF, EBUSY (+65 more)
 
 ### Community 22 - "virtio-gpu/src/lib.rs"
 Cohesion: 0.06
-Nodes (39): a_silent_device_times_out_and_is_reset(), BYTES_PER_PIXEL, CMD_GET_DISPLAY_INFO, CMD_RESOURCE_ATTACH_BACKING, CMD_RESOURCE_CREATE_2D, CMD_RESOURCE_FLUSH, CMD_SET_SCANOUT, CMD_TRANSFER_TO_HOST_2D (+31 more)
+Nodes (38): a_silent_device_times_out_and_is_reset(), BYTES_PER_PIXEL, CMD_GET_DISPLAY_INFO, CMD_RESOURCE_ATTACH_BACKING, CMD_RESOURCE_CREATE_2D, CMD_RESOURCE_FLUSH, CMD_SET_SCANOUT, CMD_TRANSFER_TO_HOST_2D (+30 more)
 
-### Community 23 - "Node<'a>"
-Cohesion: 0.13
-Nodes (6): be32(), InterruptMap<'a>, Interrupts, Node<'a>, phandle_list(), Strings
-
-### Community 24 - "displays.rs"
-Cohesion: 0.16
-Nodes (14): Id, active(), begin_remove(), cancel_remove(), claim(), drawable(), fill(), flush() (+6 more)
+### Community 24 - "pipe/src/tests.rs"
+Cohesion: 0.07
+Nodes (24): enter(), Pipe, Pipe<W>, Readable, Bytes, End, Nothing, Sleep (+16 more)
 
 ### Community 25 - "ci.yml"
 Cohesion: 0.07
@@ -471,28 +484,28 @@ Cohesion: 0.11
 Nodes (15): a_device_naming_a_bad_descriptor_is_caught(), Buffer, chains_are_written_as_the_device_reads_them(), complete(), completion_frees_descriptors_for_reuse(), DESC_F_NEXT, DESC_F_WRITE, DESC_SIZE (+7 more)
 
 ### Community 28 - "fixtures.rs"
-Cohesion: 0.09
-Nodes (8): Region, gic_regions(), QEMU, QEMU_EL2, RAVEN, raven_uart_depends_on_cmu_pinctrl_and_gic(), suppliers(), virtual_timer_cells()
+Cohesion: 0.11
+Nodes (5): QEMU, QEMU_EL2, RAVEN, raven_uart_depends_on_cmu_pinctrl_and_gic(), suppliers()
 
 ### Community 29 - "thread.rs"
-Cohesion: 0.10
-Nodes (35): ASIDS, HEAP, ROOT, IrqCell, adopt_current(), Context, create(), create_forked() (+27 more)
+Cohesion: 0.09
+Nodes (37): ASIDS, HEAP, ROOT, IrqCell, adopt_current(), Context, create(), create_forked() (+29 more)
 
 ### Community 30 - "iommu.rs"
-Cohesion: 0.06
-Nodes (34): Allocator, Direct, Mapped, attach(), attach_scratch(), Attached, Burst, detach() (+26 more)
+Cohesion: 0.07
+Nodes (31): attach(), attach_scratch(), Attached, Burst, detach(), Domain, Driver, Fault (+23 more)
 
 ### Community 31 - "kernel/src/fs.rs"
 Cohesion: 0.08
-Nodes (18): File, Process, Attempt, Absent, NoMemory, Queued, Taken, Guard (+10 more)
+Nodes (21): File, lookup(), mount_root(), open(), OPEN_FILES, address_space_lock(), Attempt, Absent (+13 more)
 
 ### Community 32 - "Error"
-Cohesion: 0.11
-Nodes (14): Error, AlreadyMapped, BadAddress, Command, Disabled, OutOfMemory, StreamOutOfRange, Timeout (+6 more)
+Cohesion: 0.13
+Nodes (13): Error, AlreadyMapped, BadAddress, Command, Disabled, OutOfMemory, StreamOutOfRange, Timeout (+5 more)
 
 ### Community 33 - "kstack.rs"
-Cohesion: 0.13
-Nodes (13): alloc_frames(), alloc_pages_raw(), BASE, is_guarded(), KernelStack, LINEAR, remove(), SLOT (+5 more)
+Cohesion: 0.10
+Nodes (14): alloc_frames(), alloc_pages_raw(), BASE, is_guarded(), KernelStack, LINEAR, remove(), SLOT (+6 more)
 
 ### Community 34 - "Свой путь загрузки и свои драйверы для Pixel 6 Pro: где граница, что измерять, с чего начинать"
 Cohesion: 0.07
@@ -500,11 +513,11 @@ Nodes (28): 10. Реестр рисков (результат 6), 11.1 Вехи,
 
 ### Community 35 - "init/src/main.rs"
 Cohesion: 0.05
-Nodes (52): BENCH_NOOP, bench_sleep(), BENCH_SLEEP, bench_solo(), BENCH_SOLO, BENCH_SURVIVOR, bench_survivor(), bench_yield() (+44 more)
+Nodes (47): BENCH_NOOP, BENCH_SLEEP, bench_solo(), BENCH_SOLO, BENCH_SURVIVOR, bench_survivor(), bench_yield(), BENCH_YIELD (+39 more)
 
 ### Community 36 - "DT Header And Tokens"
 Cohesion: 0.10
-Nodes (20): DIR, disabling_a_pin_leaves_the_others_enabled(), Edge, Both, Falling, Rising, gpio(), IBE (+12 more)
+Nodes (19): DIR, disabling_a_pin_leaves_the_others_enabled(), Edge, Both, Falling, Rising, gpio(), IBE (+11 more)
 
 ### Community 37 - "model.rs"
 Cohesion: 0.09
@@ -519,76 +532,80 @@ Cohesion: 0.07
 Nodes (27): 10. Execution, 1. Role and Mission, 2. Absolute Rule: Never Invent Information, 3. Source Requirements and Evidence Hierarchy, 4. Mandatory Citation Protocol, 5. Research Methodology, 6. Evidence Classification, 7. Research Questions (+19 more)
 
 ### Community 40 - "MASTER RESEARCH PROMPT: Pixel 6 Pro, Rust Operating Systems, and Custom Mobile OS Development"
-Cohesion: 0.17
-Nodes (21): a_reaped_thread_leaves_nothing_behind(), claimed_ids_are_added_in_any_order(), exit_and_reap(), fairness_simulation(), idle_cannot_block_or_exit(), idle_runs_only_when_nothing_else_can(), next_tid_predicts_add_and_ids_are_not_reused(), next_wake_is_the_earliest_deadline_on_that_cpu() (+13 more)
+Cohesion: 0.16
+Nodes (23): a_reaped_thread_leaves_nothing_behind(), claimed_ids_are_added_in_any_order(), Cpu, exit_and_reap(), fairness_simulation(), idle_cannot_block_or_exit(), idle_runs_only_when_nothing_else_can(), next_tid_predicts_add_and_ids_are_not_reused() (+15 more)
 
 ### Community 41 - "Disk"
 Cohesion: 0.07
 Nodes (33): allocator(), Blk, blockdev::Error, BlockError, Device, Driver, NoDisk, NotBound (+25 more)
 
 ### Community 43 - "fdt/src/lib.rs"
-Cohesion: 0.08
-Nodes (22): be64(), CELL_LISTS, Children, FDT_BEGIN_NODE, FDT_END_NODE, FDT_MAGIC, FDT_NOP, FDT_PROP (+14 more)
+Cohesion: 0.09
+Nodes (21): be64(), CELL_LISTS, FDT_BEGIN_NODE, FDT_END_NODE, FDT_MAGIC, FDT_NOP, FDT_PROP, HEADER_SIZE (+13 more)
 
 ### Community 44 - "GICv3 Driver Registers"
 Cohesion: 0.13
 Nodes (22): Call, call_async(), call(), CpuDesc, cpus(), CPUS, has_call(), IPI_CALL (+14 more)
 
 ### Community 45 - "pl011/src/lib.rs"
-Cohesion: 0.11
+Cohesion: 0.12
 Nodes (15): CR, CR_RXE, CR_TXE, CR_UARTEN, DEFAULT_SPIN_LIMIT, DR, enable_preserves_other_control_bits(), FR (+7 more)
 
 ### Community 46 - "virtio/src/lib.rs"
-Cohesion: 0.06
-Nodes (21): MAGIC_VALUE, Handler, MockDevice, process(), push_used(), Queue, RAM_SIZE, set_half() (+13 more)
-
-### Community 47 - "syscall"
 Cohesion: 0.09
-Nodes (39): Syscall boundary, add_file(), become_only_thread(), before_user_return(), BY_TID, clear_tid(), current_pid(), display_errno() (+31 more)
+Nodes (13): MAGIC_VALUE, ACKNOWLEDGE, CONFIG_RETRIES, DRIVER, DRIVER_OK, F_ACCESS_PLATFORM, F_VERSION_1, FAILED (+5 more)
+
+### Community 47 - "me"
+Cohesion: 0.09
+Nodes (42): become_only_thread(), before_user_return(), BY_TID, clear_tid(), current_pid(), display_errno(), fb_flush(), fb_map() (+34 more)
 
 ### Community 48 - "mmio.rs"
 Cohesion: 0.05
 Nodes (29): Identity, ack_interrupt(), CONFIG, CONFIG_GENERATION, DEVICE_FEATURES, DEVICE_FEATURES_SEL, DEVICE_ID, DRIVER_FEATURES (+21 more)
 
-### Community 49 - "BindError"
-Cohesion: 0.28
-Nodes (4): BindError, Block, Display, Input
+### Community 49 - "piper.rs"
+Cohesion: 0.07
+Nodes (36): ARRIVED, CAPACITY, CONSOLE_MODE, DONE, ENDED_BY_EXEC, ENDED_BY_EXIT, fail(), FNV_OFFSET (+28 more)
 
 ### Community 50 - "pci/src/dt.rs"
-Cohesion: 0.09
-Nodes (19): be32(), cells(), Error, BadRanges, EcamTooSmall, NoEcam, HostBridge<'a>, PLAIN_DT (+11 more)
+Cohesion: 0.12
+Nodes (15): be32(), cells(), Error, BadRanges, EcamTooSmall, NoEcam, HostBridge<'a>, PLAIN_DT (+7 more)
 
 ### Community 51 - "pci/src/lib.rs"
 Cohesion: 0.08
-Nodes (23): BASE_ADDRESS_0, BUS_CONFIG_SIZE, CAP_ID_VNDR, CAP_TTL, CAPABILITY_LIST, CLASS_REVISION, COMMAND, COMMAND_INTX_DISABLE (+15 more)
+Nodes (24): BASE_ADDRESS_0, BUS_CONFIG_SIZE, CAP_ID_VNDR, CAP_TTL, CAPABILITY_LIST, CLASS_REVISION, COMMAND, COMMAND_INTX_DISABLE (+16 more)
 
 ### Community 52 - "sched/src/lib.rs"
-Cohesion: 0.11
-Nodes (20): a_zero_count_is_refused_without_touching_the_device(), acknowledge_clears_only_a_pending_expiry(), CountdownTimer, CountdownTimer<I>, CTRL, CTRL_IRQ, CTRL_RUN, device() (+12 more)
+Cohesion: 0.13
+Nodes (18): a_zero_count_is_refused_without_touching_the_device(), acknowledge_clears_only_a_pending_expiry(), CountdownTimer, CTRL, CTRL_IRQ, CTRL_RUN, device(), DEVICE_ID (+10 more)
 
 ### Community 53 - "GIC Errors And Polling"
-Cohesion: 0.19
-Nodes (9): Distributor<D>, Error, BadIntId, NoSystemRegisters, Timeout, poll(), Redistributor<R>, set_priority() (+1 more)
+Cohesion: 0.14
+Nodes (14): Distributor<D>, enable_sgi(), enable_virtual_timer_ppi(), Error, BadIntId, NoSystemRegisters, Timeout, find_redistributor() (+6 more)
 
 ### Community 54 - "MockDma"
-Cohesion: 0.09
-Nodes (17): aligned_allocations(), allocation_failure_injection(), dma_buffers_share_ram_with_the_device_side(), dma_overrun_panics(), misaligned_access_panics(), misaligned_narrow_access_panics(), MOCK_RAM_BASE, MockDma (+9 more)
+Cohesion: 0.06
+Nodes (27): Access, Read16, Read32, Read64, Read8, Write16, Write32, Write64 (+19 more)
 
 ### Community 55 - "check_access"
-Cohesion: 0.06
-Nodes (15): check_access(), Io, MmioRegion, MmioView, PHYS_OFFSET, read16(), read32(), read64() (+7 more)
+Cohesion: 0.15
+Nodes (6): check_access(), PHYS_OFFSET, read16(), read32(), read8(), write64()
 
 ### Community 57 - "console.rs"
 Cohesion: 0.09
-Nodes (14): Pl011, SamsungUart, Console, Writer, Writer<'_, C>, CONSOLE, EarlyConsole, Pl011 (+6 more)
+Nodes (13): Pl011, Console, Writer, Writer<'_, C>, CONSOLE, EarlyConsole, Pl011, Samsung (+5 more)
 
 ### Community 58 - "pagetable.rs"
 Cohesion: 0.09
 Nodes (20): Access, ReadOnly, ReadWrite, AF, AP_RDONLY, AP_UNPRIV, ATTR_IDX_CACHE, bad_addresses_are_refused() (+12 more)
 
+### Community 59 - "mod.rs"
+Cohesion: 0.12
+Nodes (22): entries(), Entry, HELLO, IMAGES, list(), list_some(), long_names(), PATTERN_LEN (+14 more)
+
 ### Community 60 - "threader.rs"
 Cohesion: 0.06
-Nodes (24): CHILD, claim(), ends_by_fault(), ends_process(), exec_again(), fault(), GO, goes_again() (+16 more)
+Nodes (27): CHILD, churns(), claim(), creates(), ends_by_fault(), ends_process(), fault(), GO (+19 more)
 
 ### Community 61 - "fatal.rs"
 Cohesion: 0.16
@@ -599,7 +616,7 @@ Cohesion: 0.07
 Nodes (31): Entry, InsertError, Full, NoMemory, KERNEL_ENTRIES, MAX_ENTRIES, Parent, Kernel (+23 more)
 
 ### Community 63 - "paging.rs"
-Cohesion: 0.08
+Cohesion: 0.09
 Nodes (21): ADDR_MASK, AF, AP_EL0, AP_READ_ONLY, ATTR_INDEX_DEVICE, ATTR_INDEX_MASK, ATTR_INDEX_NORMAL, ENTRIES (+13 more)
 
 ### Community 64 - "Fdt"
@@ -608,19 +625,19 @@ Nodes (20): 0. Method, scope, and access notes, 1. Research matrix, 2.10 Pinctrl
 
 ### Community 66 - "Per-CPU Timer Tick"
 Cohesion: 0.10
-Nodes (20): DEFAULT_SPIN_LIMIT, fifo_mode_waits_for_tx_full_to_clear(), fifo_receive_uses_count_and_full_flag(), fifo_uart(), never_reconfigures_the_port(), non_fifo_mode_waits_for_tx_buffer_empty(), only_32_bit_accesses(), SamsungUart<I> (+12 more)
+Nodes (21): DEFAULT_SPIN_LIMIT, fifo_mode_waits_for_tx_full_to_clear(), fifo_receive_uses_count_and_full_flag(), fifo_uart(), never_reconfigures_the_port(), non_fifo_mode_waits_for_tx_buffer_empty(), only_32_bit_accesses(), SamsungUart (+13 more)
 
-### Community 67 - "Kind"
-Cohesion: 0.14
-Nodes (14): DIRENT_HEADER, dirent_type(), entry(), push_dirent(), STAT_LEN, stat_record(), the_stat_record_has_its_fields_in_place(), types_follow_linux() (+6 more)
+### Community 67 - "vec"
+Cohesion: 0.05
+Nodes (36): DIRENT_HEADER, dirent_type(), entry(), push_dirent(), STAT_LEN, stat_record(), the_stat_record_has_its_fields_in_place(), types_follow_linux() (+28 more)
 
 ### Community 68 - "Pixel Hardware And Camera Inventory"
-Cohesion: 0.08
-Nodes (21): add_ram(), claim_mmio(), claim_owned(), ClaimError, AddressOverflow, AlreadyClaimed, Empty, MapFailed (+13 more)
+Cohesion: 0.13
+Nodes (19): add_ram(), claim_mmio(), claim_owned(), ClaimError, AddressOverflow, AlreadyClaimed, Empty, MapFailed (+11 more)
 
 ### Community 69 - "plan.rs"
-Cohesion: 0.09
-Nodes (61): basic(), chain(), CHAIN, errors(), FB_BASE, files(), framebuffer(), kill() (+53 more)
+Cohesion: 0.08
+Nodes (67): close_on_exit(), concurrent(), EC_DABT_LOWER, end_three(), basic(), chain(), CHAIN, errors() (+59 more)
 
 ### Community 70 - "Transport"
 Cohesion: 0.19
@@ -628,27 +645,31 @@ Nodes (4): each!, Transport, Mmio, Pci
 
 ### Community 71 - "input.rs"
 Cohesion: 0.11
-Nodes (33): amba, benchcore, blockdev, devgraph, displaydev, driver-template, elf, ext2 (+25 more)
+Nodes (34): amba, benchcore, blockdev, devgraph, displaydev, driver-template, elf, ext2 (+26 more)
 
-### Community 73 - "Rect"
-Cohesion: 0.14
-Nodes (6): Error, Busy, Device, NoDisplay, Fake, Rect
+### Community 72 - "Function<C>"
+Cohesion: 0.17
+Nodes (3): Bar, FakeEcam, Function<C>
 
-### Community 74 - "run_threads"
-Cohesion: 0.36
-Nodes (8): copies(), cow(), map(), resources(), reuse(), run_threads(), shared_release(), tests()
+### Community 73 - "expect!"
+Cohesion: 0.16
+Nodes (24): after(), answer(), bad_addresses(), basic(), closed(), counts(), dup(), end() (+16 more)
+
+### Community 74 - "input_unbind_reader_test"
+Cohesion: 0.17
+Nodes (24): copies(), cow(), map(), resources(), reuse(), run_threads(), shared_release(), tests() (+16 more)
 
 ### Community 75 - "display.rs"
-Cohesion: 0.11
-Nodes (14): active_parts(), BindError, Device, Gpu, concrete(), device_error(), Display, framebuffer_bus_address() (+6 more)
+Cohesion: 0.09
+Nodes (15): active_parts(), BindError, Device, Gpu, concrete(), device_error(), Display, framebuffer_bus_address() (+7 more)
 
 ### Community 76 - "Error"
 Cohesion: 0.11
 Nodes (17): Error, BadCapability, BadMagic, BadQueueSize, BadRequest, BadUsedId, ConfigUnstable, FeaturesRejected (+9 more)
 
-### Community 77 - ".find_node"
-Cohesion: 0.12
-Nodes (9): align4(), Children<'a>, Cpu, cstr(), Fdt<'a>, NodeIter, NodeIter<'a>, Property (+1 more)
+### Community 77 - "Fdt<'a>"
+Cohesion: 0.17
+Nodes (4): Children, Cpu, Fdt<'a>, NodeIter
 
 ### Community 78 - "thread.rs"
 Cohesion: 0.07
@@ -663,8 +684,8 @@ Cohesion: 0.13
 Nodes (16): Action, Off, Reset, init(), off(), OFF_ON_PANIC, panic_action(), REPEAT_MS (+8 more)
 
 ### Community 81 - "crashtest.rs"
-Cohesion: 0.12
-Nodes (24): BENCH_NOOP, BENCH_SLEEP, BENCH_SOLO, BENCH_SURVIVOR, BENCH_YIELD, BENCH_YIELD_CROWDED, BENCH_YIELD_THREAD, block_scenarios() (+16 more)
+Cohesion: 0.11
+Nodes (25): fold(), BENCH_NOOP, BENCH_SLEEP, BENCH_SOLO, BENCH_SURVIVOR, BENCH_YIELD, BENCH_YIELD_CROWDED, BENCH_YIELD_THREAD (+17 more)
 
 ### Community 82 - "Error"
 Cohesion: 0.06
@@ -675,20 +696,20 @@ Cohesion: 0.10
 Nodes (19): Case table (Q17) — only cases whose primary text was opened, Evidence ledger (Q17), Evidence ledger (Q18), Facts needed for a meaningful Q17 assessment (class F — derived from the opened holdings), Gaps, Gaps, Inferences, Inferences (+11 more)
 
 ### Community 84 - "mapper.rs"
-Cohesion: 0.17
+Cohesion: 0.16
 Nodes (30): Access, Load, Store, after(), argument(), basic(), churn(), claimant() (+22 more)
 
 ### Community 85 - "IrqCell"
 Cohesion: 0.07
-Nodes (26): HostBridge, Window, windows_hand_out_aligned_ranges(), bind_virtio(), Bridge, BRIDGES, FOUND, is_virtio() (+18 more)
+Nodes (25): HostBridge, Window, bind_virtio(), Bridge, BRIDGES, FOUND, is_virtio(), PciError (+17 more)
 
 ### Community 86 - ".attach"
-Cohesion: 0.30
-Nodes (9): a_command_error_stops_the_driver(), cfgi_cd(), cfgi_ste(), Cmd, Context, detaching_cuts_the_stream_off(), tlbi_asid(), tlbi_va() (+1 more)
+Cohesion: 0.25
+Nodes (10): a_command_error_stops_the_driver(), cfgi_cd(), cfgi_ste(), Cmd, Context, detaching_cuts_the_stream_off(), tlbi_asid(), tlbi_va() (+2 more)
 
 ### Community 87 - "MockRam"
-Cohesion: 0.23
-Nodes (5): handle(), respond(), words(), Desc, MockRam
+Cohesion: 0.11
+Nodes (14): handle(), Host, respond(), words(), Desc, Handler, MockDevice, process() (+6 more)
 
 ### Community 88 - "Rust mobile OS kernel (README)"
 Cohesion: 0.05
@@ -699,24 +720,24 @@ Cohesion: 0.10
 Nodes (15): buffers_are_recycled_indefinitely(), DEVICE_ID, Error, NotAnInputDevice, Transport, EVENT_SIZE, EVENTQ, key_press_and_release_arrive_in_order() (+7 more)
 
 ### Community 90 - "Buffer"
-Cohesion: 0.20
-Nodes (3): Buffer, Direct, Mapped
+Cohesion: 0.12
+Nodes (6): Allocator, Direct, Mapped, Buffer, Direct, Mapped
 
 ### Community 91 - "tick.rs"
 Cohesion: 0.14
 Nodes (18): arm_first_tick(), CRASH_IN_TICK, frequency(), HZ, idle_enter(), idle_leave(), on_tick(), period() (+10 more)
 
 ### Community 92 - "IoPageTable<M>"
-Cohesion: 0.24
-Nodes (4): index(), IoPageTable<M>, maps_walk_three_levels(), NoAlloc<M>
+Cohesion: 0.27
+Nodes (3): index(), IoPageTable<M>, maps_walk_three_levels()
 
-### Community 93 - "fstest.rs"
-Cohesion: 0.15
-Nodes (24): close_on_exit(), concurrent(), EC_DABT_LOWER, end_three(), free(), FS_CHECKSUM, FS_ERRORS, FS_LEAVE_OPEN (+16 more)
+### Community 93 - "fstest/pipe.rs"
+Cohesion: 0.09
+Nodes (44): broken_chain(), CAPACITY, chain(), close(), end(), end_all(), end_child(), END_MS (+36 more)
 
 ### Community 94 - "files.rs"
-Cohesion: 0.21
-Nodes (18): buffer(), CALL_MAX, CHUNK, close(), errno(), file(), fstat(), getdents() (+10 more)
+Cohesion: 0.11
+Nodes (29): print(), buffer(), CALL_MAX, close(), CONSOLE_MAX, dup(), errno(), fstat() (+21 more)
 
 ### Community 95 - "Reliability and energy roadmap (phase 1: proposals only)"
 Cohesion: 0.11
@@ -747,16 +768,16 @@ Cohesion: 0.14
 Nodes (18): At, ExecAsleep, ExecSoon, FutexAsleep, FutexEntered, FutexSoon, Gone, Kernel (+10 more)
 
 ### Community 102 - "zones.rs"
-Cohesion: 0.14
-Nodes (16): words_for(), Ranges, discontiguous_banks_allocate_only_usable_memory(), layout(), MAX_ZONES, MIB, no_room_for_a_bitmap(), r() (+8 more)
+Cohesion: 0.08
+Nodes (25): PAGE_SHIFT, PAGE_SIZE, compute(), MAX_RANGES, Plan, Ranges, Reservation, RangeSet (+17 more)
 
-### Community 103 - "plan.rs"
-Cohesion: 0.17
-Nodes (11): init_frames(), PAGE_SHIFT, PAGE_SIZE, compute(), MAX_RANGES, Plan, Reservation, RangeSet (+3 more)
+### Community 103 - "fork.rs"
+Cohesion: 0.18
+Nodes (21): cross_page(), HEAP_ROUNDS, hog(), kill_at_start(), kill_forked(), kill_spawned(), KILLS, load_at_once() (+13 more)
 
-### Community 104 - "displaydev/src/lib.rs"
-Cohesion: 0.14
-Nodes (15): a_display_being_removed_stays_first_but_takes_no_requests(), a_display_registered_again_goes_to_the_end(), a_refused_removal_keeps_its_place(), an_empty_registry_has_no_display(), an_owned_display_cannot_be_removed(), Entry, one_owner_at_a_time(), Owner (+7 more)
+### Community 104 - "displays.rs"
+Cohesion: 0.05
+Nodes (37): a_display_being_removed_stays_first_but_takes_no_requests(), a_display_registered_again_goes_to_the_end(), a_refused_removal_keeps_its_place(), an_empty_registry_has_no_display(), an_owned_display_cannot_be_removed(), DisplayDevice, Entry, Error (+29 more)
 
 ### Community 105 - "kernel/src/watchdog.rs"
 Cohesion: 0.14
@@ -771,36 +792,36 @@ Cohesion: 0.67
 Nodes (3): scripts/build.sh (Image + Image.lz4, header-checked), tools/check-image.py (Image header/relocation checker), rust-toolchain.toml (pinned toolchain)
 
 ### Community 109 - ".new"
-Cohesion: 0.09
-Nodes (51): Ext2, entries(), Entry, find(), HELLO, image(), IMAGES, list() (+43 more)
+Cohesion: 0.14
+Nodes (31): Ext2, find(), image(), mount(), mount_bytes(), pattern(), read_at(), root() (+23 more)
 
 ### Community 111 - "SpinLock"
-Cohesion: 0.10
-Nodes (17): atomics_enabled(), SpinLock, allocfail(), deadlock_a_then_b(), deadlock_b_then_a(), HOLDING, LOCK_A, LOCK_B (+9 more)
+Cohesion: 0.14
+Nodes (15): allocfail(), deadlock_a_then_b(), deadlock_b_then_a(), HOLDING, LOCK_A, LOCK_B, run(), soak() (+7 more)
 
 ### Community 112 - "Image"
 Cohesion: 0.29
 Nodes (6): UnsupportedType, Image, parse(), RelaTable, Relocations, Segment
 
 ### Community 113 - "Attributes"
-Cohesion: 0.24
-Nodes (19): check_range(), check_unmapped(), clear_leaf(), decode_leaf(), entry_size(), index(), is_canonical(), is_leaf() (+11 more)
+Cohesion: 0.31
+Nodes (15): check_unmapped(), clear_leaf(), decode_leaf(), entry_size(), index(), is_canonical(), is_leaf(), leaf_descriptor() (+7 more)
 
 ### Community 114 - "Pid"
 Cohesion: 0.13
 Nodes (4): Process, Pid, Finished, Table<P, S, T, M>
 
 ### Community 115 - "Tid"
-Cohesion: 0.12
-Nodes (22): Name, .UNKNOWN, Tid, current(), Memory, Forked, Kernel, User (+14 more)
+Cohesion: 0.11
+Nodes (23): Name, .UNKNOWN, Tid, list(), current(), Memory, Forked, Kernel (+15 more)
 
-### Community 116 - "ext2/src/lib.rs"
-Cohesion: 0.15
-Nodes (13): HEAP_RESERVE_FRACTION, init(), large_buffer(), MemoryError, BadDtbRange, BadImageRange, Mmu, NoUsableRam (+5 more)
+### Community 116 - "memory.rs"
+Cohesion: 0.09
+Nodes (26): BOOT_INFO, BootInfo, dtb_slice(), __image_end, kcore_boot_main(), kernel_main(), MAX_DTB_SIZE, banner() (+18 more)
 
 ### Community 117 - "main"
-Cohesion: 0.26
-Nodes (21): after(), all_asleep(), apart(), condvar(), end(), errors(), fork(), hand_over() (+13 more)
+Cohesion: 0.27
+Nodes (21): after(), all_asleep(), apart(), condvar(), end(), errors(), fork(), gap() (+13 more)
 
 ### Community 118 - "mmio/src/mock.rs"
 Cohesion: 0.12
@@ -808,23 +829,23 @@ Nodes (17): D1: a documented driver contract and a template (done), D2.7: virtio
 
 ### Community 119 - "BitmapAllocator<'a>"
 Cohesion: 0.13
-Nodes (16): a_free_unit_inside_a_wrong_free_is_named(), alignment_and_contiguity(), alloc_free_round_trip(), allocator(), BitmapAllocator<'a>, double_free_and_bad_reserve_are_rejected(), Error, NotAllocated (+8 more)
+Nodes (17): a_free_unit_inside_a_wrong_free_is_named(), alignment_and_contiguity(), alloc_free_round_trip(), allocator(), BitmapAllocator<'a>, double_free_and_bad_reserve_are_rejected(), Error, NotAllocated (+9 more)
 
 ### Community 120 - "bars_are_sized_and_placed"
 Cohesion: 0.11
 Nodes (20): a_directory_over_one_mebibyte_is_not_supported(), a_hostile_directory_of_one_mebibyte_costs_a_bounded_number_of_requests(), a_read_takes_a_bounded_number_of_requests(), content(), every_boundary_of_the_block_map(), File, FILE, hostile() (+12 more)
 
 ### Community 121 - "History Timelines: Jolla"
-Cohesion: 0.11
-Nodes (29): before_user_return(), EC_DABT_CURRENT, fatal(), kcore_exception_entry(), record_fatal(), SPSR_EL0T, stack_overflow(), TrapFrame (+21 more)
+Cohesion: 0.13
+Nodes (24): EC_DABT_CURRENT, SPSR_EL0T, USER_BASE, USER_TOP, copy_from_user(), enter_user(), Fault, kcore_copy_from_user() (+16 more)
 
 ### Community 122 - "IrqError"
-Cohesion: 0.12
-Nodes (13): map_device(), map_linear(), MmuError, AlreadyEnabled, FrameOverlap, NoEarlyPool, NoGranule4K, NoHeapMemory (+5 more)
+Cohesion: 0.14
+Nodes (11): MmuError, AlreadyEnabled, FrameOverlap, NoEarlyPool, NoGranule4K, NoHeapMemory, NoHeapMetadata, NoRootTable (+3 more)
 
 ### Community 123 - "trace.rs"
-Cohesion: 0.23
-Nodes (8): MAX_CPUS, ENABLED, Entry, event(), last(), Ring, RINGS, SLOTS
+Cohesion: 0.25
+Nodes (7): MAX_CPUS, ENABLED, Entry, last(), Ring, RINGS, SLOTS
 
 ### Community 124 - "Q19 — Evidence-based milestone roadmap for one developer"
 Cohesion: 0.12
@@ -835,16 +856,16 @@ Cohesion: 0.11
 Nodes (18): 1.1 Implemented and tested (QEMU), 1.2 Implemented but insufficiently tested, 1.3 Designed but not implemented, 1.4 Hardware-dependent and unverified, 1. Architecture inventory, 2. The baseline: which comparisons mean something, 3. Deliverable A: the 15 most important architectural risks, 4. Deliverable B: comparison of techniques (+10 more)
 
 ### Community 126 - "4. Deliverable 2: ranked new scenarios"
-Cohesion: 0.08
-Nodes (26): 0. What was inspected, 10. MEM-003: allocator properties, Miri and bounded model checking (now, host), 11. SCH-002: SMP wake-up and sleep race stress (now), 12. MEM-002: stack overflow behaviour (user now; kernel blocked), 13. EXC-002: kernel panic and diagnostic capture (now, destructive), 14. PRF-001: benchmark v2: distributions, tail latency, footprint, instruction counts (now), 15. HW-002: caches and memory ordering on real cores (HVF only; device later), 1. The seven existing benchmarks: what they establish (+18 more)
+Cohesion: 0.12
+Nodes (16): 10. MEM-003: allocator properties, Miri and bounded model checking (now, host), 11. SCH-002: SMP wake-up and sleep race stress (now), 12. MEM-002: stack overflow behaviour (user now; kernel blocked), 13. EXC-002: kernel panic and diagnostic capture (now, destructive), 14. PRF-001: benchmark v2: distributions, tail latency, footprint, instruction counts (now), 15. HW-002: caches and memory ordering on real cores (HVF only; device later), 1. TMR-001: sleep-latency sweep with phase control (now), 2. SYS-001: syscall ABI and pointer-boundary robustness (now) (+8 more)
 
 ### Community 127 - "bars_are_sized_and_placed"
-Cohesion: 0.24
-Nodes (5): addresses_follow_the_ecam_and_rid_layouts(), bars_are_sized_and_placed(), capability_lists_are_walked_and_loops_stop(), enumerate(), enumeration_finds_functions_and_skips_empty_slots()
+Cohesion: 0.31
+Nodes (3): bars_are_sized_and_placed(), Capabilities, capability_lists_are_walked_and_loops_stop()
 
-### Community 128 - ".new"
-Cohesion: 0.20
-Nodes (6): Distributor, distributor_init_sequence(), distributor_reports_rwp_timeout(), enable_spi_configures_route_trigger_priority(), irouter_value(), redistributor_wake_timeout()
+### Community 128 - "IrqError"
+Cohesion: 0.11
+Nodes (16): gic_error(), IrqError, BadSpecifier, Gic, InHandler, InUse, NoRedistributor, NoRedistributorForCpu (+8 more)
 
 ### Community 129 - "Key"
 Cohesion: 0.11
@@ -886,13 +907,13 @@ Nodes (17): Android kernels: not covered yet, Benchmarks: this kernel against Li
 Cohesion: 0.15
 Nodes (13): linux_version, rebuild_linux, repeat, default, description, on, workflow_dispatch, default (+5 more)
 
-### Community 141 - "sched/src/watchdog.rs"
-Cohesion: 0.20
-Nodes (14): BOOT_INFO, BootInfo, dtb_slice(), __image_end, kcore_boot_main(), kernel_main(), MAX_DTB_SIZE, banner() (+6 more)
+### Community 141 - "tests/engine.rs"
+Cohesion: 0.19
+Nodes (16): a_node_added_under_a_failed_supplier_is_skipped(), a_second_run_probes_only_added_nodes(), a_supplier_is_removed_after_and_rebound_before_its_consumer(), absent_devices_block_dependents_but_are_healthy(), an_optional_supplier_in_use_is_not_removed(), clock(), cycles_are_reported_not_probed(), diamond_probes_in_dependency_order_with_waves() (+8 more)
 
 ### Community 142 - "Condvar"
-Cohesion: 0.14
-Nodes (10): FILLED, GATE, LOCK, ROOM, Condvar, FREE, HELD, Mutex (+2 more)
+Cohesion: 0.12
+Nodes (14): FILLED, GATE, LOCK, makes(), plain(), ROOM, takes(), waits_at_gate() (+6 more)
 
 ### Community 143 - ".new"
 Cohesion: 0.08
@@ -901,10 +922,6 @@ Nodes (17): ArgBlock, ArgError, DoesNotFit, NoMemory, Nul, TooLong, TooMany, Unt
 ### Community 144 - "sched/src/watchdog.rs"
 Cohesion: 0.12
 Nodes (11): counts_to_ms(), MIN_MS, ms_to_counts(), parse(), Setting, Ms, Off, stalled_for() (+3 more)
-
-### Community 145 - ".read8"
-Cohesion: 0.20
-Nodes (3): Capabilities, Capabilities<'_, C>, Capability
 
 ### Community 146 - "10. Полный реестр источников"
 Cohesion: 0.08
@@ -923,8 +940,8 @@ Cohesion: 0.14
 Nodes (23): basic(), basic_child(), Block, COLOR, eagain(), enomem(), errors(), fb() (+15 more)
 
 ### Community 151 - "BootCell"
-Cohesion: 0.16
-Nodes (8): ATOMICS, BootCell, MAX_WAIT, SPINS_PER_CHECK, WAIT_LIMIT, PHANDLE, FREQUENCY, PERIOD
+Cohesion: 0.15
+Nodes (9): ATOMICS, BootCell, MAX_WAIT, SPINS_PER_CHECK, WAIT_LIMIT, PHANDLE, REGS, FREQUENCY (+1 more)
 
 ### Community 152 - "Benchmarks: this kernel against Linux"
 Cohesion: 0.18
@@ -946,9 +963,9 @@ Nodes (15): CLASS, devices(), is_present(), paths(), PENDING_PRESS, read(), Read
 Cohesion: 0.15
 Nodes (4): disk(), disk_id(), screen(), main()
 
-### Community 157 - "shell.rs"
-Cohesion: 0.29
-Nodes (12): Fdt, cat(), execute(), list_directory(), ls(), ls_line(), print_file(), printable() (+4 more)
+### Community 157 - "Pid"
+Cohesion: 0.16
+Nodes (23): bytes_written(), is_waiting(), kill(), Pid, reap(), release_framebuffer(), status(), thread_count() (+15 more)
 
 ### Community 158 - "test-qemu.sh"
 Cohesion: 0.25
@@ -962,9 +979,9 @@ Nodes (17): identity_map_uses_blocks_and_pages(), map_new_leaves_an_occupied_ran
 Cohesion: 0.24
 Nodes (7): Relative, a_huge_addend_wraps_instead_of_overflowing(), Broken, load(), load_from(), relocations(), Watched
 
-### Community 161 - "Esr"
-Cohesion: 0.29
-Nodes (5): Esr, faults_at(), kstack_tests(), stale_stack_faults(), sync_hook()
+### Community 161 - "TrapFrame"
+Cohesion: 0.15
+Nodes (16): before_user_return(), Esr, fatal(), kcore_exception_entry(), record_fatal(), stack_overflow(), TrapFrame, Resolved (+8 more)
 
 ### Community 162 - "Kernel stack guard pages (F3)"
 Cohesion: 0.29
@@ -976,27 +993,23 @@ Nodes (15): BLOCK, every_changed_byte_gets_an_answer(), le32(), metadata(), REQU
 
 ### Community 164 - "aspace.rs"
 Cohesion: 0.05
-Nodes (41): ADDRESS, BATCH_PAGES, Body, COLD, COMPLETED, copier(), COPIES, copy_both_ways() (+33 more)
+Nodes (47): copy_to_user(), ADDRESS, BATCH_PAGES, Body, check_pages(), COLD, COMPLETED, COPIES (+39 more)
 
 ### Community 165 - "conventions.rs"
 Cohesion: 0.10
-Nodes (20): fold(), Aligned, block_scenarios(), child(), elapsed_ns(), main(), O_DIRECT, process_scenarios() (+12 more)
+Nodes (19): Aligned, block_scenarios(), child(), elapsed_ns(), main(), O_DIRECT, process_scenarios(), raw_syscall() (+11 more)
 
 ### Community 166 - ".io"
 Cohesion: 0.22
 Nodes (15): call(), call3(), Conduit, Hvc, Smc, cpu_on(), CPU_ON, PSCI_VERSION (+7 more)
 
-### Community 168 - "Access"
-Cohesion: 0.18
-Nodes (9): Access, Read16, Read32, Read64, Read8, Write16, Write32, Write64 (+1 more)
+### Community 168 - "MmioRegion"
+Cohesion: 0.16
+Nodes (4): MmioRegion, MmioView, read64(), write8()
 
-### Community 169 - "copy_to_user"
-Cohesion: 0.21
-Nodes (13): copy_to_user(), Cmdline<'a>, check_pages(), expect(), load(), long_page(), mapper(), own_word() (+5 more)
-
-### Community 170 - ".io"
-Cohesion: 0.28
-Nodes (6): enable_sgi(), enable_virtual_timer_ppi(), find_redistributor(), Redistributor, redistributor_wakes_and_resets_ppis(), sleeping_redistributor()
+### Community 170 - "fork"
+Cohesion: 0.22
+Nodes (15): fnv1a(), fork(), is_pattern(), new_pipe(), pair(), pattern(), receive(), record() (+7 more)
 
 ### Community 172 - "Next-generation test plan"
 Cohesion: 0.20
@@ -1012,19 +1025,19 @@ Nodes (9): 1. Design an optimized boot system, 2. Build independently engineered
 
 ### Community 175 - "SpawnError"
 Cohesion: 0.07
-Nodes (36): Descriptors, FIRST_DESCRIPTOR, MAX_DESCRIPTORS, address_space_lock(), admit(), attrs_for(), Entry, heap_reserve() (+28 more)
+Nodes (34): Descriptors, Object, Console, File, admit(), attrs_for(), console_files(), Entry (+26 more)
 
 ### Community 176 - "get"
-Cohesion: 0.15
-Nodes (18): claims(), count(), exec_after(), execs(), fp_hold(), get(), line_up(), local() (+10 more)
+Cohesion: 0.13
+Nodes (22): claims(), count(), exec_after(), execs(), fp_hold(), get(), line_up(), local() (+14 more)
 
 ### Community 177 - "DmaMemory"
-Cohesion: 0.09
-Nodes (7): check_range(), DmaMemory, misaligned_panics(), offset_overflow_panics(), overrun_panics(), PAGE_ALIGN, ranges_inside_pass()
+Cohesion: 0.06
+Nodes (10): NoAlloc<M>, check_range(), DmaAllocator, DmaMemory, misaligned_panics(), offset_overflow_panics(), overrun_panics(), PAGE_ALIGN (+2 more)
 
 ### Community 179 - "Progress"
 Cohesion: 0.11
-Nodes (19): 1. P3.4, pipes (next), 2. P3.5, signals, 3. Finish P3, 4. P4, users and permissions (medium), 5. P5, networking (large), 6. Pixel 6 Pro: D3, P6 and V3 to V10, Finished: corrected benchmarks, Finished: faster context switch (+11 more)
+Nodes (19): 1. P3.4, pipes (done, not pushed), 2. P3.5, signals, 3. Finish P3, 4. P4, users and permissions (medium), 5. P5, networking (large), 6. Pixel 6 Pro: D3, P6 and V3 to V10, Finished: corrected benchmarks, Finished: faster context switch (+11 more)
 
 ### Community 180 - "Overflow checks and allocation-failure policy (F5)"
 Cohesion: 0.17
@@ -1039,24 +1052,24 @@ Cohesion: 0.23
 Nodes (15): basic(), churn(), exec_rounds(), files(), forker_registers(), framebuffer(), hammer_set(), heap() (+7 more)
 
 ### Community 185 - "NodeId"
-Cohesion: 0.06
-Nodes (38): Entry, Graph, Graph<T>, NodeId, Outcome, Absent, Bound, Cycle (+30 more)
+Cohesion: 0.08
+Nodes (22): Entry, Graph, Graph<T>, NodeId, Outcome, Absent, Bound, Cycle (+14 more)
 
 ### Community 186 - "Driver framework: investigation"
 Cohesion: 0.22
 Nodes (9): linux-kernel, name, outputs, permissions, runs-on, timeout-minutes, reused, permissions (+1 more)
 
 ### Community 189 - "fstest/thread.rs"
-Cohesion: 0.10
-Nodes (44): killed(), ASLEEP, churn(), end(), end_asleep(), END_MS, last(), last_awake() (+36 more)
+Cohesion: 0.15
+Nodes (31): killed(), ASLEEP, churn(), end(), end_asleep(), END_MS, last(), last_awake() (+23 more)
 
-### Community 190 - "check-image.py"
-Cohesion: 0.25
-Nodes (3): Block, TryArc, TryArc<T>
+### Community 190 - "src/pipe.rs"
+Cohesion: 0.08
+Nodes (16): Block, TryArc, TryArc<T>, CHUNK, READER, WRITER, by_page(), new() (+8 more)
 
 ### Community 191 - "ProbeError"
-Cohesion: 0.06
-Nodes (31): ProbeError, Absent, Failed, TimedOut, Driver, DtDriver, no_psci(), Probe (+23 more)
+Cohesion: 0.21
+Nodes (8): ProbeError, Absent, Failed, TimedOut, no_psci(), Probe, probe_instance(), secondary_uart()
 
 ### Community 192 - "interleaving_tests.rs"
 Cohesion: 0.20
@@ -1090,19 +1103,27 @@ Nodes (8): steps, steps, id, if, name, run, uses, working-directory
 Cohesion: 0.14
 Nodes (14): Blk, Error, BadLength, BadStatus, Broken, Busy, DeviceFailed, IoError (+6 more)
 
+### Community 200 - "gpio.rs"
+Cohesion: 0.25
+Nodes (6): Pl061, DtDriver, CONTROLLERS, Gpio, GpioKeys, KEY_POWER
+
 ### Community 201 - "virtio-blk/src/lib.rs"
 Cohesion: 0.10
 Nodes (18): CFG_CAPACITY, DATA, DEVICE_ID, F_FLUSH, F_RO, FALLBACK_SECTORS, HEADER, MAX_SECTORS (+10 more)
 
+### Community 202 - ".node_at"
+Cohesion: 0.27
+Nodes (6): align4(), Children<'a>, cstr(), NodeIter<'a>, Property, PropIter<'a>
+
 ### Community 203 - "Results"
-Cohesion: 0.11
-Nodes (57): alloc_failure_tests(), bind_all(), block_class_test(), block_tests(), devgraph_test(), device_tests(), disk_pattern(), disk_probe_undo_test() (+49 more)
+Cohesion: 0.13
+Nodes (46): alloc_failure_tests(), block_class_test(), block_tests(), devgraph_test(), device_tests(), disk_pattern(), disk_probe_undo_test(), disk_rebind_test() (+38 more)
 
 ### Community 204 - "TestDisk"
 Cohesion: 0.15
 Nodes (15): a_caller_that_cannot_sleep_leaves_the_reader_alone(), a_reader_takes_the_place_of_the_sleeping_one(), a_reader_that_leaves_clears_only_its_own_slot(), Class, EV_ABS, EV_KEY, EV_REL, EV_SYN (+7 more)
 
-### Community 205 - "Resolved"
+### Community 205 - "C. Ranked findings"
 Cohesion: 0.26
 Nodes (5): BitmapAllocator, alignment_and_accounting(), GRANULE, Heap, Heap<'a>
 
@@ -1139,20 +1160,20 @@ Cohesion: 0.29
 Nodes (7): with, if-no-files-found, key, name, path, restore-keys, retention-days
 
 ### Community 214 - "align_down"
-Cohesion: 0.14
-Nodes (9): bind(), Binding, Mmio, Pci, drives(), probe(), Regs, Undriven (+1 more)
+Cohesion: 0.08
+Nodes (19): bind(), BindError, Block, Display, Input, Binding, Mmio, Pci (+11 more)
 
 ### Community 215 - "7. Практическая дорожная карта (вопрос 19)"
 Cohesion: 0.33
 Nodes (5): Behaviour, Limits, Measurement (ENR-001, QEMU TCG, 4 CPUs), Tickless idle (F2), Verification
 
 ### Community 216 - "plan.rs"
-Cohesion: 0.15
-Nodes (13): MapError, Conflict, ExecutableDevice, OutOfRange, OutOfTables, Unaligned, UserDevice, WritableAndExecutable (+5 more)
+Cohesion: 0.19
+Nodes (12): check_range(), map(), map_new(), MapError, Conflict, ExecutableDevice, OutOfRange, OutOfTables (+4 more)
 
-### Community 217 - "make_and_join"
-Cohesion: 0.22
-Nodes (9): churns(), creates(), join(), make_and_join(), outlives(), send_off(), start_busy(), storms() (+1 more)
+### Community 217 - "rtc.rs"
+Cohesion: 0.24
+Nodes (6): alarm_in(), alarms(), now(), Rtc, SYSTEM, system()
 
 ### Community 218 - "Mapped"
 Cohesion: 0.33
@@ -1199,12 +1220,12 @@ Cohesion: 0.19
 Nodes (4): an_abandoned_request_resets_the_device(), reads_whole_sectors(), VirtioBlk<T, M>, writes_reach_the_disk_and_read_back()
 
 ### Community 230 - "Event"
-Cohesion: 0.20
-Nodes (9): Event, Irq, Panic, Sleep, Stopped, Switch, Syscall, UserFault (+1 more)
+Cohesion: 0.18
+Nodes (10): Event, event(), Irq, Panic, Sleep, Stopped, Switch, Syscall (+2 more)
 
 ### Community 231 - "ZoneError"
-Cohesion: 0.08
-Nodes (24): clock_frequency(), clock_ticks(), close(), display_info(), fb_flush(), fb_map(), fill_rect(), fork() (+16 more)
+Cohesion: 0.07
+Nodes (27): clock_frequency(), clock_ticks(), close(), display_info(), dup(), fb_flush(), fb_map(), fill_rect() (+19 more)
 
 ### Community 232 - "gic_cpu.rs"
 Cohesion: 0.33
@@ -1225,6 +1246,10 @@ Nodes (13): Decisions (2026-12-27: all as recommended), Goal, Not included, Orde
 ### Community 236 - "bench-versions.sh"
 Cohesion: 0.80
 Nodes (4): boot(), build(), remove_tree(), bench-versions.sh script
+
+### Community 237 - "Node"
+Cohesion: 0.22
+Nodes (4): Node, NodePath, phandle_list(), PropIter
 
 ### Community 238 - "ordering"
 Cohesion: 0.31
@@ -1258,29 +1283,29 @@ Nodes (14): is_online(), kcore_secondary_main(), kernel_secondary_main(), ONLINE
 Cohesion: 0.25
 Nodes (7): full(), main(), digits(), main(), push(), main(), tpidr()
 
-### Community 250 - "E. Roadmap"
+### Community 250 - "Region"
 Cohesion: 0.25
 Nodes (8): Benefits, risks and decisions for each item, Considered and rejected for now, E. Roadmap, Phase 0. Trustworthy measurements, Phase 1. High-confidence, contained, Phase 2. Data structures, Phase 3. Architecture and compiler, Phase 4. Research
 
-### Community 251 - "Error"
-Cohesion: 0.38
-Nodes (5): Error, BadLayout, BadMagic, Truncated, UnsupportedVersion
+### Community 251 - "be32"
+Cohesion: 0.15
+Nodes (10): be32(), Error, BadLayout, BadMagic, Truncated, UnsupportedVersion, InterruptMap<'a>, Interrupts (+2 more)
 
 ### Community 252 - "ext2-common.sh"
 Cohesion: 0.36
 Nodes (7): make-root-image.sh script, ext2_content(), ext2_fixed(), find_e2fsprogs(), ext2-common.sh script, image(), make-ext2-images.sh script
 
 ### Community 253 - "fault.rs"
-Cohesion: 0.13
-Nodes (9): CM, DFSC_EXCEPT_LEVEL, DFSC_PERMISSION, DFSC_TRANSLATION, EC_DABT_CURRENT, EC_DABT_LOWER, FNV, S1PTW (+1 more)
+Cohesion: 0.09
+Nodes (19): CELL_ID0, decodes_ids(), DESIGNER_ARM, expect(), fake_id(), id_word(), identify(), PERIPH_ID0 (+11 more)
 
 ### Community 254 - "cross_child"
 Cohesion: 0.22
 Nodes (9): atomics(), cross(), cross_child(), end_of(), expected(), Store, Stp, Str (+1 more)
 
 ### Community 255 - "fail"
-Cohesion: 0.23
-Nodes (13): adds(), fail(), joins_too(), leaves_words(), left_by(), Random, sleeps_in_condvar(), sleeps_in_join() (+5 more)
+Cohesion: 0.22
+Nodes (16): adds(), changes_in_gap(), fail(), get(), joins_too(), leaves_words(), left_by(), Random (+8 more)
 
 ### Community 256 - "Files from disk, read-only (P1)"
 Cohesion: 0.22
@@ -1294,15 +1319,15 @@ Nodes (9): BIG, BUFFER, CROSS, DIRECTORY, FEW, PAGE, Pages, STAT (+1 more)
 Cohesion: 0.20
 Nodes (9): data_holds(), holds_all(), isolation(), level(), oom_fork(), Pages<N>, word(), write_all() (+1 more)
 
-### Community 259 - "user_fault"
+### Community 259 - "main"
 Cohesion: 0.40
 Nodes (5): UserFault, Exception, OutOfMemory, 9. Repository evidence still needed, user_fault()
 
-### Community 260 - "super"
-Cohesion: 0.24
-Nodes (10): CELL_ID0, decodes_ids(), DESIGNER_ARM, expect(), fake_id(), id_word(), identify(), PERIPH_ID0 (+2 more)
+### Community 260 - "C. Ranked findings"
+Cohesion: 0.15
+Nodes (13): C.1 Defects (wrong or misleading, not merely slow), C.2 Performance findings, C.3 Examined and accepted: bounded, no change recommended, C. Ranked findings, F1. Directory listing rereads the block for every entry, F2. File reads repeat metadata requests, F3. Context-switch regression, F4. Bitmap search examines used units one at a time (+5 more)
 
-### Community 261 - "Config"
+### Community 261 - "Algorithmic complexity and performance audit of the Rust kernel"
 Cohesion: 0.25
 Nodes (6): B. Scope and coverage, Coverage, Environment, Statements in the request that were checked, entry(), main()
 
@@ -1311,24 +1336,28 @@ Cohesion: 0.18
 Nodes (11): a_device_that_needs_a_reset_fails_the_request(), a_failed_initialisation_leaves_the_device_reset(), a_smaller_buffer_does_when_memory_is_fragmented(), allocation_failure_is_an_error_not_a_panic(), bad_requests_never_reach_the_device(), disk(), NotABlockDevice, Fragmented (+3 more)
 
 ### Community 263 - "fresh.rs"
-Cohesion: 0.52
-Nodes (5): BSS, check(), DATA, fresh_main(), Registers
+Cohesion: 0.29
+Nodes (8): raw_call(), Sweep, sys_sweep(), BSS, check(), DATA, fresh_main(), Registers
 
-### Community 264 - "phys_to_virt"
-Cohesion: 0.18
-Nodes (6): clean_dcache(), dcache_line(), invalidate_dcache(), OwnedFrames, phys_to_virt(), PhysTables<A>
+### Community 264 - "TableMemory"
+Cohesion: 0.33
+Nodes (5): clean_dcache(), dcache_line(), invalidate_dcache(), phys_to_virt(), PhysTables<A>
 
 ### Community 266 - "irq.rs"
 Cohesion: 0.43
 Nodes (5): are_masked(), DAIF_I, disable(), enable(), without_interrupts()
 
+### Community 267 - "wc.rs"
+Cohesion: 0.26
+Nodes (6): copy(), failed(), main(), count(), failed(), main()
+
 ### Community 268 - "Verification record: sleep deadlines, SYS-001, SCH-003, FUZ-001, SCH-001"
 Cohesion: 0.40
 Nodes (4): Limits of this evidence, The tests, Verification record: sleep deadlines, SYS-001, SCH-003, FUZ-001, SCH-001, What was found
 
-### Community 269 - "Console"
-Cohesion: 0.40
-Nodes (3): Console, write(), write_raw()
+### Community 269 - "Output"
+Cohesion: 0.18
+Nodes (8): Console, Output, .ROOM, write_all(), write(), write_raw(), write_to(), write_to_raw()
 
 ### Community 270 - "Policy"
 Cohesion: 0.33
@@ -1338,9 +1367,13 @@ Nodes (6): Policy, Auto, Halt, Legacy, PowerOff, Reset
 Cohesion: 0.33
 Nodes (8): assert_safe(), boundary(), byte_flips_in_a_real_header_are_harmless(), iterations(), mutate(), Rng, structure_aware_mutations_never_panic_hang_or_yield_an_unsafe_image(), the_oracle_rejects_images_the_loader_must_never_see()
 
-### Community 272 - "Resolved"
-Cohesion: 0.50
-Nodes (4): Resolved, NotOurs, OutOfMemory, Yes
+### Community 272 - "close"
+Cohesion: 0.33
+Nodes (9): close(), closes(), own_reader(), own_writer(), Random, reach(), read_full(), reads_numbers() (+1 more)
+
+### Community 273 - "Address"
+Cohesion: 0.25
+Nodes (4): Address, addresses_follow_the_ecam_and_rid_layouts(), enumerate(), enumeration_finds_functions_and_skips_empty_slots()
 
 ### Community 274 - "large.rs"
 Cohesion: 0.28
@@ -1350,7 +1383,7 @@ Nodes (7): DATA, main(), REFS, TABLE, target(), word(), WORDS
 Cohesion: 0.15
 Nodes (12): 1. Research matrix, 2. Evidence ledger, 3. Paper table (Q9), 4. Rust-for-Linux mainline drivers (Q10), verified at v7.4-rc7 (commit 21eda3ea57c5), 5. Memory-safety metrics (Q11), 6. Unknowns / gaps, 7. Sources actually opened in this session, Paper details: measured results kept separate from interpretation (+4 more)
 
-### Community 277 - "panic"
+### Community 277 - "Next-generation test plan"
 Cohesion: 0.50
 Nodes (3): exit(), println!, panic()
 
@@ -1363,16 +1396,16 @@ Cohesion: 0.13
 Nodes (13): apart(), zero(), exec(), exec_raw(), Mapping, spawn(), spawn_at(), spawn_joinable() (+5 more)
 
 ### Community 280 - "State"
-Cohesion: 0.15
-Nodes (10): Cpu, Entry, Scheduler, State, Blocked, Exited, Runnable, Running (+2 more)
+Cohesion: 0.18
+Nodes (8): Entry, State, Blocked, Exited, Runnable, Running, Sleeping, Thread
 
-### Community 281 - "get"
-Cohesion: 0.29
-Nodes (9): Entry, get(), makes(), plain(), start_asleep(), takes(), until(), waits_at_gate() (+1 more)
+### Community 281 - "start_asleep"
+Cohesion: 0.50
+Nodes (4): Entry, start_asleep(), until(), woken()
 
 ### Community 282 - "devices.rs"
-Cohesion: 0.08
-Nodes (36): Cmdline, add_function(), bind(), budget(), Devices, DEVICES, driver(), DriverEntry (+28 more)
+Cohesion: 0.07
+Nodes (42): Unmanaged, Fdt, virtual_timer_cells(), Cmdline, add_function(), bind(), budget(), Devices (+34 more)
 
 ### Community 284 - "UnmapError"
 Cohesion: 0.50
@@ -1394,13 +1427,17 @@ Nodes (6): errors(), KERNEL, expect!, main(), one(), UNMAPPED
 Cohesion: 0.35
 Nodes (3): log(), run(), SleepAnalyze
 
-### Community 291 - "Region"
+### Community 291 - "shared"
 Cohesion: 0.21
 Nodes (7): Function, device(), device_id(), initialisation_and_notification_through_the_structures(), Layout, layout_is_read_from_the_capabilities(), Region
 
 ### Community 293 - "Typed kernel errors (F6 and F7, risk R8)"
-Cohesion: 0.40
-Nodes (5): Not done: what is still `&'static str`, The rule, Typed kernel errors (F6 and F7, risk R8), Verification, What is typed now
+Cohesion: 0.33
+Nodes (6): Not done: what is still `&'static str`, Syscall boundary, The rule, Typed kernel errors (F6 and F7, risk R8), Verification, What is typed now
+
+### Community 295 - "Next-generation test plan"
+Cohesion: 0.20
+Nodes (10): 0. What was inspected, 1. The seven existing benchmarks: what they establish, 2. The sleep discrepancy (investigation, with evidence and a falsifiable prediction), 3. Deliverable 1: coverage gap analysis, 5. Deliverable 3: the first five experiments, 6. Deliverable 4: plan for the sleep result and benchmark reliability, 7. Evidence base and how it applies, 8. Deliverable 5: gate before the first run on the Pixel 6 Pro (+2 more)
 
 ### Community 297 - "InputDevice"
 Cohesion: 0.25
@@ -1410,7 +1447,7 @@ Nodes (3): InputDevice, first(), register()
 Cohesion: 0.22
 Nodes (6): Inflight, Kind, Flush, Read, Write, VirtioBlk
 
-### Community 299 - "FakeMemory"
+### Community 299 - "sys_sweep"
 Cohesion: 0.29
 Nodes (3): FakeMemory, leaves(), TableMemory
 
@@ -1422,25 +1459,37 @@ Nodes (6): 0. Before touching the phone (Mac, safe), 1. Install (one-time unlock
 Cohesion: 0.40
 Nodes (3): an_unknown_id_wakes_nobody_even_with_no_device(), an_unreserved_queue_drops_instead_of_allocating(), no_device_and_nothing_queued()
 
+### Community 303 - "Closed"
+Cohesion: 0.29
+Nodes (7): Closed, Reader, ReaderAfterData, SameReader, SameWriter, Writer, WriterAfterData
+
+### Community 304 - "with_files"
+Cohesion: 0.53
+Nodes (5): add_object(), dup(), object(), remove_object(), with_files()
+
+### Community 306 - "PageError"
+Cohesion: 0.40
+Nodes (5): PageError, InBlock, NotMapped, Occupied, Refused
+
 ## Knowledge Gaps
-- **377 isolated node(s):** `NotWholeSectors`, `OutOfRange`, `ReadOnly`, `NotBound`, `TimedOut` (+372 more)
-  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 2531 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
-- **31 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
+- **394 isolated node(s):** `NotWholeSectors`, `OutOfRange`, `ReadOnly`, `NotBound`, `TimedOut` (+389 more)
+  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 2607 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
+- **38 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
-- **Why does `IrqCell` connect `thread.rs` to `vec`, `selftest.rs`, `input.rs`, `DT Node Navigation`, `timeline.rs`, `sched.rs`, `interrupts.rs`, `Error`, `process.rs`, `BootCell`, `displays.rs`, `devices.rs`, `Config`, `iommu.rs`, `kernel/src/fs.rs`, `kstack.rs`, `aspace.rs`, `Disk`, `user_fault`, `GICv3 Driver Registers`, `syscall`, `ProbeError`, `Pixel Hardware And Camera Inventory`, `display.rs`, `thread.rs`, `IrqCell`, `tick.rs`, `SpinLock`, `Tid`?**
-  _High betweenness centrality (0.044) - this node is a cross-community bridge._
-- **Are the 17 inferred relationships involving `Pid` (e.g. with `At` and `Process`) actually correct?**
-  _`Pid` has 17 INFERRED edges - model-reasoned connections that need verification._
-- **What connects `NotWholeSectors`, `OutOfRange`, `ReadOnly` to the rest of the system?**
-  _377 weakly-connected nodes found - possible documentation gaps or missing edges._
-- **Should `vec` be split into smaller, more focused modules?**
-  _Cohesion score 0.07955596669750231 - nodes in this community are weakly interconnected._
-- **Why does `Error` connect `Error` to `RamDisk`, `damage.rs`, `Kind`, `parse.rs`, `inode.rs`, `display.rs`, `.new`, `virtio/src/lib.rs`, `Resolved`, `mmio.rs`, `SpawnError`, `virtio/src/pci.rs`, `bars_are_sized_and_placed`, `displays.rs`, `pagetable.rs`, `queue.rs`, `files.rs`?**
-  _High betweenness centrality (0.042) - this node is a cross-community bridge._
+- **Why does `IrqCell` connect `thread.rs` to `vec`, `selftest.rs`, `input.rs`, `DT Node Navigation`, `timeline.rs`, `sched.rs`, `interrupts.rs`, `vfs/src/tests.rs`, `process.rs`, `BootCell`, `devices.rs`, `Config`, `iommu.rs`, `kernel/src/fs.rs`, `kstack.rs`, `aspace.rs`, `SpinLock`, `Disk`, `user_fault`, `GICv3 Driver Registers`, `me`, `src/pipe.rs`, `Pixel Hardware And Camera Inventory`, `gpio.rs`, `display.rs`, `thread.rs`, `IrqCell`, `rtc.rs`, `tick.rs`, `fstest/pipe.rs`, `displays.rs`, `Tid`?**
+  _High betweenness centrality (0.053) - this node is a cross-community bridge._
 - **Are the 5 inferred relationships involving `Tid` (e.g. with `.pick()` and `end_readers()`) actually correct?**
   _`Tid` has 5 INFERRED edges - model-reasoned connections that need verification._
+- **What connects `NotWholeSectors`, `OutOfRange`, `ReadOnly` to the rest of the system?**
+  _394 weakly-connected nodes found - possible documentation gaps or missing edges._
+- **Should `vec` be split into smaller, more focused modules?**
+  _Cohesion score 0.08484848484848485 - nodes in this community are weakly interconnected._
+- **Why does `Error` connect `vec` to `RamDisk`, `damage.rs`, `displays.rs`, `parse.rs`, `mod.rs`, `inode.rs`, `display.rs`, `.new`, `virtio/src/lib.rs`, `C. Ranked findings`, `mmio.rs`, `vfs/src/tests.rs`, `virtio/src/pci.rs`, `bars_are_sized_and_placed`, `pagetable.rs`, `queue.rs`, `files.rs`, `kernel/src/fs.rs`?**
+  _High betweenness centrality (0.037) - this node is a cross-community bridge._
+- **Are the 17 inferred relationships involving `Pid` (e.g. with `At` and `Process`) actually correct?**
+  _`Pid` has 17 INFERRED edges - model-reasoned connections that need verification._
 - **Should `smmu-v3/src/lib.rs` be split into smaller, more focused modules?**
   _Cohesion score 0.02631578947368421 - nodes in this community are weakly interconnected._
