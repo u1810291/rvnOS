@@ -97,7 +97,7 @@ unverified and not implemented:
 builds both git revisions (committed code only) in a temporary worktree, boots them alternately on the
 same machine as above, and writes `target/bench-versions/report.md`.
 
-Seven scenarios run on this kernel only and are shown only here, because Linux would do different work:
+These scenarios run on this kernel only and are shown only here:
 
 | Scenario | What it measures |
 |---|---|
@@ -108,6 +108,16 @@ Seven scenarios run on this kernel only and are shown only here, because Linux w
 | `signal_self` | a process signals itself: `kill`, an empty handler and its return, 20,000 times |
 | `signal_running` | from before `kill` to the handler of a child that computes on another CPU, 2,000 times; ends with one reading of the clock, a system call. Needs two CPUs, so `bench-versions.sh`, which boots one, says it is skipped |
 | `signal_asleep` | the same for a child that sleeps in `futex_wait` |
+| `scale_compute_K` | the same work on K CPUs at once, K = 1, 2, 4 and all if there are more; here 100 hash rounds, no system call: the control |
+| `scale_getpid_K` | the same with the null system call |
+| `scale_yield_K` | the same with two processes on each CPU that yield to each other; one operation is one yield |
+| `scale_futex_K` | the same with two threads on each CPU that take turns through a futex; one operation is one turn: a wake and a sleep |
+
+The `scale` scenarios run last. Each CPU has a process (or pair) of its own, and they share nothing. All start at the same
+counter value and count what they finish in 300 ms. `iters` is the sum over all CPUs, so the value in the table is the time per
+operation of all CPUs together: with K CPUs that do not disturb each other it is 1/K of that with one. There is no clock without a
+system call, so each process reads it once in 1,000 operations; operations after the last reading in time are not counted (at most
+1,000 per process). A further line gives the count of each CPU. With one CPU only K = 1 runs, and `bench` says so.
 
 The last column: "clear" means that no samples overlap, "likely" that the middle halves do not, "within
 noise" that they do. With many rows, a "likely" can appear by chance. Before believing a small change,
@@ -274,6 +284,28 @@ rows of `fstest`, the stream three times in each boot. The others: median and mi
 | start a trivial process and wait for it | 109.4 us (107.7-110.2) | 110.7 us (109.7-111.3) |
 
 Equal times come from waiting for whole ticks. A yield takes 2 to 4% more, the start of a process about 1%. Nothing was measured on a phone.
+
+### The same work on several CPUs, 2026-12-29
+
+Finding F8 of the audit: what do the global locks cost when several CPUs make system calls? HVF, 5 boots each with 4 and with 8
+CPUs. Million operations per second of all CPUs together, median and range. The lines for 1, 2 and 4 CPUs are from the boots with
+4 CPUs; those with 8 gave the same within 4%. "Factor" is the rate over that of one CPU.
+
+| Scenario | 1 CPU | 2 CPUs | 4 CPUs | 8 CPUs | Factor with 4 | Factor with 8 |
+|---|---:|---:|---:|---:|---:|---:|
+| `scale_compute` | 2.82 (2.82-2.82) | 5.63 (5.63-5.64) | 11.27 (10.67-11.29) | 19.83 (19.80-20.27) | 4.00 | 7.03 |
+| `scale_getpid` | 11.05 (10.99-11.06) | 3.79 (3.68-4.22) | 2.44 (2.39-2.44) | 1.14 (1.00-1.21) | 0.22 | 0.10 |
+| `scale_yield` | 4.03 (4.02-4.03) | 3.36 (3.30-3.40) | 2.25 (2.24-2.29) | 0.64 (0.59-0.64) | 0.56 | 0.16 |
+| `scale_futex` | 2.20 (2.19-2.20) | 0.90 (0.87-0.90) | 0.56 (0.56-0.57) | 0.17 (0.12-0.18) | 0.25 | 0.08 |
+
+The control grows with the CPUs, so the host is not the cause up to 4. With 8, every CPU of the host is in use, also by other
+programs, and a virtual CPU can lose its core while it holds a lock.
+
+More CPUs do less work together than one. Little of that is waiting for a lock that is held: with 4 CPUs, counted in the path that
+waits, 2 to 5% of the CPU time for `getpid`, 23 to 25% for the yield, about 15% for the futex. Most of the rest is not seen by that
+count. Where the locks lie in memory matters: with every `IrqCell` on a cache line of its own (128 bytes) and nothing else changed,
+`getpid` on 4 CPUs reached 4.37 million (3 boots). So a change that only moves data can change these numbers by a factor of two;
+compare versions with that in mind. Nothing was measured on a phone.
 
 ## Sleep sweep (TMR-001)
 

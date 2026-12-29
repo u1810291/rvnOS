@@ -75,6 +75,9 @@ pub const BENCH_YIELD_THREAD: u64 = 25;
 pub const BENCH_YIELD_CROWDED: u64 = 26;
 /// Benchmark: signals to this process itself, and with `aux` 1 to a child on another CPU.
 pub const BENCH_SIGNAL: u64 = 27;
+/// Benchmark: works for a given time beside processes that do the same on other CPUs, and ends with
+/// the number of its operations. `aux` is a `benchcore::scale::argument`.
+pub const BENCH_SCALE: u64 = 28;
 /// Colour of the marker pixel at (3, 2) that `FB_HOLD` draws, checked by the kernel self-test.
 pub const FB_MARKER: u32 = 0x0012_3456;
 
@@ -181,6 +184,7 @@ fn main() -> i64 {
         BENCH_YIELD_CROWDED => bench_yield("yield_crowded"),
         BENCH_YIELD_THREAD => bench_yield_thread(),
         BENCH_SIGNAL => bench_signal(aux == 1),
+        BENCH_SCALE => bench_scale(aux),
         BENCH_SLEEP => bench_sleep(aux),
         BENCH_NOOP => 0,
         BENCH_SURVIVOR => bench_survivor(),
@@ -513,6 +517,63 @@ fn bench_signal(another_cpu: bool) -> i64 {
         signals_to_a_child("signal_asleep", true)
     };
     i64::from(another_cpu && to_child().is_none())
+}
+
+/// Whose turn it is in [`Work::Futex`]: 0 the first thread's, 1 the other's.
+static TURN: AtomicU32 = AtomicU32::new(0);
+
+/// Waits for the turn of thread `me` and gives it to the other.
+fn take_turn(me: u32) {
+    while TURN.load(Ordering::Acquire) != me {
+        sys::futex_wait(&TURN, 1 - me, sys::FOREVER);
+    }
+    TURN.store(1 - me, Ordering::Release);
+    sys::futex_wake(&TURN, 1);
+}
+
+extern "C" fn turns(_: u64) -> ! {
+    loop {
+        take_turn(1);
+    }
+}
+
+/// The operations that ended within the window; negative if this process started too late.
+fn bench_scale(argument: u64) -> i64 {
+    use benchcore::scale::{self, Work};
+    let (work, start) = scale::parts(argument);
+    let end = start + scale::WINDOW_MS * sys::clock_frequency() / 1000;
+    if work == Work::Futex {
+        // Never unmapped: the thread ends with the process.
+        let other = Mapping::new(64 * 1024).and_then(|stack| thread::spawn(turns, &stack, 0));
+        if other.is_err() {
+            return -1;
+        }
+    }
+    if sys::clock_ticks() >= start {
+        return -1;
+    }
+    // Not asleep: the CPU, and the host's under it, is to be awake when the work starts.
+    while sys::clock_ticks() < start {
+        sys::yield_now();
+    }
+    let mut done = 0;
+    loop {
+        match work {
+            Work::Compute => (0..scale::BATCH).for_each(|_| {
+                benchcore::int_hash(scale::ROUNDS);
+            }),
+            Work::Getpid => (0..scale::BATCH).for_each(|_| {
+                sys::getpid();
+            }),
+            Work::Yield => (0..scale::BATCH).for_each(|_| sys::yield_now()),
+            // Each of its turns is followed by one of the other thread.
+            Work::Futex => (0..scale::BATCH / 2).for_each(|_| take_turn(0)),
+        }
+        if sys::clock_ticks() >= end {
+            return done;
+        }
+        done += scale::BATCH as i64;
+    }
 }
 
 /// TMR-001. Prints one `BENCH2 sleep_sweep` line per (length, variant) with every sample in

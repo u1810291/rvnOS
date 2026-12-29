@@ -261,8 +261,10 @@ const INPUT_EVENT_SIZE: usize = 16;
 pub static PAN_PROBE_ENABLED: AtomicBool = AtomicBool::new(false);
 /// The CPU `fork` puts the child on, for the tests (`usize::MAX`: the CPUs in turn).
 pub static FORK_CPU: AtomicUsize = AtomicUsize::new(usize::MAX);
-/// The same for `thread_create`.
+/// The same for `thread_create`; also [`SAME_CPU`].
 pub static THREAD_CPU: AtomicUsize = AtomicUsize::new(usize::MAX);
+/// In [`THREAD_CPU`]: a new thread goes to the CPU of the thread that creates it.
+pub const SAME_CPU: usize = usize::MAX - 1;
 /// Threads one process may have (`threads=N`).
 static THREAD_LIMIT: AtomicUsize = AtomicUsize::new(MAX_THREADS);
 static FIRST_USER: AtomicBool = AtomicBool::new(true);
@@ -1280,6 +1282,7 @@ fn make_thread(
     }
     let cpu = match THREAD_CPU.load(Ordering::Relaxed) {
         usize::MAX => next_cpu(),
+        SAME_CPU => kcore::cpu::id(),
         cpu => cpu,
     };
     if sched::spawn_claimed(tid, cpu, name, user_thread, key as usize, aspace).is_none() {

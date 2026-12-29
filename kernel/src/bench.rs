@@ -16,6 +16,7 @@ const BENCH_SLEEP: u64 = 15;
 const BENCH_YIELD_THREAD: u64 = 25;
 const BENCH_YIELD_CROWDED: u64 = 26;
 const BENCH_SIGNAL: u64 = 27;
+const BENCH_SCALE: u64 = 28;
 const BENCH_NOOP: u64 = 18;
 const BENCH_SURVIVOR: u64 = 19;
 /// `FAULT_UNMAPPED` of user/init: loads from an unmapped address, so the kernel kills it.
@@ -255,6 +256,72 @@ fn signal_scenario() -> bool {
     ended == Some(Status::Exited(0))
 }
 
+/// The same work on 1, 2, 4 and all CPUs at once, one process or pair of them on each. A line's
+/// `iters` is what all CPUs did together in the common time `total_ns`.
+fn scale_scenarios() -> bool {
+    use benchcore::scale::Work;
+    let all = crate::smp::cpus().len();
+    if all == 1 {
+        kprintln!("bench: one CPU, work on several at once skipped");
+    }
+    let counts = || {
+        [1, 2, 4]
+            .into_iter()
+            .filter(move |&k| k <= all)
+            .chain((all > 4).then_some(all))
+    };
+    process::THREAD_CPU.store(process::SAME_CPU, Ordering::Relaxed);
+    let mut ok = true;
+    for (work, name, processes) in [
+        (Work::Compute, "scale_compute", 1),
+        (Work::Getpid, "scale_getpid", 1),
+        (Work::Yield, "scale_yield", 2),
+        (Work::Futex, "scale_futex", 1),
+    ] {
+        for cpus in counts() {
+            ok &= scale(work, name, cpus, processes).is_some();
+        }
+    }
+    process::THREAD_CPU.store(usize::MAX, Ordering::Relaxed);
+    ok
+}
+
+/// One line of [`scale_scenarios`]; `None` if a process failed.
+fn scale(work: benchcore::scale::Work, name: &str, cpus: usize, processes: usize) -> Option<()> {
+    use benchcore::scale;
+    let start = crate::sched::deadline_in(scale::LEAD_MS);
+    let started: alloc::vec::Vec<_> = (0..cpus * processes)
+        .map(|i| {
+            process::spawn(
+                "bench-scale",
+                process::INIT_ELF,
+                i % cpus,
+                BENCH_SCALE,
+                scale::argument(work, start),
+            )
+            .ok()
+        })
+        .collect();
+    // Each ends with the number of its operations, or a negative one if it came too late.
+    let mut done = alloc::vec![0; cpus];
+    let mut ok = true;
+    for (i, pid) in started.into_iter().enumerate() {
+        match pid.and_then(|p| process::wait_reap(p, LIMIT_MS)) {
+            Some(Status::Exited(n)) if n > 0 => done[i % cpus] += n as u64,
+            _ => ok = false,
+        }
+    }
+    if !ok {
+        kprintln!("bench: {name}_{cpus}: a process failed or started too late");
+        return None;
+    }
+    let total = done.iter().sum();
+    let name = alloc::format!("{name}_{cpus}");
+    emit(&name, scale::WINDOW_MS * 1_000_000, total, 0);
+    kprintln!("bench: {name} on each CPU: {done:?}");
+    Some(())
+}
+
 pub fn run() {
     kprintln!("bench: start");
     // The scenarios run on CPU 0 so that the two yielding processes share one CPU, as the
@@ -284,6 +351,7 @@ pub fn run() {
     let devices = rebind_scenario() & display_scenarios();
     let crowded = crowded_scenario();
     let signals = signal_scenario();
+    let scaled = scale_scenarios();
 
     let ok = solo == Some(Status::Exited(0))
         && yielded == (Some(Status::Exited(0)), Some(Status::Exited(0)))
@@ -292,7 +360,8 @@ pub fn run() {
         && blocks
         && devices
         && crowded
-        && signals;
+        && signals
+        && scaled;
     kprintln!("bench: {}", if ok { "done" } else { "FAILED" });
 }
 
