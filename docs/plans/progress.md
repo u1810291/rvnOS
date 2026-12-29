@@ -3,9 +3,8 @@
 What is done, what is left and how to continue. **Start here when picking the work up again**, and update this file
 whenever a step ends. Details are in the linked documents.
 
-**Last updated:** 2026-12-29. **Now:** P3.4, pipes, on `feat/p3-pipes` (#40, on which it
-builds, is in `main`). The code and its
-tests are done; the shorter full suite passed. The pull request is left. After that: the design of P3.5 (signals).
+**Last updated:** 2026-12-29. **Now:** the design of P3.5, signals, waits for approval
+([design](../design/threads-pipes-signals.md)), on `feat/p3-signals`, local. P3.4, pipes, is done: #41 into `main`.
 
 ## Finished: faster large reads
 
@@ -229,8 +228,8 @@ Design: [`threads-pipes-signals.md`](../design/threads-pipes-signals.md).
 | P3.1 | Memory shared safely by several threads; `map`, `unmap` | Done | `bc48695` |
 | P3.2 | Up to 64 threads per program; boot option `threads=N` | Done | `c175467` |
 | P3.3 | Futexes; lock, condition variable and `join` for programs | Done | `19e268d` |
-| P3.4 | Pipes | Done | |
-| P3.5 | Signals | Outline approved, needs detail | |
+| P3.4 | Pipes | Done | `9d22cb7` |
+| P3.5 | Signals | **Design written, waiting for approval** | |
 
 Also on the branch: `1c70494` fixes an idle CPU that could sleep through a call from another CPU.
 
@@ -243,7 +242,7 @@ Also on the branch: `1c70494` fixes an idle CPU that could sleep through a call 
 
 ## What is left
 
-### 1. P3.4, pipes (done, not pushed)
+### 1. P3.4, pipes (done, #41)
 
 One program's output becomes another's input, as in `run cat file | wc`. The design is decided. Two parts:
 
@@ -279,11 +278,12 @@ about 8 s.
 
 - [x] Shorter full suite (`REPEAT=1 scripts/test-qemu.sh`), which also covers the disk reads of #40: 79 checks, no failure,
       22 minutes
-- [ ] Push and pull request into `main`
+- [x] Push and pull request into `main`: #41
 
 ### 2. P3.5, signals
 
-- [ ] Write the detailed design and get it approved
+- [x] Write the detailed design ([P3.5](../design/threads-pipes-signals.md))
+- [ ] Get it approved, with its three questions
 - [ ] `kill`, `signal_action`, `signal_mask`, `signal_return`; signals 2, 9, 15 and 17
 - [ ] Sleeping calls return `EINTR`
 - [ ] Shell: `run` waits, Ctrl-C interrupts, `run ... &` does not wait

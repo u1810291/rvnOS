@@ -258,16 +258,158 @@ dropping the last reference closes that end and wakes the other side. Ends are d
 
 ## P3.5: signals
 
-- Interrupt (2), kill (9), terminate (15), child-exit (17), with Linux's numbers. Kill cannot be caught. By default the first
-  three end the process and child-exit is ignored. `wait` reports the signal number.
-- `kill(pid, signal)`, `signal_action(signal, handler)`, `signal_mask(...)`, `signal_return()`.
-- Delivery on the way back to EL0, to one thread that does not block the signal: registers and FP state
-  are saved on its user stack and the handler runs. If the stack cannot be written, the process ends.
-- `signal_return` takes the registers from user memory, which may hold anything: the processor state is restricted
-  to EL0 with interrupts on, as `resume_user` does.
-- Every sleeping call (`wait`, sleep, input, futex, pipe) can be interrupted and then gives `EINTR`. It is not
-  restarted. Disk reads finish first.
-- `fork` copies handlers and mask, not pending signals. `exec` sets handlers to default.
+Status: detailed design of 2026-12-29, **waiting for approval**; no code yet. The outline was approved on 2026-12-27.
+
+A signal asks a process to do something: stop (Ctrl-C), or look at a child that has ended. A program can react with a function
+of its own, a handler. Without one the default happens.
+
+### Questions to decide
+
+| # | Question | Recommendation | Alternative |
+|---|---|---|---|
+| 1 | A program may catch Ctrl-C and go on. How does one get the shell back? | Ctrl-\ ends it for certain (signal 9) | Only Ctrl-C; such a program blocks the shell until it ends |
+| 2 | Whom does Ctrl-C reach? | The programs of the command and all their descendants, much like Linux's process groups | Only the programs the shell started; their children go on |
+| 3 | A shell command `kill PID [SIGNAL]`? | Yes, 15 unless given. It is the only way to end a program started with `&` | Leave it out |
+
+### The signals
+
+| Number | Name | Default | Can be caught, blocked, ignored |
+|---|---|---|---|
+| 2 | interrupt | ends the process | yes |
+| 9 | kill | ends the process | no |
+| 15 | terminate | ends the process | yes |
+| 17 | child-exit | ignored | yes |
+
+The numbers are Linux's (`include/uapi/asm-generic/signal.h`, v6.12). A process ended by a signal has a status of its own, and
+`wait` reports the signal number in the low 7 bits, as on Linux.
+
+### System calls
+
+- 30 `kill(pid, signal)`: 0, or `ESRCH` (no such process), `EPERM` (neither the caller nor its descendant), `EINVAL` (another
+  number). Signal 0 only asks whether the process may be signalled. A finished child that was not waited for gives 0.
+- 31 `signal_action(signal, handler, restorer)`: `handler` is 0 (default), 1 (ignore) or an address. Gives what was set
+  before. The handler returns to `restorer`, a few instructions in `ulib` that make call 33. Linux allows the same
+  (`SA_RESTORER`); there is no kernel page mapped into programs that could hold them. `EINVAL` for signal 9 and for an address
+  outside user memory or not a multiple of 4.
+- 32 `signal_mask(how, set)`: blocks (0), unblocks (1) or sets (2) signals for the calling thread; bit n-1 is signal n. Gives the
+  mask before. Signal 9 and unknown signals are left out silently, so that "all" can be blocked.
+- 33 `signal_return()`: ends a handler.
+
+### Who gets it
+
+- Handlers belong to the process, the mask to a thread. A signal waits at the process, once per number however often it is
+  sent. An ignored one is dropped when it is sent, and when it becomes ignored.
+- One thread that does not block it takes it. If all block it, it waits.
+- **Rule for wake-ups:** whenever a thread could take a waiting signal, one such thread has been flagged since the last change.
+  So the kernel looks again when a signal is sent, a mask changes, a handler changes, or a thread leaves. Otherwise the chosen
+  thread could end or block the signal, and the others would sleep on.
+- **Rule for sleepers:** a call gives `EINTR` only to a thread that will run the handler. In the step that decides this, the
+  thread takes the signal for itself. Without this, another thread could take it in between, and the call would fail
+  for no visible reason. If the thread leaves instead, the signal goes back to the process.
+- All of this is pure code in `crates/proctable`, under the lock that already decides who must leave, with the random
+  interleavings its host tests have.
+
+### Delivery
+
+On every way back to EL0, where a thread already asks whether it must leave (`before_user_return`), it takes a signal in the same step:
+
+1. Must it leave? Then it does.
+2. The default ends the process: as `exit`, with the signal as the status.
+3. There is a handler: the kernel writes a frame below the stack pointer (16-byte aligned) with x0 to x30, SP, PC, flags, the mask,
+   q0 to q31, FPSR and FPCR, about 830 bytes. Then x0 is the signal, x30 the restorer, PC the handler, and the signal is
+   blocked until the handler returns.
+4. Look again, from step 1. Each round blocks one more signal, so there are at most three.
+
+The last look is made with interrupts masked and nothing after it, as today. So whoever sends a signal later also sends an
+interrupt that is taken as soon as EL0 is reached.
+
+- If the frame cannot be written, the process ends. There is no second stack for handlers.
+- A new thread enters EL0 through the same check. Today `user_thread` only asks whether it must leave; a signal
+  sent in that moment would wait for the next interrupt.
+- TPIDR_EL0 is neither saved nor changed.
+
+### `signal_return`
+
+The frame is in the program's memory, so it may hold anything. A program can also make the call without a signal; that only
+changes its own registers.
+
+- The frame is copied to the kernel once and then used from there. If it cannot be read, the process ends.
+- Only the four condition flags (N, Z, C, V; Arm ARM, SPSR_EL1) come from the frame. The rest of the processor state is
+  that of the call itself, which the CPU has recorded, so it says EL0 with interrupts on. This is stricter than Linux,
+  which checks the whole word (`valid_native_regs` in `arch/arm64/kernel/ptrace.c`, v6.12).
+- PC and SP may be any value: at EL0 a bad one is a fault of the program, as a wild jump is today.
+- Signal 9 is taken out of the mask.
+
+### Calls that sleep
+
+- `wait`, `sleep_ms`, `read_input`, `futex_wait`, and `read` and `write` on a pipe give `EINTR`. No call is restarted.
+- What a call can do at once comes first. `wait` that finds a finished child gives it, a futex that was woken gives 0, and a
+  pipe's `write` gives the bytes of whole pieces already written.
+- A long `write` to a pipe also stops between two pieces, so that Ctrl-C works on a program that never sleeps.
+- `sleep_ms` gives 0 or `EINTR`; until now it always gave 0. `read_input` gives `EINTR` instead of 0 events.
+- Disk reads and waits for locks in the kernel are not interrupted. They are short.
+- No call to change the mask and sleep in one step is needed: a handler that changes a word and wakes it cannot be missed by
+  `futex_wait`.
+
+### Fork, exec, spawn, threads
+
+| | Handlers | Mask | Waiting signals |
+|---|---|---|---|
+| `fork` | copied | the caller's | none |
+| `exec` | become default; ignored stays ignored | kept | kept |
+| `spawn` | default | empty | none |
+| `thread_create` | shared | the caller's | shared |
+
+Child-exit is sent in the step that makes the child's status visible, so a handler that calls `wait` finds it. Several children
+may end before the handler runs once, so it must ask until there are none. Ignoring it does not remove children; `wait` still does.
+
+### Who may signal whom
+
+A process may signal itself and its descendants (decision 3 above). When a process ends, its children belong to nobody, and then
+only the shell can signal them.
+
+### Shell
+
+- `run A | B` waits until all its programs have ended. `run A | B &` does not, and reports them later as today.
+- While it waits, Ctrl-C (byte 3) sends signal 2, and Ctrl-\ (byte 28) signal 9 (questions 1 and 2). At the prompt Ctrl-C
+  empties the line.
+- Other keys typed meanwhile are kept, up to 128, and read when the programs have ended. A program still finds the console at its end.
+- Commands typed after `run` in today's tests expect it not to wait: they get `&` or wait for the prompt.
+
+### Library
+
+`ulib::signal`: `handle(signal, fn)`, `ignore`, `default`, `block`, `unblock`, and the restorer. `write_all` goes on after `EINTR`. The mutex,
+the condition variable and `join` already look again after any return. A handler must not lock a mutex, as the thread it interrupts
+may hold it; the documentation says so.
+
+### Tests
+
+| Row | What it proves |
+|---|---|
+| `signal-basic` | Every call, every refusal, each default, the status in `wait` |
+| `signal-registers` | A program checks all its registers, flags and q0 to q31 in a loop while another CPU sends signals: nothing changes |
+| `signal-frame` | Thousands of hostile frames, each in a child: the child faults or goes on, the kernel is unharmed, no privilege is gained |
+| `signal-sleep` | Each sleeping call at every moment: `EINTR` with the handler run, or the call's result. Never a sleep that stays |
+| `signal-threads` | Masks change, threads end and start while signals arrive: each is taken once, by a thread that does not block it |
+| `signal-nested`, `signal-stack` | Handlers inside handlers; a stack that is full, unmapped or shared with a forked child |
+| `signal-child` | Many children end at once; `wait` in the handler finds all |
+| `signal-family` | `fork`, `exec`, `spawn` and threads as in the table; `kill` on strangers is refused |
+| `signal-end`, `signal-leak` | Signals during `exec`, `exit`, faults and pipe streams: one status, nothing left behind |
+| Shell test in `test-qemu.sh` | Ctrl-C ends two programs joined by a pipe, one asleep and one waiting for its data; Ctrl-\ ends a program that catches Ctrl-C, `&` does not wait |
+
+Deliberate mistakes to be caught: x30 or a q register not saved, flags not restored, the whole of SPSR taken from the frame
+(a host test), a thread that leaves with a signal it had taken, no new look after a mask change, `EINTR` without taking the
+signal, `wait` that prefers `EINTR` to a finished child, the mask not restored, child-exit sent before the status is there.
+
+Also measured, before and after: the time of the cheapest system call, as every return now asks one question more. New: the time
+from `kill` to the handler.
+
+### Steps
+
+1. Pure code and host tests; the four calls; delivery and return; `ulib`; `signal-basic`, `-registers`, `-frame`.
+2. Sleeping calls, child-exit, families; their rows.
+3. Shell and its test.
+4. Remaining rows, deliberate mistakes, measurements, documents. With that P3 is complete but for its final review.
 
 ## Not included
 
