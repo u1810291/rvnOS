@@ -4,7 +4,8 @@
 # /bin/spawner, /bin/tpidr, /bin/waiter and, for exec, /bin/execer, /bin/chain, /bin/dirty,
 # /bin/fresh, /bin/touch, for fork /bin/forker, for map /bin/mapper, for threads
 # /bin/threader, for futexes /bin/futexer, for pipes /bin/piper, /bin/cat and /bin/wc, for signals
-# /bin/signaler, and /bin/large, 6 MiB) and programs that must be refused or are written by hand.
+# /bin/signaler and /bin/stormer, and /bin/large, 6 MiB) and programs that must be refused or are
+# written by hand.
 # Usage: scripts/make-root-image.sh OUT
 # Needs e2fsprogs (mke2fs, e2fsck); without it: exit status 3.
 set -euo pipefail
@@ -30,7 +31,7 @@ src="$work/src"
 ext2_content "$src"
 mkdir -p "$src/sbin" "$src/bin"
 cp "$built/init" "$src/sbin/init"
-for program in args spawner tpidr waiter execer chain dirty fresh touch forker mapper threader futexer piper signaler cat wc large; do
+for program in args spawner tpidr waiter execer chain dirty fresh touch forker mapper threader futexer piper signaler stormer cat wc large; do
     cp "$built/$program" "$src/bin/$program"
 done
 if [[ -x $strip ]]; then
@@ -58,6 +59,14 @@ def exits(status):
     return struct.pack("<III", 0xD2800000 | status << 5, 0xD2800008, 0xD4000001)
 
 
+def unblocks():
+    """read(9, sp - 16, 8); signal_mask(1, ~0); exit(8): the smallest that unblocks a signal once
+    another process says that it was sent (A64 encodings; user/progs/src/bin/stormer.rs)."""
+    return struct.pack("<12I", 0xD2800000 | 9 << 5, 0xD10043E1, 0xD2800102, 0xD2800188,
+                       0xD4000001, 0xD2800020, 0x92800001, 0xD2800408, 0xD4000001,
+                       0xD2800100, 0xD2800008, 0xD4000001)
+
+
 files = {
     "code1": elf(exits(11)),
     "code2": elf(exits(22)),
@@ -69,6 +78,7 @@ files = {
     "big": elf(exits(0), memsz=32 << 20),
     # Writable and executable: never loaded.
     "wx": elf(exits(0), flags=7),
+    "unblocks": elf(unblocks()),
     "notelf": b"#!/bin/sh\necho not an ELF\n",
     "truncated": open(bin + "/args", "rb").read(200),
 }

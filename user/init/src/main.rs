@@ -8,7 +8,7 @@
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use ulib::mem::Mapping;
-use ulib::{println, sys, thread};
+use ulib::{println, signal, sys, thread};
 
 mod fs;
 
@@ -73,6 +73,8 @@ pub const FS_UNBIND: u64 = 24;
 pub const BENCH_YIELD_THREAD: u64 = 25;
 /// Benchmark: [`BENCH_YIELD`] beside many sleeping threads, reported under a name of its own.
 pub const BENCH_YIELD_CROWDED: u64 = 26;
+/// Benchmark: signals to this process itself, and with `aux` 1 to a child on another CPU.
+pub const BENCH_SIGNAL: u64 = 27;
 /// Colour of the marker pixel at (3, 2) that `FB_HOLD` draws, checked by the kernel self-test.
 pub const FB_MARKER: u32 = 0x0012_3456;
 
@@ -178,6 +180,7 @@ fn main() -> i64 {
         BENCH_YIELD => bench_yield("yield_switch"),
         BENCH_YIELD_CROWDED => bench_yield("yield_crowded"),
         BENCH_YIELD_THREAD => bench_yield_thread(),
+        BENCH_SIGNAL => bench_signal(aux == 1),
         BENCH_SLEEP => bench_sleep(aux),
         BENCH_NOOP => 0,
         BENCH_SURVIVOR => bench_survivor(),
@@ -438,6 +441,78 @@ fn bench_yield_thread() -> i64 {
     }
     IDS.iter().for_each(thread::join);
     0
+}
+
+/// Signals of each kind that go to a child.
+const SIGNALS: u64 = 2000;
+
+extern "C" fn nothing(_: u64, _: u64) {}
+
+/// The pipe [`says_when`] writes to.
+static REPLY: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn says_when(_: u64, _: u64) {
+    let now = sys::clock_ticks();
+    sys::write_to(REPLY.load(Ordering::Relaxed).into(), &now.to_le_bytes());
+}
+
+/// A number from the pipe `fd`.
+fn number_from(fd: u32) -> Option<u64> {
+    let mut bytes = [0; 8];
+    (sys::read(fd.into(), &mut bytes) == 8).then(|| u64::from_le_bytes(bytes))
+}
+
+/// The time from just before `kill` to the first thing the handler does, which is to read the clock
+/// (one system call), in a child that sleeps in a call, or never makes one.
+fn signals_to_a_child(name: &str, asleep: bool) -> Option<()> {
+    let (reader, writer) = sys::pipe().ok()?;
+    REPLY.store(writer, Ordering::Relaxed);
+    let child = sys::fork();
+    if child == 0 {
+        signal::handle(signal::INTERRUPT, says_when);
+        sys::write_to(writer.into(), &[0; 8]);
+        let word = AtomicU32::new(0);
+        loop {
+            if asleep {
+                sys::futex_wait(&word, 0, sys::FOREVER);
+            } else {
+                core::hint::spin_loop();
+            }
+        }
+    }
+    let child = u64::try_from(child).ok()?;
+    let mut total = 0;
+    number_from(reader)?;
+    for _ in 0..SIGNALS {
+        // The child is out of its handler by then, and asleep if it sleeps.
+        let settled = sys::clock_ticks() + sys::clock_frequency() / 10_000;
+        while sys::clock_ticks() < settled {}
+        let from = sys::clock_ticks();
+        sys::kill(child, signal::INTERRUPT);
+        total += number_from(reader)?.wrapping_sub(from);
+    }
+    sys::kill(child, signal::KILL);
+    sys::wait(child as i64).ok()?;
+    let ns = benchcore::ticks_to_ns(total, sys::clock_frequency());
+    report(name, ns, SIGNALS, 0);
+    Some(())
+}
+
+fn bench_signal(another_cpu: bool) -> i64 {
+    let me = sys::getpid();
+    signal::handle(signal::INTERRUPT, nothing);
+    let (ns, _) = timed(|| {
+        for _ in 0..benchcore::iters::YIELD {
+            sys::kill(me, signal::INTERRUPT);
+        }
+        0
+    });
+    report("signal_self", ns, benchcore::iters::YIELD, 0);
+    let to_child = || {
+        signals_to_a_child("signal_running", false)?;
+        signals_to_a_child("signal_asleep", true)
+    };
+    i64::from(another_cpu && to_child().is_none())
 }
 
 /// TMR-001. Prints one `BENCH2 sleep_sweep` line per (length, variant) with every sample in

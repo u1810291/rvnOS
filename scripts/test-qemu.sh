@@ -208,6 +208,7 @@ fs_rows() { # reads $log
     futex-end-kill futex-last futex-churn futex-gap pipe-basic pipe-dup pipe-spawn pipe-fork \
     pipe-chain pipe-chain-broken pipe-stream pipe-memory pipe-close pipe-end pipe-leak \
     signal-basic signal-registers signal-frame signal-sleep signal-child signal-family signal-job \
+    signal-threads signal-nested signal-stack signal-end signal-leak \
     fs-unbind; do
     grep -q "TEST $test: PASS" "$log" || return 1
   done

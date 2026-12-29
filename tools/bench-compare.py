@@ -49,6 +49,9 @@ SCENARIOS = [
 # Run by this kernel only: shown when two of its versions are compared, not against Linux.
 OURS_ONLY = [
     ("yield_crowded", "yield between two processes beside 200 sleeping threads", 1, "ns/yield", True),
+    ("signal_self", "signal to oneself, empty handler and return", 1, "ns/signal", True),
+    ("signal_running", "kill to the handler, child computing on another CPU", 1, "ns/signal", True),
+    ("signal_asleep", "kill to the handler, child asleep on another CPU", 1, "ns/signal", True),
     ("blk_rebind", "remove the virtio-blk driver and bind it again", 1000, "us/cycle", True),
     ("display_small", "fill and show 8x8 pixels", 1000, "us/fill", True),
     ("display_full", "fill and show the whole screen", 1000, "us/fill", True),
