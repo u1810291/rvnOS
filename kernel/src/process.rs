@@ -605,8 +605,7 @@ fn admit(parent: Option<Pid>) -> Result<(), SpawnError> {
 
 /// The heap a new address space and thread take without a way to be refused is still there.
 fn heap_reserve() -> Result<(), SpawnError> {
-    let (free, total) = kcore::mm::heap_stats();
-    if free < total / memory::HEAP_RESERVE_FRACTION {
+    if memory::heap_is_low() {
         return Err(SpawnError::NoMemory);
     }
     Ok(())
@@ -668,6 +667,7 @@ fn start(
     // The thread finds its place by the key and records its id there ([`user_thread`]).
     if spawned.is_none() {
         drop(PROCS.with(|p| p.remove(pid)));
+        wake_flagged(); // another thread of the parent may wait for this child
         return Err(SpawnError::NoThread);
     }
     Ok(pid)

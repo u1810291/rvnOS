@@ -519,13 +519,16 @@ fn irq_release_test(r: &mut Results) {
         finished: AtomicU32::new(0),
     });
     SLOW.with(|s| *s = Some(handler.clone()));
-    let spawned = sched::spawn(other, PRIO_NORMAL, "slow-irq", slow_irq_thread, 0).is_some();
-    let started = spawned && wait_until(1000, || handler.started.load(Ordering::Acquire) == 1);
+    let thread = sched::spawn(other, PRIO_NORMAL, "slow-irq", slow_irq_thread, 0);
+    let started =
+        thread.is_some() && wait_until(1000, || handler.started.load(Ordering::Acquire) == 1);
     let running = handler.finished.load(Ordering::Acquire) == 0;
     let released = crate::interrupts::release(SLOW_SGI);
     let finished = handler.finished.load(Ordering::Acquire) == 1;
     drop(SLOW.with(|s| s.take()));
     let left = alloc::sync::Arc::strong_count(&handler);
+    // The next test counts heap bytes: this thread must have given its own back.
+    let _ = wait_until(3000, || thread.is_none_or(|t| gone(&[t]))) && stacks_released();
     r.check(
         "irq-release",
         started && running && released.is_ok() && finished && left == 1,

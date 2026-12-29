@@ -99,6 +99,11 @@ pub trait TableMemory {
     fn alloc_table(&mut self) -> Option<u64>;
     fn read(&self, table: u64, index: usize) -> u64;
     fn write(&mut self, table: u64, index: usize, value: u64);
+    /// Orders all memory written so far before every later [`Self::write`], as the other CPUs and
+    /// their table walkers see it. Called before an entry makes a new table or page reachable:
+    /// without it a walker could follow the entry and find what the frame held before, which may be
+    /// another process's data, or be read as an entry.
+    fn publish(&mut self);
 }
 
 const fn shift(level: usize) -> u32 {
@@ -176,6 +181,7 @@ pub fn map<M: TableMemory>(
     attrs: Attributes,
 ) -> Result<usize, MapError> {
     check_range(va, pa, size, attrs)?;
+    mem.publish(); // what the caller wrote to the pages
     let mut written = 0;
     for (v, p, level) in pieces(va, pa, size) {
         if map_one(mem, root, v, p, level, attrs)? {
@@ -200,6 +206,7 @@ pub fn map_new<M: TableMemory>(
 ) -> Result<usize, MapError> {
     check_range(va, pa, size, attrs)?;
     check_unmapped(mem, root, va, size)?;
+    mem.publish(); // what the caller wrote to the pages
     let mut written = 0;
     for (v, p, level) in pieces(va, pa, size) {
         if let Err(e) = map_one(mem, root, v, p, level, attrs) {
@@ -310,6 +317,7 @@ fn map_one<M: TableMemory>(
         let e = mem.read(table, i);
         if e & VALID == 0 {
             let next = mem.alloc_table().ok_or(MapError::OutOfTables)?;
+            mem.publish();
             mem.write(table, i, next | TABLE_OR_PAGE | VALID);
             table = next;
         } else if !is_leaf(e, level) {
@@ -440,6 +448,7 @@ pub fn remap_page<M: TableMemory>(
     if mem.read(table, i) & VALID != 0 {
         return Err(PageError::Occupied);
     }
+    mem.publish(); // what the caller wrote to the page
     mem.write(table, i, leaf_descriptor(pa, attrs, 3));
     Ok(())
 }
@@ -477,6 +486,10 @@ mod tests {
         tables: HashMap<u64, [u64; ENTRIES]>,
         next: u64,
         limit: usize,
+        /// Tables made since the last [`TableMemory::publish`].
+        fresh: Vec<u64>,
+        /// Whether that was called since the test last cleared this.
+        published: bool,
     }
 
     impl FakeMemory {
@@ -485,6 +498,8 @@ mod tests {
                 tables: HashMap::new(),
                 next: 0x8000_0000,
                 limit,
+                fresh: Vec::new(),
+                published: false,
             }
         }
     }
@@ -497,14 +512,52 @@ mod tests {
             let pa = self.next;
             self.next += PAGE_SIZE;
             self.tables.insert(pa, [0; ENTRIES]);
+            self.fresh.push(pa);
             Some(pa)
         }
         fn read(&self, table: u64, index: usize) -> u64 {
             self.tables[&table][index]
         }
         fn write(&mut self, table: u64, index: usize, value: u64) {
+            let linked = value & ADDR_MASK;
+            assert!(
+                value & VALID == 0 || !self.fresh.contains(&linked),
+                "table {linked:#x} linked before its zeroes are ordered"
+            );
             self.tables.get_mut(&table).unwrap()[index] = value;
         }
+        fn publish(&mut self) {
+            self.fresh.clear();
+            self.published = true;
+        }
+    }
+
+    /// The other half of the check in [`FakeMemory::write`]: the contents of pages.
+    #[test]
+    fn the_contents_of_a_page_are_ordered_before_its_entry() {
+        let data = Attributes::USER_DATA;
+        let mut m = FakeMemory::new(16);
+        let root = new_root(&mut m).unwrap();
+        map(&mut m, root, GIB, 0x5000_0000, PAGE_SIZE, data).unwrap();
+        // The tables are there now, so only the page itself asks for it.
+        m.published = false;
+        map(&mut m, root, GIB + PAGE_SIZE, 0x6000_0000, PAGE_SIZE, data).unwrap();
+        assert!(m.published, "map");
+        m.published = false;
+        map_new(
+            &mut m,
+            root,
+            GIB + 2 * PAGE_SIZE,
+            0x7000_0000,
+            PAGE_SIZE,
+            data,
+        )
+        .unwrap();
+        assert!(m.published, "map_new");
+        unmap_page(&mut m, root, GIB).unwrap();
+        m.published = false;
+        remap_page(&mut m, root, GIB, 0x7000_1000, data).unwrap();
+        assert!(m.published, "remap_page");
     }
 
     const MIB: u64 = 1 << 20;

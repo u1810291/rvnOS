@@ -59,6 +59,11 @@ def exits(status):
     return struct.pack("<III", 0xD2800000 | status << 5, 0xD2800008, 0xD4000001)
 
 
+def reads(register):
+    """MRS X0, register (its A64 encoding); exit(0): only if EL0 may read it."""
+    return struct.pack("<I", register) + exits(0)
+
+
 def unblocks():
     """read(9, sp - 16, 8); signal_mask(1, ~0); exit(8): the smallest that unblocks a signal once
     another process says that it was sent (A64 encodings; user/progs/src/bin/stormer.rs)."""
@@ -79,6 +84,9 @@ files = {
     # Writable and executable: never loaded.
     "wx": elf(exits(0), flags=7),
     "unblocks": elf(unblocks()),
+    # CNTVCT_EL0 and CNTPCT_EL0, which EL0 may not read here.
+    "cntvct": elf(reads(0xD53BE040)),
+    "cntpct": elf(reads(0xD53BE020)),
     "notelf": b"#!/bin/sh\necho not an ELF\n",
     "truncated": open(bin + "/args", "rb").read(200),
 }

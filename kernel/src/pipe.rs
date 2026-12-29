@@ -51,8 +51,12 @@ pub struct ReadEnd(TryArc<Pipe>);
 /// The end to write.
 pub struct WriteEnd(TryArc<Pipe>);
 
-/// A new pipe, or `None` without memory; then nothing of it is left.
+/// A new pipe, or `None` without memory; then nothing of it is left. Refused below the heap's
+/// reserve: programs can keep thousands of them.
 pub fn new() -> Option<(TryArc<ReadEnd>, TryArc<WriteEnd>)> {
+    if crate::memory::heap_is_low() {
+        return None;
+    }
     let page = || kcore::mm::alloc_frames(1, 1);
     let ring = Ring {
         state: ::pipe::Pipe::new(PAGES * PAGE),

@@ -195,7 +195,7 @@ fs_rows() { # reads $log
   local test
   for test in fs-read fs-errors fs-concurrent fs-close-on-exit spawn-path spawn-errors \
     spawn-from-user spawn-leak wait-status wait-sleep wait-errors wait-kill orphans spawn-storm \
-    wait-race tpidr icache exec-basic exec-state exec-files exec-errors exec-chain exec-kill \
+    wait-race tpidr el0-counters icache exec-basic exec-state exec-files exec-errors exec-chain exec-kill \
     exec-threads-of-others fork-basic fork-isolation fork-kernel-writes fork-files fork-exec-wait \
     fork-churn fork-oom fork-storm fork-tlb fork-cross-page kill-at-start \
     spawn-heap spawn-large map-basic map-errors map-partial map-fork map-exec map-faults \

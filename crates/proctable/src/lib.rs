@@ -269,10 +269,15 @@ impl<P, S: Copy + BySignal, T: Copy, M> Table<P, S, T, M> {
         Ok(made)
     }
 
-    /// Takes out an entry whatever its state: for a process that never started.
+    /// Takes out an entry whatever its state: for a process that never started. The waiting threads
+    /// of its parent are flagged: they may have no child left to wait for.
     pub fn remove(&mut self, pid: Pid) -> Option<P> {
         let at = self.index(pid)?;
-        Some(self.entries.remove(at).payload)
+        let entry = self.entries.remove(at);
+        if let Parent::Process(parent) = entry.parent {
+            self.flag_waiting(parent);
+        }
+        Some(entry.payload)
     }
 
     pub fn get(&self, pid: Pid) -> Option<&P> {
@@ -400,7 +405,6 @@ impl<P, S: Copy + BySignal, T: Copy, M> Table<P, S, T, M> {
     /// flagged: they may have no child left to wait for.
     pub fn remove_child(&mut self, parent: Pid, child: Pid) -> Option<P> {
         self.taken_child(parent, child)?;
-        self.flag_waiting(parent);
         self.remove(child)
     }
 

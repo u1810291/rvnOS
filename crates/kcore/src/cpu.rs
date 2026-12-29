@@ -107,6 +107,15 @@ pub fn crashtest_instruction_abort() {
     };
 }
 
+/// Keeps the counters and timers from EL0 on this CPU: each access from there traps. The fields of
+/// CNTKCTL_EL1 that allow them are UNKNOWN after a reset (Arm ARM, CNTKCTL_EL1), and firmware may
+/// have set them.
+pub fn deny_el0_timers() {
+    write_sysreg!("cntkctl_el1", 0);
+    // SAFETY: barrier only.
+    unsafe { asm!("isb", options(nostack, preserves_flags)) };
+}
+
 /// Whether the CPU implements FEAT_PAN (ID_AA64MMFR1_EL1.PAN, bits 23:20, Arm ARM D23.2.78).
 pub fn has_pan() -> bool {
     (read_sysreg!("id_aa64mmfr1_el1") >> 20) & 0xf != 0

@@ -127,6 +127,7 @@ fn boot(info: &'static BootInfo) -> ! {
             "not implemented by this CPU"
         }
     );
+    kcore::cpu::deny_el0_timers();
 
     tick::init(cmdline.value("tick"));
     let devices = devices::probe_all(fdt, &cmdline);

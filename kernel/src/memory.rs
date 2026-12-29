@@ -12,6 +12,13 @@ use mm::range::PhysRange;
 /// map nodes, about 2 KiB a process) fits, however much programs ask for.
 pub const HEAP_RESERVE_FRACTION: u64 = 8;
 
+/// Whether less than the reserve is free. Whoever makes something for a program that stays, however
+/// small, asks this first.
+pub fn heap_is_low() -> bool {
+    let (free, total) = kcore::mm::heap_stats();
+    free < total / HEAP_RESERVE_FRACTION
+}
+
 /// An empty buffer with room for `size` bytes, for sizes a program or a disk chooses; `None`
 /// if the heap left after it would go below the reserve.
 ///

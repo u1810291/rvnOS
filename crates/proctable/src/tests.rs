@@ -367,3 +367,16 @@ fn random_sequences_match_a_naive_model() {
         }
     }
 }
+
+/// One thread waits for any child while another makes one, whose thread is then refused.
+#[test]
+fn a_child_that_never_started_does_not_leave_a_thread_waiting() {
+    let mut t = T::new();
+    let p = add(&mut t, None);
+    let (child, _) = t.insert(Some(p), 7, ()).unwrap();
+    assert_eq!(wait(&mut t, p, None, true), Wait::Running);
+    assert_eq!(t.next_wake(), None);
+    assert_eq!(t.remove(child), Some(7));
+    assert_eq!(t.next_wake(), Some(p as usize));
+    assert_eq!(wait(&mut t, p, None, true), Wait::NoChild);
+}

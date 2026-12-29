@@ -232,6 +232,15 @@ impl<A: FnMut() -> Option<u64>> TableMemory for PhysTables<A> {
         // SAFETY: as in `read`; nothing else holds references into table frames.
         unsafe { ptr::write_volatile((phys_to_virt(table) as *mut u64).add(index), value) }
     }
+
+    fn publish(&mut self) {
+        // Without a barrier others may see stores to different places in any order. A table walk
+        // counts as an observer of its own (Arm ARM DDI 0487C.a, page D4-2218, "Ordering and completion
+        // of TLB maintenance instructions").
+        // Linux does the same before it links a table (`pmd_install`, v6.12 mm/memory.c).
+        // SAFETY: barrier only.
+        unsafe { asm!("dmb ishst", options(nostack, preserves_flags)) };
+    }
 }
 
 /// Maps physical range `r` at its linear-map address (`phys_to_virt`).
@@ -1001,7 +1010,7 @@ impl AddressSpace {
             // before it lie below the page already there.
             let added = f.pages.len() - old;
             f.pages[at..].rotate_right(added);
-            // New entries only: no TLB maintenance, as invalid entries are not cached (Arm ARM,
+            // New entries only: no TLB maintenance, as invalid entries are not cached (Arm ARM, the
             // "TLB maintenance"). The barrier, before the lock is free, makes them visible to
             // the walkers of the CPUs that will find these pages in the list.
             // SAFETY: barrier only.

@@ -380,6 +380,23 @@ fn refused_new() -> Result<u64, String> {
             return Err(format!("a pipe of {frames} frames"));
         }
     }
+    // The last part of the heap is not for pipes, or a program could take it all with them.
+    let mut held: Vec<Vec<u8>> = Vec::with_capacity(1024);
+    while !crate::memory::heap_is_low() {
+        let mut piece = Vec::new();
+        if held.len() == held.capacity() || piece.try_reserve_exact(8 << 10).is_err() {
+            return Err(String::from("the heap does not get low"));
+        }
+        held.push(piece);
+    }
+    let refused = crate::pipe::new().is_none();
+    let errno = crate::files::pipe(0);
+    drop(held);
+    if !refused || errno != sys::ENOMEM {
+        return Err(format!(
+            "below the heap's reserve: refused {refused}, {errno}"
+        ));
+    }
     let after = resources()?;
     if before != after {
         return Err(format!(
