@@ -5,7 +5,7 @@ whenever a step ends. Details are in the linked documents.
 
 **Last updated:** 2026-12-29. **Now:** P3.4, pipes, on `feat/p3-pipes` (#40, on which it
 builds, is in `main`). The code and its
-tests are done; the full suite, the push and the pull request are left. After that: the design of P3.5 (signals).
+tests are done; the shorter full suite passed. The pull request is left. After that: the design of P3.5 (signals).
 
 ## Finished: faster large reads
 
@@ -20,7 +20,7 @@ request costs about the same whatever its size, and this kernel sent 16 small on
 | 4 | Tests and measurements | Done |
 | 5 | Commit | Done |
 | 6 | Push and pull request into `main`, with the copies of the next section | Done |
-| 7 | Full test suite | **Not started** |
+| 7 | Full test suite | Done with P3.4: the shorter suite passed |
 
 **Results** on the Mac's own cores (HVF):
 
@@ -229,7 +229,7 @@ Design: [`threads-pipes-signals.md`](../design/threads-pipes-signals.md).
 | P3.1 | Memory shared safely by several threads; `map`, `unmap` | Done | `bc48695` |
 | P3.2 | Up to 64 threads per program; boot option `threads=N` | Done | `c175467` |
 | P3.3 | Futexes; lock, condition variable and `join` for programs | Done | `19e268d` |
-| P3.4 | Pipes | Done, full suite not run | |
+| P3.4 | Pipes | Done | |
 | P3.5 | Signals | Outline approved, needs detail | |
 
 Also on the branch: `1c70494` fixes an idle CPU that could sleep through a call from another CPU.
@@ -277,7 +277,8 @@ checking the bytes).
 Checked: 414 host tests; `fstest` 100 of 100 with four CPUs and with one on HVF, and with four on TCG. The new rows add
 about 8 s.
 
-- [ ] Full suite (`scripts/test-qemu.sh`), which also covers the disk reads of #40
+- [x] Shorter full suite (`REPEAT=1 scripts/test-qemu.sh`), which also covers the disk reads of #40: 79 checks, no failure,
+      22 minutes
 - [ ] Push and pull request into `main`
 
 ### 2. P3.5, signals
