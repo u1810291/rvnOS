@@ -2,47 +2,6 @@
 
 .section .text, "ax"
 
-// kcore_enter_user(entry, user_sp, arg0, arg1, spsr): never returns. Clears every general
-// register so no kernel value reaches EL0. spsr is exception.rs SPSR_EL0T.
-.global kcore_enter_user
-kcore_enter_user:
-    msr     daifset, #0xf
-    msr     elr_el1, x0
-    msr     sp_el0, x1
-    msr     spsr_el1, x4
-    mov     x0, x2
-    mov     x1, x3
-    mov     x2, xzr
-    mov     x3, xzr
-    mov     x4, xzr
-    mov     x5, xzr
-    mov     x6, xzr
-    mov     x7, xzr
-    mov     x8, xzr
-    mov     x9, xzr
-    mov     x10, xzr
-    mov     x11, xzr
-    mov     x12, xzr
-    mov     x13, xzr
-    mov     x14, xzr
-    mov     x15, xzr
-    mov     x16, xzr
-    mov     x17, xzr
-    mov     x18, xzr
-    mov     x19, xzr
-    mov     x20, xzr
-    mov     x21, xzr
-    mov     x22, xzr
-    mov     x23, xzr
-    mov     x24, xzr
-    mov     x25, xzr
-    mov     x26, xzr
-    mov     x27, xzr
-    mov     x28, xzr
-    mov     x29, xzr
-    mov     x30, xzr
-    eret
-
 // kcore_resume_user(frame, spsr): never returns. Loads every register of a TrapFrame
 // (exception.rs: x0..x30 at 0, ELR at 248, SP_EL0 at 280) and returns to EL0. spsr is passed
 // apart, already restricted to EL0t. The frame may be on this stack: IRQs stay masked, and

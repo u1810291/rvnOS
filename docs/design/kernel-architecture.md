@@ -294,6 +294,9 @@ routines use `LDTR`/`STTR`, which PAN does not affect.
     them;
   - `pipe(fds)` and `dup(old, new)`: a pipe of 16 KiB with an end to read and one to write, and a
     second number for an open object. Descriptors 0 to 2 are ordinary and start as the console;
+  - `kill(pid, signal)`, `signal_action(signal, handler, restorer)`, `signal_mask(how, set)` and
+    `signal_return()`: signals 2, 9, 15 and 17, to the caller and its descendants. A handler runs on
+    the thread's stack, above a frame with all its registers (`crates/signal`);
   - `map(len)` and `unmap(addr, len)`: zeroed pages at an address the kernel chooses;
   - `read_input`: blocking, evdev-style events stamped in µs since kernel entry;
   - `display_info`;

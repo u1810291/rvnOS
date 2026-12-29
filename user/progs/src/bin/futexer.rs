@@ -543,7 +543,9 @@ extern "C" fn wakes_often(rounds: u64) -> ! {
         COUNTED.fetch_add(n as u32, Ordering::AcqRel);
         // Now and then nobody wakes, and time runs out.
         match round % 64 {
-            0 => sys::sleep_ms(2),
+            0 => {
+                sys::sleep_ms(2);
+            }
             r if r % 8 == 0 => sys::yield_now(),
             _ => random.delay(256),
         }
@@ -902,12 +904,7 @@ fn end(how: &[u8]) -> i64 {
     println!("futexer: asleep");
     match how {
         b"exit" => return 5,
-        b"fault" => {
-            if let Ok(page) = Mapping::new(1) {
-                sys::unmap(page.address(), page.bytes());
-                page.get(0);
-            }
-        }
+        b"fault" => thread::fault(),
         b"exec" => {
             sys::exec("/bin/futexer", b"futexer\0after\0");
         }

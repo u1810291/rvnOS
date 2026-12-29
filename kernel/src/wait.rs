@@ -54,6 +54,11 @@ impl<T> SleepLock<T> {
         self.state.with(|s| !matches!(s.slot, Slot::Absent))
     }
 
+    /// Threads in the queue, and how many it has room for without more memory (for the self-test).
+    pub(crate) fn queue(&self) -> (usize, usize) {
+        self.state.with(|s| (s.waiters.len(), s.waiters.capacity()))
+    }
+
     /// Takes the value, sleeping while another thread holds it. `None` if nothing was
     /// installed.
     ///

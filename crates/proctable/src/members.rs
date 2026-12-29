@@ -1,7 +1,11 @@
-//! The threads of one process: who they are, whether they must leave, and who is to be woken
-//! (docs/design/threads-pipes-signals.md, P3.2 and P3.3).
+//! The threads of one process: who they are, whether they must leave, who is to be woken,
+//! and which signals wait for them (docs/design/threads-pipes-signals.md, P3.2, P3.3 and P3.5).
 
 use alloc::vec::Vec;
+
+use signal::{Action, Actions, Change, Effect, Set, Signal};
+
+use crate::BySignal;
 
 /// Names a member, also before its thread runs. Never reused.
 pub type Key = u64;
@@ -46,6 +50,25 @@ pub enum Futex {
     Chosen,
     /// The caller must leave its process, and was not chosen.
     Leaving,
+    /// The caller has a signal to handle first ([`Table::interrupted`](crate::Table::interrupted)),
+    /// and was not chosen.
+    Interrupted,
+}
+
+/// What a thread does on its way to EL0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Next {
+    /// It leaves its process.
+    Leave,
+    Nothing,
+    /// It runs a handler. The signal waits no more, and the thread blocks it from now on.
+    Handler {
+        signal: Signal,
+        entry: u64,
+        restorer: u64,
+        /// The signals it blocked before.
+        mask: Set,
+    },
 }
 
 /// Where a member waits, and its place among all that wait.
@@ -65,6 +88,11 @@ struct Member<T, M> {
     waiting: bool,
     /// Waits at a futex and has not been chosen by a waker.
     futex: Option<Place>,
+    /// The signals it does not take.
+    mask: Set,
+    /// A signal it has taken off those that wait, to end a call that sleeps. It handles it on its
+    /// way to EL0.
+    claimed: Option<Signal>,
     /// To be woken.
     wake: bool,
 }
@@ -79,9 +107,14 @@ pub(crate) struct Members<S, T, M> {
     flagged: bool,
     /// The last order number given to one that waits at a futex. Never reused.
     last_order: u64,
+    actions: Actions,
+    /// Signals that were sent and that nobody has taken. None is ignored.
+    waiting: Set,
+    /// How many members have claimed one, so that most ways to EL0 need no search.
+    claims: usize,
 }
 
-impl<S: Copy, T: Copy, M> Members<S, T, M> {
+impl<S: Copy + BySignal, T: Copy, M> Members<S, T, M> {
     pub fn new() -> Self {
         Self {
             list: Vec::new(),
@@ -89,6 +122,9 @@ impl<S: Copy, T: Copy, M> Members<S, T, M> {
             exec: None,
             flagged: false,
             last_order: 0,
+            actions: Actions::DEFAULT,
+            waiting: Set::EMPTY,
+            claims: 0,
         }
     }
 
@@ -117,9 +153,11 @@ impl<S: Copy, T: Copy, M> Members<S, T, M> {
         }
     }
 
+    /// The new member blocks the signals that the member `by` does.
     pub fn add(
         &mut self,
         key: Key,
+        by: Option<Key>,
         start: M,
         tid_address: u64,
         limit: usize,
@@ -133,6 +171,8 @@ impl<S: Copy, T: Copy, M> Members<S, T, M> {
         if self.list.try_reserve(1).is_err() {
             return Err((AddError::NoMemory, start));
         }
+        let by = by.and_then(|by| self.find(by));
+        let mask = by.map_or(Set::EMPTY, |m| m.mask);
         self.list.push(Member {
             key,
             thread: None,
@@ -140,6 +180,8 @@ impl<S: Copy, T: Copy, M> Members<S, T, M> {
             tid_address,
             waiting: false,
             futex: None,
+            mask,
+            claimed: None,
             wake: false,
         });
         Ok(())
@@ -147,7 +189,10 @@ impl<S: Copy, T: Copy, M> Members<S, T, M> {
 
     pub fn cancel(&mut self, key: Key) -> Option<M> {
         let at = self.list.iter().position(|m| m.key == key)?;
-        self.list.swap_remove(at).start
+        let gone = self.list.swap_remove(at);
+        self.put_back(gone.claimed);
+        self.look_again();
+        gone.start
     }
 
     pub fn begin(&mut self, key: Key, thread: T) -> Option<M> {
@@ -188,6 +233,8 @@ impl<S: Copy, T: Copy, M> Members<S, T, M> {
         if let Some(m) = self.find(key) {
             m.tid_address = 0;
         }
+        self.actions = self.actions.without_handlers();
+        self.look_again();
         Exec::Alone
     }
 
@@ -202,17 +249,30 @@ impl<S: Copy, T: Copy, M> Members<S, T, M> {
         let Some(at) = self.list.iter().position(|m| m.key == key) else {
             return Left::Others;
         };
-        self.list.swap_remove(at);
+        let gone = self.list.swap_remove(at);
+        self.put_back(gone.claimed);
         match self.list.as_slice() {
             [] => {
                 self.list = Vec::new(); // the entry may stay for long
                 Left::Last(*self.ending.get_or_insert(otherwise))
             }
             [m] if self.exec == Some(m.key) => {
+                self.look_again(); // for a signal put back
                 self.flag(|_| true);
                 Left::Exec
             }
-            _ => Left::Others,
+            _ => {
+                self.look_again();
+                Left::Others
+            }
+        }
+    }
+
+    /// A signal that a member had claimed and will not handle waits again. Look again afterwards.
+    fn put_back(&mut self, claimed: Option<Signal>) {
+        if let Some(signal) = claimed {
+            self.claims -= 1;
+            self.waiting = self.waiting.with(signal);
         }
     }
 
@@ -248,10 +308,13 @@ impl<S: Copy, T: Copy, M> Members<S, T, M> {
         true
     }
 
-    pub fn futex_state(&self, key: Key) -> Futex {
-        match self.list.iter().find(|m| m.key == key) {
-            Some(m) if m.futex.is_none() => Futex::Chosen,
-            Some(_) if !self.must_leave(key) => Futex::Waiting,
+    pub fn futex_state(&mut self, key: Key) -> Futex {
+        match self.find(key).map(|m| m.futex.is_none()) {
+            Some(true) => Futex::Chosen,
+            Some(false) if !self.must_leave(key) => match self.interrupted(key) {
+                true => Futex::Interrupted,
+                false => Futex::Waiting,
+            },
             _ => Futex::Leaving,
         }
     }
@@ -276,6 +339,178 @@ impl<S: Copy, T: Copy, M> Members<S, T, M> {
             chosen += 1;
         }
         chosen
+    }
+
+    /// Whether the member may take `signal`. One that has claimed the same signal does not: it
+    /// blocks it as soon as it handles the first, and the second would wait while others sleep on.
+    /// If it is the only one, it is asked when its handler returns.
+    fn takes(&self, m: &Member<T, M>, signal: Signal) -> bool {
+        !m.mask.contains(signal) && m.claimed != Some(signal) && !self.must_leave(m.key)
+    }
+
+    /// Acts on the signals that wait: drops the ignored ones, ends the process for one whose
+    /// default does that, and flags a member for each that has a handler, if one may take it.
+    ///
+    /// Whenever a member could take a waiting signal, one such member has been flagged since the
+    /// last change, or has yet to look on its way to EL0. So this follows every change of what
+    /// waits, of a mask and of an action, and every member that goes: the flagged one could be the
+    /// one that has gone, or blocks the signal now, while the others sleep on. `exec` needs no look
+    /// when it begins: each member it drives out goes through [`Self::leave`].
+    fn look_again(&mut self) {
+        for signal in self.waiting.iter() {
+            let effect = self.actions.effect(signal);
+            if effect == Effect::Nothing {
+                self.waiting = self.waiting.without(signal);
+                continue;
+            }
+            // One that has not begun counts: it looks for itself when it does.
+            let Some(at) = self.list.iter().position(|m| self.takes(m, signal)) else {
+                continue;
+            };
+            if effect == Effect::End {
+                self.end(S::by_signal(signal), None);
+                return;
+            }
+            self.list[at].wake = true;
+            self.flagged = true;
+        }
+    }
+
+    pub fn send(&mut self, signal: Signal) {
+        if signal == Signal::Kill {
+            self.end(S::by_signal(signal), None);
+            return;
+        }
+        self.waiting = self.waiting.with(signal);
+        self.look_again();
+    }
+
+    pub fn interrupted(&mut self, key: Key) -> bool {
+        if self.must_leave(key) {
+            return true;
+        }
+        if self.waiting.is_empty() && self.claims == 0 {
+            return false;
+        }
+        let (waiting, actions) = (self.waiting, self.actions);
+        let Some(m) = self.find(key) else {
+            return true;
+        };
+        if m.claimed.is_some() {
+            return true;
+        }
+        let handled = |s: &Signal| matches!(actions.effect(*s), Effect::Handler { .. });
+        let mask = m.mask;
+        let Some(signal) = waiting.iter().find(|s| !mask.contains(*s) && handled(s)) else {
+            return false;
+        };
+        m.claimed = Some(signal);
+        self.claims += 1;
+        self.waiting = waiting.without(signal);
+        true
+    }
+
+    /// What comes of the signal the member has claimed, if any. Another member may have changed
+    /// the action since: what it is now counts.
+    fn next_claimed(&mut self, key: Key) -> Option<Next> {
+        let actions = self.actions;
+        let m = self.find(key)?;
+        let signal = m.claimed.take()?;
+        let mask = m.mask;
+        let next = match actions.effect(signal) {
+            Effect::Handler { entry, restorer } => {
+                m.mask = mask.with(signal);
+                Some(Next::Handler {
+                    signal,
+                    entry,
+                    restorer,
+                    mask,
+                })
+            }
+            Effect::Nothing => None,
+            Effect::End => {
+                self.end(S::by_signal(signal), Some(key));
+                Some(Next::Leave)
+            }
+        };
+        self.claims -= 1;
+        next
+    }
+
+    pub fn next_signal(&mut self, key: Key) -> Next {
+        if self.must_leave(key) {
+            return Next::Leave;
+        }
+        if self.claims != 0
+            && let Some(next) = self.next_claimed(key)
+        {
+            return next;
+        }
+        if self.waiting.is_empty() {
+            return Next::Nothing;
+        }
+        let (waiting, actions) = (self.waiting, self.actions);
+        let Some(m) = self.find(key) else {
+            return Next::Nothing;
+        };
+        let mask = m.mask;
+        let next = waiting
+            .iter()
+            .filter(|&s| !mask.contains(s))
+            .find_map(|signal| match actions.effect(signal) {
+                Effect::Handler { entry, restorer } => Some(Next::Handler {
+                    signal,
+                    entry,
+                    restorer,
+                    mask,
+                }),
+                // Not among those that wait for a member that may take them (`look_again`).
+                Effect::End | Effect::Nothing => None,
+            });
+        if let Some(Next::Handler { signal, .. }) = next {
+            m.mask = mask.with(signal);
+            self.waiting = waiting.without(signal);
+        }
+        next.unwrap_or(Next::Nothing)
+    }
+
+    /// The mask before.
+    pub fn change_mask(&mut self, key: Key, change: Change) -> Set {
+        let Some(m) = self.find(key) else {
+            return Set::EMPTY;
+        };
+        let before = m.mask;
+        m.mask = change.apply(before);
+        if m.mask != before {
+            self.look_again();
+        }
+        before
+    }
+
+    /// The action before; `None`, with nothing changed, for signal 9.
+    pub fn set_action(&mut self, signal: Signal, action: Action) -> Option<Action> {
+        let before = self.actions.set(signal, action)?;
+        self.look_again();
+        Some(before)
+    }
+
+    /// What a forked process takes over from the member `key` that made it.
+    pub fn handed_down(&self, key: Key) -> (Actions, Set) {
+        let member = self.list.iter().find(|m| m.key == key);
+        (self.actions, member.map_or(Set::EMPTY, |m| m.mask))
+    }
+
+    /// Before the one member runs.
+    pub fn take_over(&mut self, (actions, mask): (Actions, Set)) {
+        self.actions = actions;
+        for m in &mut self.list {
+            m.mask = mask;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn waiting(&self) -> Set {
+        self.waiting
     }
 
     #[cfg(test)]

@@ -2,7 +2,7 @@
 // touches these registers, so they hold the running user thread's values until it is
 // switched out. Comments must not contain braces (global_asm! format string).
 //
-// FpState layout (thread.rs): q0..q31 at 0..512, FPSR at 512, FPCR at 520.
+// UserFp layout (thread.rs): q0..q31 at 0..512, FPSR at 512, FPCR at 520.
 
 .arch_extension fp
 .arch_extension simd

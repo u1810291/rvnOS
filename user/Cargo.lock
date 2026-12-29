@@ -18,8 +18,13 @@ dependencies = [
 name = "progs"
 version = "0.1.0"
 dependencies = [
+ "signal",
  "ulib",
 ]
+
+[[package]]
+name = "signal"
+version = "0.1.0"
 
 [[package]]
 name = "ulib"

@@ -8,6 +8,7 @@ mod fork;
 mod futex;
 mod map;
 mod pipe;
+mod signal;
 mod thread;
 
 use alloc::format;
@@ -73,6 +74,7 @@ pub fn run() -> bool {
     spawn_leak(&mut r, other);
     wait_rows(&mut r, other);
     tpidr(&mut r, other);
+    counters(&mut r);
     icache(&mut r, other);
     exec::rows(&mut r, other, third);
     fork::rows(&mut r, other, third);
@@ -80,6 +82,7 @@ pub fn run() -> bool {
     thread::rows(&mut r, other);
     futex::rows(&mut r, other);
     pipe::rows(&mut r, other);
+    signal::rows(&mut r, other);
     unbind(&mut r, other); // last: the mount is dead afterwards
     kprintln!("fstest: {}/{} passed", r.passed, r.total);
     r.passed == r.total
@@ -539,6 +542,19 @@ fn tpidr(r: &mut Results, cpu: usize) {
         format_args!(
             "two processes on cpu{cpu}, both running at once {both}, each starting at 0 and reading its own value: {sa:?} / {sb:?}"
         ),
+    );
+}
+
+/// The counters are not for programs: on every CPU a read ends them.
+fn counters(r: &mut Results) {
+    let wrong = (0..crate::smp::cpus().len().max(1))
+        .flat_map(|cpu| [(cpu, &b"/bin/cntvct"[..]), (cpu, b"/bin/cntpct")])
+        .map(|(cpu, path)| (cpu, run_disk(cpu, &[path])))
+        .find(|(_, status)| !matches!(status, Ok(Some(Status::Killed { .. }))));
+    r.check(
+        "el0-counters",
+        wrong.is_none(),
+        format_args!("programs that read CNTVCT_EL0 or CNTPCT_EL0 are ended, on each CPU; first that was not {wrong:?}"),
     );
 }
 

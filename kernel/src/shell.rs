@@ -4,48 +4,49 @@
 
 use alloc::vec::Vec;
 
+use cmdline::{Ahead, Edit, Line};
 use fdt::Fdt;
 
 use crate::files::Object;
-use crate::process::{Pid, SpawnError};
+use crate::process::{Job, Pid, SpawnError};
 
 pub fn run(fdt: &Fdt) -> ! {
     kprintln!("shell: type 'help'");
-    let mut line = [0u8; 128];
-    let mut len = 0;
-    // The programs `run` started that are not yet reported.
-    let mut started = Vec::new();
+    let mut line = Line::new();
+    let mut programs = Programs {
+        started: Vec::new(),
+        ahead: Ahead::new(),
+    };
     kprint!("> ");
     loop {
-        if crate::sched::is_running() {
-            crate::sched::sleep_ms(10);
-        } else if crate::tick::running() {
-            kcore::cpu::wait_for_interrupt();
-        } else {
-            core::hint::spin_loop(); // no timer to wake us: poll the console
-        }
-        while let Some(byte) = crate::console::read_byte() {
-            match byte {
-                b'\r' | b'\n' => {
-                    kprintln!();
-                    let command = core::str::from_utf8(&line[..len]).unwrap_or("");
-                    execute(command, fdt, &mut started);
-                    len = 0;
-                    report_finished(&mut started);
-                    kprint!("> ");
-                }
-                0x08 | 0x7f if len > 0 => {
-                    len -= 1;
-                    kprint!("\x08 \x08");
-                }
-                0x20..=0x7e if len < line.len() => {
-                    line[len] = byte;
-                    len += 1;
-                    kprint!("{}", byte as char);
-                }
-                _ => {}
+        let Some(key) = programs.ahead.next_key().or_else(crate::console::read_byte) else {
+            pause();
+            continue;
+        };
+        match line.key(key) {
+            Edit::Nothing => {}
+            Edit::Added(c) => kprint!("{c}"),
+            Edit::Removed => kprint!("\x08 \x08"),
+            Edit::Cancelled => kprint!("^C\n> "),
+            Edit::Entered => {
+                kprintln!();
+                execute(line.text(), fdt, &mut programs);
+                line.clear();
+                report_finished(&mut programs.started);
+                kprint!("> ");
             }
         }
+    }
+}
+
+/// Between two looks at the console.
+fn pause() {
+    if crate::sched::is_running() {
+        crate::sched::sleep_ms(10);
+    } else if crate::tick::running() {
+        kcore::cpu::wait_for_interrupt();
+    } else {
+        core::hint::spin_loop(); // no timer to wake us: poll the console
     }
 }
 
@@ -145,13 +146,23 @@ fn report_finished(started: &mut Vec<Pid>) {
     });
 }
 
+/// What the shell knows of the programs of `run`.
+struct Programs {
+    /// Those started with `&` that are not yet reported.
+    started: Vec<Pid>,
+    /// What was typed while it waited for others.
+    ahead: Ahead,
+}
+
 /// Starts the programs of `A | B | ...`, each a path and its arguments, and tells `report` the path
 /// and the outcome of each. The output of one is the input of the next: a pipe as its 1 and the
 /// other's 0. Every other of the descriptors 0 to 2 is the console.
 ///
 /// No end is kept here. So if one cannot start, the one before it gets `EPIPE` and the one after
-/// it the end of the data. `false` if one of them is empty; then nothing starts.
+/// it the end of the data. `false` if one of them is empty; then nothing starts. They and their
+/// descendants belong to `job`.
 pub fn start_pipeline(
+    job: Job,
     command: &str,
     mut report: impl FnMut(&str, Result<Pid, SpawnError>),
 ) -> bool {
@@ -172,14 +183,20 @@ pub fn start_pipeline(
         let input = core::mem::replace(&mut input, next);
         report(
             path,
-            output.and_then(|output| start_stage(path, stage, input, output)),
+            output.and_then(|output| start_stage(job, path, stage, input, output)),
         );
     }
     true
 }
 
 /// Starts one program of a pipeline. argv[0] is the path.
-fn start_stage(path: &str, words: &str, input: Object, output: Object) -> Result<Pid, SpawnError> {
+fn start_stage(
+    job: Job,
+    path: &str,
+    words: &str,
+    input: Object,
+    output: Object,
+) -> Result<Pid, SpawnError> {
     let mut args = proc::ArgBlock::new();
     for word in words.split_ascii_whitespace() {
         args.push(word.as_bytes())?;
@@ -188,36 +205,83 @@ fn start_stage(path: &str, words: &str, input: Object, output: Object) -> Result
     for (number, object) in [(0, input), (1, output)] {
         files.set(number, object)?;
     }
-    crate::process::spawn_with_files(path.as_bytes(), &args, crate::process::next_cpu(), files)
+    crate::process::spawn_in_job(
+        job,
+        path.as_bytes(),
+        &args,
+        crate::process::next_cpu(),
+        files,
+    )
 }
 
-/// `run PATH [ARGS...] [| PATH [ARGS...]]...`: starts the programs and prints their pids.
-fn run_programs(command: &str, running: &mut Vec<Pid>) {
-    report_finished(running);
-    if command.trim_ascii().is_empty() {
+/// `run PATH [ARGS...] [| PATH [ARGS...]]... [&]`: starts the programs, prints their pids and, without
+/// `&`, waits until all have ended.
+fn run_programs(command: &str, programs: &mut Programs) {
+    report_finished(&mut programs.started);
+    let (command, background) = cmdline::background(command);
+    if command.is_empty() {
         kprintln!("run: no path");
         return;
     }
-    let whole = start_pipeline(command, |path, started| match started {
+    let mut waited = Vec::new();
+    let pids = if background {
+        &mut programs.started
+    } else {
+        &mut waited
+    };
+    // First, so that no program runs that the shell cannot wait for or report.
+    if pids.try_reserve(command.split('|').count()).is_err() {
+        kprintln!("run: {}", SpawnError::NoMemory);
+        return;
+    }
+    let job = crate::process::new_job();
+    let whole = start_pipeline(job, command, |path, started| match started {
         Ok(pid) => {
             kprintln!("started pid {pid}");
-            // Without memory to remember it, its entry just stays.
-            if running.try_reserve(1).is_ok() {
-                running.push(pid);
-            }
+            pids.push(pid);
         }
         Err(e) => kprintln!("run: {path}: {e}"),
     });
     if !whole {
         kprintln!("run: a program is missing before or after |");
     }
+    wait_for(&mut waited, job, &mut programs.ahead);
 }
 
-fn execute(command: &str, fdt: &Fdt, started: &mut Vec<Pid>) {
+/// Waits until these programs of `job` have ended, and reports each. Their descendants may go on.
+/// Ctrl-C and Ctrl-\ go to the whole job; other keys are kept.
+fn wait_for(waited: &mut Vec<Pid>, job: Job, ahead: &mut Ahead) {
+    loop {
+        report_finished(waited);
+        if waited.is_empty() {
+            return;
+        }
+        while let Some(key) = crate::console::read_byte() {
+            if let Some(signal) = ahead.typed(key) {
+                let shown = if key == cmdline::CTRL_C { 'C' } else { '\\' };
+                kprintln!("^{shown}");
+                crate::process::signal_job(job, signal);
+            }
+        }
+        pause();
+    }
+}
+
+/// `kill PID [SIGNAL]`, for any process: nothing else reaches those of `&` and those whose parent
+/// has ended.
+fn kill(args: &str) {
+    match cmdline::kill(args) {
+        Ok((pid, signal)) if crate::process::send(pid, signal) => {}
+        Ok((pid, _)) => kprintln!("kill: no process {pid}"),
+        Err(e) => kprintln!("kill: {e}"),
+    }
+}
+
+fn execute(command: &str, fdt: &Fdt, programs: &mut Programs) {
     match command.trim() {
         "" => {}
         "help" => kprintln!(
-            "commands: uptime, cpus, threads, ps, timeline, mem, devices, bind PATH, unbind PATH, ls [PATH], cat PATH, run PATH [ARGS...] [| PATH [ARGS...]]..., dt, date, selftest, poweroff, reboot"
+            "commands: uptime, cpus, threads, ps, timeline, mem, devices, bind PATH, unbind PATH, ls [PATH], cat PATH, run PATH [ARGS...] [| PATH [ARGS...]]... [&], kill PID [SIGNAL], dt, date, selftest, poweroff, reboot"
         ),
         "ls" => ls("/"),
         "cpus" => {
@@ -285,6 +349,7 @@ fn execute(command: &str, fdt: &Fdt, started: &mut Vec<Pid>) {
         "selftest" => {
             crate::selftest::run(fdt, None, true);
         }
+        "kill" => kill(""),
         "poweroff" => crate::power::shutdown(crate::power::Action::Off),
         "reboot" => crate::power::shutdown(crate::power::Action::Reset),
         other => match other.split_once(' ') {
@@ -292,7 +357,8 @@ fn execute(command: &str, fdt: &Fdt, started: &mut Vec<Pid>) {
             Some(("bind", path)) => report(crate::devices::bind(path.trim())),
             Some(("ls", path)) => ls(path.trim()),
             Some(("cat", path)) => cat(path.trim()),
-            Some(("run", words)) => run_programs(words, started),
+            Some(("run", words)) => run_programs(words, programs),
+            Some(("kill", args)) => kill(args),
             _ => kprintln!("unknown command: {other}"),
         },
     }

@@ -985,12 +985,7 @@ extern "C" fn writes_forever(fd: u64) -> ! {
 fn finish(how: &[u8], next: &[u8]) -> i64 {
     match how {
         b"exit" => return ENDED_BY_EXIT,
-        b"fault" => {
-            if let Ok(page) = Mapping::new(1) {
-                sys::unmap(page.address(), page.bytes());
-                page.get(0);
-            }
-        }
+        b"fault" => thread::fault(),
         b"exec" => {
             sys::exec("/bin/piper", next);
         }

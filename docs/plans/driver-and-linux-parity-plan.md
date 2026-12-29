@@ -129,9 +129,10 @@ mapping is not inherited.
 
 Design, approved on 2026-12-27: [`threads-pipes-signals.md`](../design/threads-pipes-signals.md).
 
-Status: P3.0 done (programs are loaded piece by piece), P3.1 (address spaces shared by CPUs, `map`,
+Status: all steps are implemented. P3.0 (programs are loaded piece by piece), P3.1 (address spaces shared by CPUs, `map`,
 `unmap`), P3.2 (threads: `thread_create`, `thread_exit`, `gettid`) and P3.3 (futexes: `futex_wait`,
-`futex_wake`; mutex, condition variable and `join` in `ulib`). Next: P3.4, pipes.
+`futex_wake`; mutex, condition variable and `join` in `ulib`), P3.4 (pipes) and P3.5 (signals). What is
+left before the pull request is in [`progress.md`](progress.md).
 
 Order: threads in one process, futex wait and wake, pipes (they need
 P1's descriptors), then signals limited to kill, terminate, interrupt and child-exit. Detailed when
@@ -183,3 +184,7 @@ driver compatibility.
 The bisect of 2026-12-27 found the context switch about 24% slower than before reliability task F1 (25.3 to
 31.5 µs) with F1, F2 and F3 the visible steps. Nothing in D1 touches that path. Fixing it is a
 separate task.
+
+Measured again on 2026-12-29, after the audit's F3 made switches faster and with processes that can have several
+threads: 15% slower than before F1 on real cores (268 to 308 ns), 33% under TCG (16.7 to 22.2 µs). Left as it is; see
+[progress](progress.md).

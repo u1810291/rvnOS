@@ -79,6 +79,8 @@ pub enum ReadError {
     NoDevice,
     /// The buffer for the events could not be allocated. Nothing was taken from the queue.
     NoMemory,
+    /// Nothing is queued, and the caller must leave its process or has a signal to handle.
+    Interrupted,
 }
 
 pub fn is_present() -> bool {
@@ -87,8 +89,9 @@ pub fn is_present() -> bool {
 
 /// Moves up to `max` queued events into `out`. With none queued, sleeps until one arrives
 /// (or a wake-up such as a kill, or another reader taking the place) and returns what is there
-/// then, possibly nothing. What is queued is delivered even when no device is left; only then
-/// is it [`ReadError::NoDevice`]. `max` 0 asks whether there is a device.
+/// then, possibly nothing; that is [`ReadError::Interrupted`] if the caller is to leave or handle a
+/// signal. What is queued is delivered even when no device is left; only then is it
+/// [`ReadError::NoDevice`]. `max` 0 asks whether there is a device.
 pub fn read(out: &mut Vec<Stamped>, max: usize) -> Result<usize, ReadError> {
     if max == 0 {
         return is_present().then_some(0).ok_or(ReadError::NoDevice);
@@ -101,6 +104,8 @@ pub fn read(out: &mut Vec<Stamped>, max: usize) -> Result<usize, ReadError> {
         // either before both or after both.
         match CLASS.with(|c| c.poll(out, max, me, attempt == 0)) {
             Poll::NoDevice => return Err(ReadError::NoDevice),
+            // It is not registered as the reader any more.
+            Poll::Ready(0) if crate::process::interrupted() => return Err(ReadError::Interrupted),
             Poll::Ready(n) => {
                 for s in &out[out.len() - n..] {
                     if s.event.is_key_press() {

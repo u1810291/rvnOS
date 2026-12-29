@@ -291,7 +291,7 @@ passes; numbers are recorded, never estimated.
   - **User mappings (`mm`):** EL0-accessible, ASID-tagged, never executable at EL1 (PXN).
     W^X still holds, and device memory is never mapped to EL0.
   - **EL0 entry and exceptions:**
-    - `enter_user` clears every register before `ERET`;
+    - every register is cleared or set for the program before `ERET`;
     - the trap frame carries `SP_EL0`;
     - `SVC` goes to syscalls, any other EL0 exception kills only that process, and IRQs from
       EL0 preempt as usual;

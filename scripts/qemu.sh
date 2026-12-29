@@ -13,7 +13,9 @@
 # --hvf runs the guest on the host's own cores through macOS Hypervisor.framework (EL1 only,
 # real caches; MMIO accesses become VM exits). Default is TCG emulation.
 # --el2 enables EL2 so the kernel is entered at EL2 (exercises the EL2->EL1 drop that the
-# Pixel may need). Exit: QEMU's status (0 after PSCI SYSTEM_OFF); 142 on timeout.
+# Pixel may need).
+# In a terminal Ctrl-C and Ctrl-\ go to the kernel's shell; Ctrl-A x quits QEMU (not with --timeout,
+# which gives QEMU no input). Exit: QEMU's status (0 after PSCI SYSTEM_OFF); 142 on timeout.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 EL2=""; ACCEL=(); CPU=cortex-a76; SMP=1; MEM=128M; APPEND=""; TIMEOUT=0; IMAGE=target/kernel/release/Image; EXTRA=()

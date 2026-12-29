@@ -96,7 +96,7 @@ pub(super) fn rows(r: &mut Results, cpu: usize) {
 }
 
 /// As [`nothing_left`], and no pipe.
-fn no_pipe_left(before: usize) -> Result<(), String> {
+pub(super) fn no_pipe_left(before: usize) -> Result<(), String> {
     nothing_left(before)?;
     match crate::pipe::pipes() {
         0 => Ok(()),
@@ -127,7 +127,7 @@ fn run_within(cpu: usize, args: &[&[u8]], limit_ms: u64) -> Result<(), String> {
 /// How each program of `command` ended, `None` for one that did not start, and what it wrote.
 fn pipeline(command: &str) -> Result<Vec<Option<(Status, u64)>>, String> {
     let mut started = Vec::new();
-    if !crate::shell::start_pipeline(command, |_, pid| started.push(pid.ok())) {
+    if !crate::shell::start_pipeline(0, command, |_, pid| started.push(pid.ok())) {
         return Err(String::from("refused"));
     }
     // All are reaped, whatever happens to the first.
@@ -238,12 +238,12 @@ fn start_ready(cpu: usize, args: &[&[u8]], filled: u64) -> Result<Pid, String> {
 }
 
 /// The processes that are not in `known`.
-fn others(known: &[Pid]) -> Vec<Pid> {
+pub(super) fn others(known: &[Pid]) -> Vec<Pid> {
     let all = process::list().into_iter().map(|(pid, ..)| pid);
     all.filter(|pid| !known.contains(pid)).collect()
 }
 
-fn known() -> Vec<Pid> {
+pub(super) fn known() -> Vec<Pid> {
     others(&[])
 }
 
@@ -379,6 +379,23 @@ fn refused_new() -> Result<u64, String> {
         if !refused || crate::pipe::pipes() != 0 {
             return Err(format!("a pipe of {frames} frames"));
         }
+    }
+    // The last part of the heap is not for pipes, or a program could take it all with them.
+    let mut held: Vec<Vec<u8>> = Vec::with_capacity(1024);
+    while !crate::memory::heap_is_low() {
+        let mut piece = Vec::new();
+        if held.len() == held.capacity() || piece.try_reserve_exact(8 << 10).is_err() {
+            return Err(String::from("the heap does not get low"));
+        }
+        held.push(piece);
+    }
+    let refused = crate::pipe::new().is_none();
+    let errno = crate::files::pipe(0);
+    drop(held);
+    if !refused || errno != sys::ENOMEM {
+        return Err(format!(
+            "below the heap's reserve: refused {refused}, {errno}"
+        ));
     }
     let after = resources()?;
     if before != after {

@@ -71,8 +71,8 @@ As implemented (`crates/proctable`, `kernel/src/process.rs`):
   keeping other programs from starting others: per-user limits are plan step P4.
 - An entry nobody can ask for is first marked dead (invisible to every lookup) and then taken out
   one at a time, so ending a process allocates nothing.
-- The shell reaps the programs it started, before each prompt and at the next `run`, and says once
-  how each ended. Kernel tests and benchmarks reap what they spawn.
+- The shell waits for the programs it started, or with `&` reaps them before each prompt and at the
+  next `run`, and says once how each ended. Kernel tests and benchmarks reap what they spawn.
 - `spawn` is also refused (`ENOMEM`) while less than an eighth of the kernel heap is free, as some
   of what a start allocates cannot be refused (see "Kernel heap" below).
 - The scheduler's table holds only threads that exist, sorted by id (ids are never reused). It used
@@ -168,10 +168,11 @@ As implemented (`crates/kcore/src/mm.rs`, `kernel/src/process.rs`):
   (`crates/mm/src/fault.rs`). TBI is off for TTBR0, so `FAR_EL1` needs no masking.
 - The sole-holder test is `TryArc::get_mut`. No second holder can appear while the writer runs:
   only `fork` of the same address space clones from its list.
-- A store can cross into a second shared page. QEMU TCG and an Apple core under HVF report in
-  `FAR_EL1` an address in the page that faulted. That the architecture requires it is not
-  verified, so a fault on a page already writable also resolves the next page if that one needs
-  it; no test reaches this.
+- A store can cross into a second shared page. `FAR_EL1` then holds an address in the page that
+  faulted: Arm's description of the register (release 2026-03, in a note) says it is the lowest
+  address that gave rise to the reported fault, and QEMU TCG and an Apple core under HVF do so. As
+  a precaution a fault on a page already writable also resolves the next page if that one needs it;
+  no test reaches this.
 - Another CPU running on the same address space could go on reading the old frame if the TLB
   invalidation between the invalid and the new entry of a copy were missing. The self-test row
   `aspace-cow-threads` fails without it.
@@ -202,7 +203,8 @@ The path of `spawn` follows `open`'s rules and errnos (the path need not end in 
 NUL; `args` is not looked at when `args_len` is 0). Its own errnos: `ENOEXEC` (not a loadable
 program or a bad segment), `E2BIG` (too many or too long arguments), `EINVAL`
 (an argument block that does not end with a NUL), `EAGAIN` (no ASID, no thread or no table
-entry), `ENOMEM`. The shell's `run PATH [ARGS...]` does the same as the call.
+entry), `ENOMEM`, and `EINTR`, never seen, if the caller is ending. The shell's
+`run PATH [ARGS...]` does the same as the call, and waits for the program.
 
 `wait`: `pid` is -1 (any child) or a child's pid; `flags` is 0 or 1; `status` is the address of a
 u32 (any alignment) or 0. `EINVAL` (other pid or flags), `ECHILD` (no such child, which includes

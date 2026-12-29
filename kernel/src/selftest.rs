@@ -1,6 +1,7 @@
 //! Boot self-tests (`selftest` on the command line). Output lines `TEST <name>: PASS|FAIL`.
 
 mod aspace;
+mod lock;
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -116,6 +117,7 @@ pub fn run(fdt: &Fdt, info: Option<&BootInfo>, slow: bool) -> bool {
     try_arc_test(&mut r);
     smp_tests(&mut r);
     sched_tests(&mut r, slow);
+    lock::tests(&mut r);
     kstack_tests(&mut r);
     idle_wakeup_test(&mut r);
     watchdog_tests(&mut r);
@@ -517,13 +519,16 @@ fn irq_release_test(r: &mut Results) {
         finished: AtomicU32::new(0),
     });
     SLOW.with(|s| *s = Some(handler.clone()));
-    let spawned = sched::spawn(other, PRIO_NORMAL, "slow-irq", slow_irq_thread, 0).is_some();
-    let started = spawned && wait_until(1000, || handler.started.load(Ordering::Acquire) == 1);
+    let thread = sched::spawn(other, PRIO_NORMAL, "slow-irq", slow_irq_thread, 0);
+    let started =
+        thread.is_some() && wait_until(1000, || handler.started.load(Ordering::Acquire) == 1);
     let running = handler.finished.load(Ordering::Acquire) == 0;
     let released = crate::interrupts::release(SLOW_SGI);
     let finished = handler.finished.load(Ordering::Acquire) == 1;
     drop(SLOW.with(|s| s.take()));
     let left = alloc::sync::Arc::strong_count(&handler);
+    // The next test counts heap bytes: this thread must have given its own back.
+    let _ = wait_until(3000, || thread.is_none_or(|t| gone(&[t]))) && stacks_released();
     r.check(
         "irq-release",
         started && running && released.is_ok() && finished && left == 1,
@@ -1852,6 +1857,8 @@ fn input_reads() -> bool {
 const READ_PENDING: usize = usize::MAX;
 const READ_NO_DEVICE: usize = usize::MAX - 1;
 const READ_NO_MEMORY: usize = usize::MAX - 2;
+/// Never for a thread of the kernel.
+const READ_INTERRUPTED: usize = usize::MAX - 3;
 /// What the readers' reads returned: an event count or one of the above.
 static READS: [AtomicUsize; 2] = [const { AtomicUsize::new(READ_PENDING) }; 2];
 
@@ -1863,6 +1870,7 @@ fn read_input_once() -> usize {
         Ok(n) => n,
         Err(ReadError::NoDevice) => READ_NO_DEVICE,
         Err(ReadError::NoMemory) => READ_NO_MEMORY,
+        Err(ReadError::Interrupted) => READ_INTERRUPTED,
     }
 }
 

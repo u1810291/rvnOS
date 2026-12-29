@@ -2,6 +2,12 @@ use super::*;
 
 type T = Table<u32, i32, usize, ()>;
 
+impl BySignal for i32 {
+    fn by_signal(signal: Signal) -> Self {
+        -i32::from(signal.number())
+    }
+}
+
 fn drain(t: &mut T) -> Vec<u32> {
     core::iter::from_fn(|| t.collect()).collect()
 }
@@ -289,9 +295,12 @@ fn random_sequences_match_a_naive_model() {
                     .iter()
                     .find(|e| e.0 == a && e.2.is_none())
                     .map(|e| e.0);
+                let ending = m.live.iter().any(|e| Some(e.0) == parent && e.3.is_some());
                 let got = t.insert(parent, 0, ()).map(|(pid, _)| pid);
                 let limit = MAX_ENTRIES - parent.map_or(0, |_| KERNEL_ENTRIES);
-                if m.live.len() >= limit {
+                if ending {
+                    assert_eq!(got, Err((InsertError::ParentEnding, 0, ())), "step {step}");
+                } else if m.live.len() >= limit {
                     assert_eq!(got, Err((InsertError::Full, 0, ())), "step {step}");
                 } else {
                     m.last += 1;
@@ -357,4 +366,17 @@ fn random_sequences_match_a_naive_model() {
             assert_eq!(ending, e.3, "step {step}");
         }
     }
+}
+
+/// One thread waits for any child while another makes one, whose thread is then refused.
+#[test]
+fn a_child_that_never_started_does_not_leave_a_thread_waiting() {
+    let mut t = T::new();
+    let p = add(&mut t, None);
+    let (child, _) = t.insert(Some(p), 7, ()).unwrap();
+    assert_eq!(wait(&mut t, p, None, true), Wait::Running);
+    assert_eq!(t.next_wake(), None);
+    assert_eq!(t.remove(child), Some(7));
+    assert_eq!(t.next_wake(), Some(p as usize));
+    assert_eq!(wait(&mut t, p, None, true), Wait::NoChild);
 }

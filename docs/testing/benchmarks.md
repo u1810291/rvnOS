@@ -97,7 +97,7 @@ unverified and not implemented:
 builds both git revisions (committed code only) in a temporary worktree, boots them alternately on the
 same machine as above, and writes `target/bench-versions/report.md`.
 
-Four scenarios run on this kernel only and are shown only here, because Linux would do different work:
+Seven scenarios run on this kernel only and are shown only here, because Linux would do different work:
 
 | Scenario | What it measures |
 |---|---|
@@ -105,6 +105,9 @@ Four scenarios run on this kernel only and are shown only here, because Linux wo
 | `display_small` | filling and showing 8x8 pixels: the cost of a flush |
 | `display_full` | filling and showing the whole screen (1280x800 in QEMU): mostly pixels |
 | `yield_crowded` | `yield_switch` beside 200 sleeping threads: what a switch costs because other threads exist |
+| `signal_self` | a process signals itself: `kill`, an empty handler and its return, 20,000 times |
+| `signal_running` | from before `kill` to the handler of a child that computes on another CPU, 2,000 times; ends with one reading of the clock, a system call. Needs two CPUs, so `bench-versions.sh`, which boots one, says it is skipped |
+| `signal_asleep` | the same for a child that sleeps in `futex_wait` |
 
 The last column: "clear" means that no samples overlap, "likely" that the middle halves do not, "within
 noise" that they do. With many rows, a "likely" can appear by chance. Before believing a small change,
@@ -222,6 +225,34 @@ each disk grows by 192 KiB; 1 MiB would have cost 960 KiB for less further gain.
 Linux took 481 to 536 us for `blk_read_1m` in the 3 boots above, against 509 to 584 us here now: about equal. They were
 not run in turn with the final version. The 4 KiB write is about 4% slower; the cause is not known. Nothing was measured on a
 phone.
+
+### P3.5 (signals), 2026-12-29
+
+Every return to EL0 now asks one question more. Before is `4b6e987`, the last commit without signals. Built and booted as
+`bench-versions.sh` does, in turn, 6 boots each, HVF, one CPU. Medians, and the range of the boots:
+
+| Scenario | Unit | Before | After |
+|---|---|---:|---:|
+| null system call | ns | 92.4 (92.3-92.9) | 91.9 (91.5-92.8) |
+| yield between two processes | ns | 474.7 (473.8-478.1) | 469.1 (466.1-471.0) |
+| yield between two threads of a process | ns | 404.7 (403.9-407.2) | 414.7 (413.6-416.4) |
+| yield beside 200 sleeping threads | ns | 532.7 (531.3-534.5) | 549.0 (546.8-550.3) |
+| start a trivial process and wait for it | us | 100.0 (98.7-100.8) | 103.0 (101.1-104.2) |
+
+The system call did not get slower. A yield between two processes takes 1% less, one between two threads 2.5% more, and one
+beside 200 sleeping threads 3% more; these ranges do not overlap. The cause was not looked for: a different layout of the code can do
+as much. The start of a process takes 3% more, with ranges that just do not overlap.
+
+The new scenarios, 6 boots, HVF, with four CPUs but for the first (four CPUs: 966.6 ns):
+
+| Scenario | Median | Range |
+|---|---:|---:|
+| `signal_self` | 961.2 ns | 959.7-963.7 |
+| `signal_running` | 14.0 us | 13.9-14.7 |
+| `signal_asleep` | 21.6 us | 21.4-22.1 |
+
+Most of the last two is probably the interrupt from one virtual CPU to another, which goes through the host; that was not measured
+apart. They say nothing about a phone.
 
 ## Sleep sweep (TMR-001)
 

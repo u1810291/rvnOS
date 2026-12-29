@@ -7,7 +7,7 @@ use crate::sync::BootCell;
 
 /// Registers saved on exception entry. Layout shared with `vectors.s`.
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct TrapFrame {
     pub x: [u64; 31],
     pub elr: u64,
@@ -113,7 +113,8 @@ pub enum UserFault {
 /// Any other synchronous exception from EL0, except the copy-on-write faults that are resolved
 /// here. Must not return to the faulting code.
 pub type UserFaultHandler = fn(&mut TrapFrame, UserFault) -> !;
-/// Runs just before every return to EL0 (e.g. to act on a pending kill).
+/// Runs just before every return to EL0, with IRQs masked, and may change where that goes (e.g. to
+/// act on a pending kill or signal). Must return with them masked.
 pub type UserReturnHook = fn(&mut TrapFrame);
 
 static SYNC_HANDLER: BootCell<SyncHandler> = BootCell::new();

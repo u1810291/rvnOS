@@ -15,6 +15,7 @@ const BENCH_YIELD: u64 = 14;
 const BENCH_SLEEP: u64 = 15;
 const BENCH_YIELD_THREAD: u64 = 25;
 const BENCH_YIELD_CROWDED: u64 = 26;
+const BENCH_SIGNAL: u64 = 27;
 const BENCH_NOOP: u64 = 18;
 const BENCH_SURVIVOR: u64 = 19;
 /// `FAULT_UNMAPPED` of user/init: loads from an unmapped address, so the kernel kills it.
@@ -233,6 +234,27 @@ fn display_scenarios() -> bool {
     ok
 }
 
+/// Signals: a process to itself, and to a child on another CPU if there is one.
+fn signal_scenario() -> bool {
+    let more = crate::smp::cpus().len() > 1;
+    if !more {
+        kprintln!("bench: one CPU, signals to a child on another skipped");
+    }
+    process::FORK_CPU.store(usize::from(more), Ordering::Relaxed);
+    benchcore::warm_up();
+    let ended = process::spawn(
+        "bench-signal",
+        process::INIT_ELF,
+        0,
+        BENCH_SIGNAL,
+        u64::from(more),
+    )
+    .ok()
+    .and_then(|p| process::wait_reap(p, LIMIT_MS));
+    process::FORK_CPU.store(usize::MAX, Ordering::Relaxed);
+    ended == Some(Status::Exited(0))
+}
+
 pub fn run() {
     kprintln!("bench: start");
     // The scenarios run on CPU 0 so that the two yielding processes share one CPU, as the
@@ -261,6 +283,7 @@ pub fn run() {
     // Last, so that they cannot disturb the scenarios compared with Linux.
     let devices = rebind_scenario() & display_scenarios();
     let crowded = crowded_scenario();
+    let signals = signal_scenario();
 
     let ok = solo == Some(Status::Exited(0))
         && yielded == (Some(Status::Exited(0)), Some(Status::Exited(0)))
@@ -268,7 +291,8 @@ pub fn run() {
         && processes
         && blocks
         && devices
-        && crowded;
+        && crowded
+        && signals;
     kprintln!("bench: {}", if ok { "done" } else { "FAILED" });
 }
 

@@ -109,6 +109,10 @@ P3.1 adds the `fstest` rows `map-basic`, `map-errors`, `map-partial`, `map-fork`
 `aspace-cow-threads`, `aspace-map-threads` and `aspace-unmap-reuse` (`kernel/src/selftest/aspace.rs`): kernel
 threads on several CPUs run on one address space. The list of mapped ranges has host tests in
 `crates/mm/src/window.rs`, one against a model.
+The programs have no `unsafe` access to a mapping. The kernel reads and writes it for them, through a pipe
+(`ulib::mem::Mover`); accesses from EL0 are those of a thread whose stack is the mapping, also on both sides of a
+`fork`. With `threads=1` the rows leave these out. A process that must die by a fault unmaps the stack under its own
+thread, or overflows the first thread's (`ulib::thread::fault`).
 
 P3.2 adds the `fstest` rows `thread-basic`, `thread-memory`, `thread-tid`, `thread-causes`, `thread-wait`,
 `thread-limits`, `thread-errors`, `thread-fork`, `thread-exit-first`, `thread-exit-last`, `thread-end-exit`,
@@ -153,11 +157,138 @@ Twelve deliberate mistakes were put into the pipes one at a time (2026-12-29, fo
 one CPU a close never came before the other side's call, so `pipe-close` needs two for its full sweep; and a program gets
 `ENOMEM` from `pipe` only through missing frames, as the refused heap allocations are tested from a kernel thread.
 
+P3.5, step 1, adds the `fstest` rows `signal-basic` (every call, refusal and default, and how soon a program that never
+enters the kernel is interrupted), `signal-registers` (all registers kept over signals whose handler overwrites them, while
+the program runs and while it sleeps in a call) and `signal-frame` (2000 children that return from a handler with a wrong
+frame or stack pointer) (`kernel/src/fstest/signal.rs`, `user/progs/src/bin/signaler.rs`). Each of the first two runs with the
+child on another CPU and on the same one. All run with `threads=1` too. The frame and the flags a program may set have host
+tests in `crates/signal`. Who takes a signal has host tests in `crates/proctable`, among them random interleavings
+(`signal_tests.rs`) that compare the table with a plain model. The system call sweep of the self-test calls the first three
+with bad arguments. In these rows a process has one thread; which of several takes a signal is for step 4.
+
+Step 2 adds three rows, each with the children on another CPU and on the same one, and with `threads=1`:
+
+- `signal-sleep`: 400 signals for each of `wait`, `sleep_ms`, `futex_wait` (with and without a time limit), a pipe's `read`
+  and `write`, and a write of 64 KiB under way, sent from 100 µs before the call to 100 µs into it. The handler runs once
+  and the call gives `EINTR` or its result; the long write gives whole pieces and loses no byte. A call of over 2 s fails.
+  Data that is there and a futex waiter that was chosen come before `EINTR`; ignored and blocked signals end no call; of two
+  threads that sleep one goes on. `read_input` with an input device.
+- `signal-child`: a handler for signal 17 finds 32 children that end at once or one by one, each once, and always a status.
+  Not handled, the signal ends no `wait`; a finished child comes before `EINTR`.
+- `signal-family`: the table "Fork, exec, spawn, threads" of the design, and `kill` on a parent, a sibling and an orphan.
+
+The random interleavings on the host have calls that sleep, claims, and threads that leave with one. With `threads=1` the parts
+with two threads are left out. On one CPU a signal hardly ever comes between a call's look and its sleep.
+
+Three deliberate mistakes, one at a time (2026-12-29, four CPUs, HVF, one run each):
+
+| Mistake | Caught by |
+|---|---|
+| `signal_return` does not restore x30 | `signal-registers` |
+| q0 to q31 are not saved in the frame | `signal-registers` |
+| No new look at the waiting signals after a mask change | host tests, `signal-basic` |
+
+Five more for step 2, in the same way:
+
+| Mistake | Caught by |
+|---|---|
+| `EINTR` without claiming the signal | host tests; `signal-sleep` in 1 of 5 boots, while its two-thread part was still being changed |
+| A thread leaves with its claimed signal | host tests only (since step 4 also `signal-threads`) |
+| `wait` prefers `EINTR` to a finished child | host tests, `signal-child` |
+| The signal for a child is sent before its status is there | `signal-child` |
+| A thread that has claimed a signal is chosen for the next of the same | host tests only (since step 4 also `signal-threads`) |
+
+Six boots of the benchmarks before and after, alternating (one CPU, HVF): `getpid` 56.6 and 56.1 ns, a yield between two
+processes 321.7 and 318.7 ns; no difference beyond the noise.
+
+Step 3 adds the row `signal-job`: 100 jobs, twice, each with two programs of which one is always in a `fork`, in several
+descendants with and without a parent, and one always in a `spawn`. One signal 9 at a moment that changes leaves none of them
+and loses nothing; a program of another job goes on; job 0, which is none, reaches nobody. The host tests of `crates/proctable`
+signal jobs and refuse children in the random interleavings too. The keys kept and thrown away, the line, `&` and the arguments
+of `kill` have host tests in `crates/cmdline`. The job `shell_signals` of `scripts/test-qemu.sh` types all this on the console:
+Ctrl-C to two programs joined by a pipe, one asleep and one waiting for its data, to a family with an orphan, to a program that
+handles it, which Ctrl-\ then ends, and at the prompt; `&`, `kill` and its refusals; keys typed ahead. `ps` shows nothing left
+in the end.
+
+| Mistake (2026-12-29, one at a time, one run each) | Caught by |
+|---|---|
+| A process that is ending may get a child | host tests, `signal-job` |
+| An orphan loses its job | host tests, `signal-job`, `shell_signals` |
+| `run` returns when the first program has ended | `shell_signals` |
+| Ctrl-C does not throw away what was typed before it | host tests, `shell_signals` |
+
+Step 4 adds five rows with a program of their own (`user/progs/src/bin/stormer.rs`), each with the children on another CPU and
+on the same one. They take 8.5 s of the 94 s of `fstest` (four CPUs, HVF).
+
+- `signal-threads` (not with `threads=1`):
+  - 10,000 bursts of up to three signals to a process with nine threads, which block and unblock at random, end, make new
+    ones, and sleep for ever in `futex_wait`, `sleep_ms` or a pipe's `read`. Nothing but a signal ends such a sleep, so one
+    that is lost is never found by chance: the program says so after 3 s. Every handler reports a number to the sender, which
+    sends the next burst when all are in. No handler runs in a thread that blocks its signal.
+  - The thread that was chosen ends as the signal comes; the other one must be woken. A signal to a thread that has not begun:
+    the handler comes before the thread's first instruction (one CPU), or at once and not at the next tick.
+  - The same signal again while a thread has claimed the first and has not handled it: another thread that sleeps takes it. The
+    first handler does not return until then, so a signal left with the first thread shows.
+  - `exec` in one thread drives out one that has claimed a signal. That thread sleeps with no room for a frame on its stack.
+    So if it takes the signal the process ends, and if not, the signal must be there when the new program unblocks it.
+
+  The last two moments last well under a microsecond. The sender moves to and fro around them, and two processes keep the
+  process table locked nearly all the time, which makes them longer. That takes four CPUs; with fewer they are hardly ever hit.
+- `signal-nested`: three handlers inside each other in all six orders, a handler that unblocks its own signal and is interrupted
+  by it to a depth of 40, and 300 handlers interrupted by another process. In each, all registers are checked, and the mask
+  after every return is the one before.
+- `signal-stack`: a frame that just fits, is moved down to a multiple of 16, crosses into pages nothing was written to, or lies
+  on two pages shared after a `fork`, whose other copy does not change; one that is partly or wholly outside the mapping or over
+  code ends the process. (`map` gives memory at once, so only the shared pages are filled in on the way.)
+- `signal-end`: 40 signals each, from before the end to after it, to a child that exits, ends by `thread_exit`, a fault, `exec`
+  or signal 9, with the signal at its default, ignored, handled or blocked, with and without two more threads. The status is
+  one of those possible, and the parent's handler for signal 17 finds each child once.
+- `signal-leak`: 300 short processes with pipe streams, threads, handlers and `exec`, about half ended by a signal in the
+  middle, and all of the above in short, twice: nothing is lost.
+
+Deliberate mistakes (2026-12-29, one at a time, four CPUs, HVF, only the signal rows; five boots for the last five, one for
+the others):
+
+| Mistake | Host tests | On the kernel |
+|---|---|---|
+| `signal_return` does not restore the condition flags | no | `signal-registers`, `signal-nested`, `signal-leak` |
+| It takes the whole of SPSR from the frame | yes | the kernel stops in `signal-frame` |
+| It does not restore the mask | no | all rows but `signal-job`; several hang until their time limit |
+| The frame is not aligned to 16 bytes | yes | `signal-stack`, `signal-leak` |
+| `exec` keeps the handlers | yes | `signal-family`, `signal-threads`, `signal-end`, `signal-leak` |
+| A thread leaves with its claimed signal | yes | `signal-threads` in 5 of 5 boots |
+| A thread that has claimed a signal is chosen for the next of the same | yes | `signal-threads` in 4 of 5 |
+| `EINTR` without claiming the signal | yes | `signal-sleep`, `signal-threads`, `signal-leak` in 5 of 5 |
+| No new look when a thread leaves | yes | `signal-threads`, `signal-leak` in 5 of 5 |
+| A new thread enters EL0 without the check for signals | no | `signal-threads`, `signal-leak` in 5 of 5 |
+
+A signal that a thread has taken for its handler, whose first instruction it has not reached when `exec` drives it out, is gone
+with the old program. No test looks at that. The measurements are in [`benchmarks.md`](benchmarks.md).
+
+An independent review of P3 (2026-12-29, reading only) found four mistakes that no test had shown. Each has one now, which fails
+when the mistake is put back:
+
+| Mistake | Caught by |
+|---|---|
+| A new page table is linked before its zeroes are ordered for other CPUs | 15 host tests of `crates/mm`: their memory refuses such a link |
+| A page is mapped before its contents are ordered (copy-on-write) | host test `the_contents_of_a_page_are_ordered_before_its_entry` |
+| `pipe` ignores the reserve of the kernel heap | `pipe-memory`, `pipe-leak` |
+| A child that never started leaves its parent's waiting threads asleep | host tests of `crates/proctable` |
+
+The host tests show that the barrier is asked for, in the right place. That the CPU then does it right is not tested: no run on
+QEMU or the Mac ever showed the first two mistakes. The row `el0-counters` checks on every CPU that a program which reads
+CNTVCT_EL0 or CNTPCT_EL0 is ended.
+
+The self-test row `sleep-lock-memory` (`kernel/src/selftest/lock.rs`) refuses a thread its place in the queue of a
+`SleepLock`, alone and behind a full queue: it does not get the lock while that is held, then gets it once although nobody
+wakes it, and so do the others. Two deliberate mistakes, one at a time (2026-12-29, four CPUs, HVF, one run each), both
+fail the row: the refused thread sleeps without a limit, or gives up.
+
 `scripts/test-qemu.sh` adds
 `files and programs from disk` on three transports, with one CPU, with `threads=1` and, on Apple
 Silicon, under HVF; `init` from
 `/sbin/init`; the embedded `init` on a disk without it; a `root=` disk that is not ext2; and
-`ls`/`cat` typed into the shell. Without `mke2fs` the cases that need the image print `SKIP`. See
+`ls`/`cat`, and `run`, Ctrl-C and `kill`, typed into the shell. Without `mke2fs` the cases that need the image print `SKIP`. See
 [`filesystem.md`](../design/filesystem.md) and
 [`processes-from-disk.md`](../design/processes-from-disk.md).
 

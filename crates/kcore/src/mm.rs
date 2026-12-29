@@ -232,6 +232,15 @@ impl<A: FnMut() -> Option<u64>> TableMemory for PhysTables<A> {
         // SAFETY: as in `read`; nothing else holds references into table frames.
         unsafe { ptr::write_volatile((phys_to_virt(table) as *mut u64).add(index), value) }
     }
+
+    fn publish(&mut self) {
+        // Without a barrier others may see stores to different places in any order. A table walk
+        // counts as an observer of its own (Arm ARM DDI 0487C.a, page D4-2218, "Ordering and completion
+        // of TLB maintenance instructions").
+        // Linux does the same before it links a table (`pmd_install`, v6.12 mm/memory.c).
+        // SAFETY: barrier only.
+        unsafe { asm!("dmb ishst", options(nostack, preserves_flags)) };
+    }
 }
 
 /// Maps physical range `r` at its linear-map address (`phys_to_virt`).
@@ -1001,7 +1010,7 @@ impl AddressSpace {
             // before it lie below the page already there.
             let added = f.pages.len() - old;
             f.pages[at..].rotate_right(added);
-            // New entries only: no TLB maintenance, as invalid entries are not cached (Arm ARM,
+            // New entries only: no TLB maintenance, as invalid entries are not cached (Arm ARM, the
             // "TLB maintenance"). The barrier, before the lock is free, makes them visible to
             // the walkers of the CPUs that will find these pages in the list.
             // SAFETY: barrier only.
@@ -1262,13 +1271,13 @@ impl AddressSpace {
     ///
     /// After `Yes` the entry of `va`'s page is writable and this CPU's TLB holds nothing older.
     ///
-    /// An access that crosses into the next page needs both. QEMU TCG and an Apple core under
-    /// HVF report in `FAR_EL1` an address in the page that faulted (the access's first byte
-    /// there), but that this is required is not verified from the Arm ARM: should a CPU name
-    /// the first page
-    /// while the second refused, the same fault comes again with the first page already
-    /// writable, and then the next page is resolved too (needless, and harmless, after a stale
-    /// TLB entry). So the instruction completes after at most two faults here: the first leaves
+    /// An access that crosses into the next page needs both. `FAR_EL1` holds the lowest address
+    /// that gave rise to the reported fault, so one in the page that faulted; which of two
+    /// faulting pages is reported first is left open (Arm's register description of `FAR_EL1`,
+    /// release 2026-03; it says so in a note). QEMU TCG and an Apple core under HVF do that.
+    /// Should a CPU name the first page all the same while the second refused, the same fault
+    /// comes again with the first page already writable, and then the next page is resolved too
+    /// (needless, and harmless, after a stale TLB entry). So the instruction completes after at most two faults here: the first leaves
     /// `va`'s page writable, the second its neighbour, and an access is at most 16 bytes, so it
     /// touches no third one. Only a `fork` can make a page read-only again, after which the
     /// fault comes again and is resolved again: each time costs a whole `fork`.

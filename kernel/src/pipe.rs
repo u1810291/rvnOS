@@ -51,8 +51,12 @@ pub struct ReadEnd(TryArc<Pipe>);
 /// The end to write.
 pub struct WriteEnd(TryArc<Pipe>);
 
-/// A new pipe, or `None` without memory; then nothing of it is left.
+/// A new pipe, or `None` without memory; then nothing of it is left. Refused below the heap's
+/// reserve: programs can keep thousands of them.
 pub fn new() -> Option<(TryArc<ReadEnd>, TryArc<WriteEnd>)> {
+    if crate::memory::heap_is_low() {
+        return None;
+    }
     let page = || kcore::mm::alloc_frames(1, 1);
     let ring = Ring {
         state: ::pipe::Pipe::new(PAGES * PAGE),
@@ -137,7 +141,7 @@ impl Ring {
 impl Pipe {
     /// Sleeps once until the other side has changed something, or not at all if it already has:
     /// `enter` looks again and puts the thread on the list in one step. `EINTR` if the thread must
-    /// leave its process. It is on no list afterwards.
+    /// leave its process or has a signal to handle. It is on no list afterwards.
     fn sleep(
         &self,
         me: Tid,
@@ -148,16 +152,16 @@ impl Pipe {
             Sleep::Queued => true,
             Sleep::NoMemory => false,
         };
-        // Asked after entering the list. Whoever says so later leaves a wake-up behind, which the
-        // park does not sleep over.
-        let leaving = process::leaving();
+        // Asked after entering the list. Whoever makes it so later leaves a wake-up behind, which
+        // the park does not sleep over.
+        let interrupted = process::interrupted();
         match queued {
-            _ if leaving => {}
+            _ if interrupted => {}
             true => sched::park(),
             false => sched::park_timeout(1), // nobody will wake it
         }
         self.ring.with(|ring| ring.state.forget(me));
-        if leaving { Err(sys::EINTR) } else { Ok(()) }
+        if interrupted { Err(sys::EINTR) } else { Ok(()) }
     }
 
     /// Delivers what there is, up to `len` bytes, to `buf` of the calling program: how many, 0 at
@@ -189,7 +193,8 @@ impl Pipe {
 
 impl ReadEnd {
     /// The `read` call for `len` bytes, not 0: sleeps until there is at least one, or the end to
-    /// write is closed, which gives 0. Call with IRQs on and no lock held.
+    /// write is closed, which gives 0. `EINTR` only if there is nothing. Call with IRQs on and no
+    /// lock held.
     pub fn read(&self, buf: u64, len: u64) -> Result<u64, i64> {
         let me = sched::current().ok_or(sys::EINVAL)?;
         let mut piece = buffer(len.min(CHUNK as u64) as usize)?;
@@ -206,12 +211,20 @@ impl ReadEnd {
 impl WriteEnd {
     /// The `write` call: goes on until all `len` bytes are in the pipe. Each piece of up to
     /// [`CHUNK`] bytes enters whole. An error after some pieces gives the bytes of those instead.
-    /// Call with IRQs on and no lock held.
+    /// A signal ends it between two pieces, also if it never sleeps. Call with IRQs on and no lock
+    /// held.
     pub fn write(&self, buf: u64, len: u64) -> Result<u64, i64> {
         let me = sched::current().ok_or(sys::EINVAL)?;
         let mut piece = buffer(len.min(CHUNK as u64) as usize)?;
         let mut done = 0;
+        if process::leaving() {
+            return Err(sys::EINTR);
+        }
         while done < len {
+            // The first piece goes in at once if it can.
+            if done != 0 && process::interrupted() {
+                break;
+            }
             let want = (len - done).min(CHUNK as u64) as usize;
             let part = &mut piece[..want];
             if let Err(errno) = self.write_piece(me, buf.saturating_add(done), part) {
@@ -224,9 +237,6 @@ impl WriteEnd {
 
     /// Copies one piece in from the program at `from`, then waits until there is room for it.
     fn write_piece(&self, me: Tid, from: u64, piece: &mut [u8]) -> Result<(), i64> {
-        if process::leaving() {
-            return Err(sys::EINTR);
-        }
         kcore::user::copy_from_user(piece, from).map_err(|_| sys::EFAULT)?;
         let pipe = &*self.0;
         loop {

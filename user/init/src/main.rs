@@ -8,7 +8,7 @@
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use ulib::mem::Mapping;
-use ulib::{println, sys, thread};
+use ulib::{println, signal, sys, thread};
 
 mod fs;
 
@@ -73,6 +73,8 @@ pub const FS_UNBIND: u64 = 24;
 pub const BENCH_YIELD_THREAD: u64 = 25;
 /// Benchmark: [`BENCH_YIELD`] beside many sleeping threads, reported under a name of its own.
 pub const BENCH_YIELD_CROWDED: u64 = 26;
+/// Benchmark: signals to this process itself, and with `aux` 1 to a child on another CPU.
+pub const BENCH_SIGNAL: u64 = 27;
 /// Colour of the marker pixel at (3, 2) that `FB_HOLD` draws, checked by the kernel self-test.
 pub const FB_MARKER: u32 = 0x0012_3456;
 
@@ -178,6 +180,7 @@ fn main() -> i64 {
         BENCH_YIELD => bench_yield("yield_switch"),
         BENCH_YIELD_CROWDED => bench_yield("yield_crowded"),
         BENCH_YIELD_THREAD => bench_yield_thread(),
+        BENCH_SIGNAL => bench_signal(aux == 1),
         BENCH_SLEEP => bench_sleep(aux),
         BENCH_NOOP => 0,
         BENCH_SURVIVOR => bench_survivor(),
@@ -440,6 +443,78 @@ fn bench_yield_thread() -> i64 {
     0
 }
 
+/// Signals of each kind that go to a child.
+const SIGNALS: u64 = 2000;
+
+extern "C" fn nothing(_: u64, _: u64) {}
+
+/// The pipe [`says_when`] writes to.
+static REPLY: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn says_when(_: u64, _: u64) {
+    let now = sys::clock_ticks();
+    sys::write_to(REPLY.load(Ordering::Relaxed).into(), &now.to_le_bytes());
+}
+
+/// A number from the pipe `fd`.
+fn number_from(fd: u32) -> Option<u64> {
+    let mut bytes = [0; 8];
+    (sys::read(fd.into(), &mut bytes) == 8).then(|| u64::from_le_bytes(bytes))
+}
+
+/// The time from just before `kill` to the first thing the handler does, which is to read the clock
+/// (one system call), in a child that sleeps in a call, or never makes one.
+fn signals_to_a_child(name: &str, asleep: bool) -> Option<()> {
+    let (reader, writer) = sys::pipe().ok()?;
+    REPLY.store(writer, Ordering::Relaxed);
+    let child = sys::fork();
+    if child == 0 {
+        signal::handle(signal::INTERRUPT, says_when);
+        sys::write_to(writer.into(), &[0; 8]);
+        let word = AtomicU32::new(0);
+        loop {
+            if asleep {
+                sys::futex_wait(&word, 0, sys::FOREVER);
+            } else {
+                core::hint::spin_loop();
+            }
+        }
+    }
+    let child = u64::try_from(child).ok()?;
+    let mut total = 0;
+    number_from(reader)?;
+    for _ in 0..SIGNALS {
+        // The child is out of its handler by then, and asleep if it sleeps.
+        let settled = sys::clock_ticks() + sys::clock_frequency() / 10_000;
+        while sys::clock_ticks() < settled {}
+        let from = sys::clock_ticks();
+        sys::kill(child, signal::INTERRUPT);
+        total += number_from(reader)?.wrapping_sub(from);
+    }
+    sys::kill(child, signal::KILL);
+    sys::wait(child as i64).ok()?;
+    let ns = benchcore::ticks_to_ns(total, sys::clock_frequency());
+    report(name, ns, SIGNALS, 0);
+    Some(())
+}
+
+fn bench_signal(another_cpu: bool) -> i64 {
+    let me = sys::getpid();
+    signal::handle(signal::INTERRUPT, nothing);
+    let (ns, _) = timed(|| {
+        for _ in 0..benchcore::iters::YIELD {
+            sys::kill(me, signal::INTERRUPT);
+        }
+        0
+    });
+    report("signal_self", ns, benchcore::iters::YIELD, 0);
+    let to_child = || {
+        signals_to_a_child("signal_running", false)?;
+        signals_to_a_child("signal_asleep", true)
+    };
+    i64::from(another_cpu && to_child().is_none())
+}
+
 /// TMR-001. Prints one `BENCH2 sleep_sweep` line per (length, variant) with every sample in
 /// microseconds, so the analysis (tools/sleep-analyze.py) sees the whole distribution.
 fn bench_sleep(aux: u64) -> i64 {
@@ -574,9 +649,8 @@ impl Sweep {
 
 fn sys_sweep(pid: u64) -> i64 {
     use sys::{EBUSY, EFAULT, EINVAL, EIO, ENODEV, ENOSYS};
-    let sp: u64;
-    // SAFETY (user code): reads the stack pointer.
-    unsafe { core::arch::asm!("mov {}, sp", out(reg) sp, options(nomem, nostack)) };
+    let here = 0u64;
+    let sp = core::hint::black_box(core::ptr::from_ref(&here)) as u64;
     // The stack is 16 pages ending at a 64 KiB boundary (kernel/src/process.rs: STACK_TOP,
     // STACK_PAGES; keep in sync); above and below it nothing is mapped.
     let stack_top = (sp | 0xffff) + 1;
@@ -606,7 +680,7 @@ fn sys_sweep(pid: u64) -> i64 {
     // argument set, the special numbers (powers of two and their predecessors, the probe
     // number that must stay refused, the top of the range) with all of them.
     let small = [0, 1, u64::MAX, dots];
-    for nr in 30..=255u64 {
+    for nr in 34..=255u64 {
         for &a0 in &small {
             for &a1 in &small {
                 for &a2 in &small {
@@ -826,6 +900,39 @@ fn sys_sweep(pid: u64) -> i64 {
             r == sys::ETIMEDOUT
         });
     }
+
+    // Signals. No argument here is a signal's number, and no pid here is a descendant of this
+    // process. Handlers are set, but nothing is sent. signal_return has no arguments: what it finds
+    // on the stack is the test of `signal-frame` (progs/src/bin/signaler.rs).
+    let code = |a: u64| (0x80_0000_0000..0x100_0000_0000).contains(&a) && a.is_multiple_of(4);
+    for &a0 in &args {
+        for &a1 in &args {
+            for &a2 in &args {
+                s.call(sys::KILL, [a0, a1, a2], |r| match a1 {
+                    0 if a0 == pid => r == 0,
+                    0 => matches!(r, sys::ESRCH | sys::EPERM),
+                    _ => r == EINVAL,
+                });
+                s.call(sys::SIGNAL_ACTION, [a0, a1, a2], |r| r == EINVAL);
+                s.call(sys::SIGNAL_MASK, [a0, a1, a2], |r| match a0 {
+                    0 | 1 => r >= 0 && r & !0x1_4002 == 0,
+                    _ => r == EINVAL,
+                });
+            }
+        }
+        for &a1 in args.iter().chain([&dotted, &(dotted + 4)]) {
+            for signal in [2, 9, 15, 17] {
+                let good = signal != 9 && (a0 <= 1 || code(a0) && code(a1));
+                s.call(sys::SIGNAL_ACTION, [signal, a0, a1], |r| {
+                    if good { r >= 0 } else { r == EINVAL }
+                });
+            }
+        }
+    }
+    for signal in [2, 15, 17] {
+        s.call(sys::SIGNAL_ACTION, [signal, 0, 0], |r| r >= 0);
+    }
+    s.call(sys::SIGNAL_MASK, [2, 0, 0], |r| r >= 0);
 
     // unmap: this process has mapped nothing, so no range is its own.
     for &a0 in &args {

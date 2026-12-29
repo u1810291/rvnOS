@@ -233,7 +233,8 @@ forker_registers:
 );
 
 unsafe extern "C" {
-    fn forker_registers(out: *mut [u64; WORDS]);
+    /// Writes all of `out`, and keeps what the calling convention says it keeps.
+    safe fn forker_registers(out: &mut [u64; WORDS]);
 }
 
 /// The first register that is not what the parent set, if any (x0 aside).
@@ -254,9 +255,7 @@ fn wrong_register(got: &[u64; WORDS]) -> Option<usize> {
 fn basic() -> i64 {
     let me = sys::getpid();
     let mut got = [0u64; WORDS];
-    // SAFETY (user code): the routine writes `WORDS` words at `got` and keeps what the calling
-    // convention says it keeps.
-    unsafe { forker_registers(&mut got) };
+    forker_registers(&mut got);
     let result = got[0] as i64;
     if result == 0 {
         expect!(1, sys::getpid() != me, true);

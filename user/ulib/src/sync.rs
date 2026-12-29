@@ -1,6 +1,6 @@
 //! A mutex and a condition variable on the futex calls. They guard no data themselves: what they
-//! protect is kept in atomics, or in a [`Mapping`](crate::mem::Mapping), so none of this needs
-//! `unsafe`. Relaxed accesses are enough for data that is touched only with the mutex held.
+//! protect is kept in atomics, so none of this needs `unsafe`. Relaxed accesses are enough for data
+//! that is touched only with the mutex held.
 //!
 //! `fork` copies them as they are. A mutex that another thread held stays held in the child, where
 //! that thread does not exist.

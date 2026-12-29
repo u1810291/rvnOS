@@ -8,9 +8,9 @@
 //! A process has up to [`MAX_THREADS`] threads in one address space (`thread_create`). `exit`, a
 //! fault or a kill ends all of them, as does the end of the last one; the first cause gives the
 //! status. Every thread leaves by itself, through [`leave`]: at its next return to EL0
-//! ([`before_user_return`]), where interrupts and wake-ups bring it soon ([`wake_flagged`]). So
-//! none is stopped while it holds a lock or waits for a device. A system call that may sleep for
-//! long asks whether to leave before it sleeps and when it wakes.
+//! ([`signals::before_user_return`]), where interrupts and wake-ups bring it soon
+//! ([`wake_flagged`]). So none is stopped while it holds a lock or waits for a device. A system
+//! call that may sleep for long asks whether to leave before it sleeps and when it wakes.
 //!
 //! A program starts with `x0` = argc and `x1` = argv on its stack (`proc::stack_image`), every
 //! other register zero. It comes from bytes the kernel holds ([`spawn`]) or from a file
@@ -29,6 +29,9 @@
 //! `fb_map`), so that nothing changes in between. `exec` has no other thread to fear by the time
 //! it switches. Memory safety does not depend on the lock.
 //!
+//! A signal waits in the table until a thread takes it on its way to EL0, where its handler then
+//! runs ([`signals`]).
+//!
 //! `futex_wait` and `futex_wake` let threads of a process sleep until another has changed a word of
 //! their memory. The queue is in the process table; the word is read and written with one access
 //! (`kcore::user::load_u32`), never under the table's lock.
@@ -46,7 +49,7 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 
 use kcore::exception::{Esr, TrapFrame, UserFault};
 use kcore::mm::{
@@ -56,13 +59,17 @@ use kcore::sync::IrqCell;
 use kcore::try_arc::TryArc;
 use mm::paging::Attributes;
 use proc::{ArgBlock, ArgError, Name};
-use proctable::{AddError, Exec, Futex, InsertError, Key, Left, Table, Wait, Watch};
+pub use proctable::Job;
+use proctable::{AddError, BySignal, Exec, Futex, InsertError, Key, Left, Table, Wait, Watch};
+use signal::Signal;
 use vfs::{Descriptors, OpenFile, PATH_MAX};
 
 use crate::files::Object;
 use crate::memory;
 use crate::sched::{self, Tid};
 use crate::wait::SleepLock;
+
+mod signals;
 
 /// The first user program (user/init), built and embedded by kernel/build.rs.
 pub static INIT_ELF: &[u8] = include_bytes!(env!("USER_INIT_ELF"));
@@ -94,14 +101,18 @@ pub mod sys {
     /// write(fd, buf, len): the bytes written, at most 4096 per call to the console. To a pipe all
     /// of them, sleeping while it is full: pieces of up to 4096 bytes enter it whole, never
     /// mixed with another's. `EPIPE` if its end to read is closed; an error after some pieces gives
-    /// the bytes of those instead. `EBADF` for a file or the end to read.
+    /// the bytes of those instead, and so does a signal between two pieces. `EINTR` if the first
+    /// one waits for room and a signal is to be handled. `EBADF` for a file or the end to read.
     pub const WRITE: u64 = 1;
     pub const YIELD: u64 = 2;
+    /// sleep_ms(ms): 0 after at least `ms` milliseconds, at most a minute; `EINTR` before that if
+    /// the thread has a signal to handle. 0 gives the CPU to another thread, as [`YIELD`] does.
     pub const SLEEP_MS: u64 = 3;
     pub const GETPID: u64 = 4;
     /// read_input(buf, max): up to `max` 16-byte events (le16 type, le16 code, le32 value,
     /// le64 microseconds since kernel entry); blocks while there are none. Returns the
-    /// count (0 after a wake-up without events).
+    /// count (0 after a wake-up without events), or `EINTR` if there are none and the thread has a
+    /// signal to handle.
     pub const READ_INPUT: u64 = 5;
     /// display_info(): `width << 32 | height`.
     pub const DISPLAY_INFO: u64 = 6;
@@ -121,7 +132,8 @@ pub mod sys {
     /// open(path, len, flags): a descriptor. `flags` must be 0 (read-only), else `EROFS`.
     pub const OPEN: u64 = 11;
     /// read(fd, buf, len): bytes read, at most 256 KiB per call; 0 at the end of the file. From a
-    /// pipe what is there, sleeping while that is nothing; 0 once its end to write is closed.
+    /// pipe what is there, sleeping while that is nothing; 0 once its end to write is closed;
+    /// `EINTR` if there is nothing and the thread has a signal to handle.
     /// The console is always at its end. `EBADF` for the end to write.
     pub const READ: u64 = 12;
     /// close(fd).
@@ -138,8 +150,10 @@ pub mod sys {
     /// the caller's descriptors 0 to 2, as they are, and no other.
     pub const SPAWN: u64 = 17;
     /// wait(pid, status, flags): the pid of a finished child, which is then removed. `pid` -1
-    /// is any child. `status` (0: not wanted) receives a u32: `(code & 0xff) << 8`, or 9 for a
-    /// killed process. `flags` 0 sleeps until a child finishes; [`WNOHANG`] returns 0 instead.
+    /// is any child. `status` (0: not wanted) receives a u32: `(code & 0xff) << 8`, or the number
+    /// of the signal that ended it, 9 for every process the kernel killed. `flags` 0 sleeps until a
+    /// child finishes, or gives `EINTR` if none has and the thread has a signal to handle;
+    /// [`WNOHANG`] returns 0 instead.
     pub const WAIT: u64 = 18;
     pub const WNOHANG: u64 = 1;
     /// exec(path, len, args, args_len): replaces the caller's program with the one at `path`,
@@ -175,9 +189,10 @@ pub mod sys {
     /// futex_wait(address, expected, timeout_ms): sleeps if the u32 at `address` is `expected`,
     /// until a [`FUTEX_WAKE`] there chooses this thread, which gives 0. `EAGAIN` if the word is
     /// something else; `ETIMEDOUT` after at least `timeout_ms` milliseconds (0: without
-    /// sleeping; `u64::MAX`: never). `EINVAL` for an address not 4-byte aligned or an `expected`
-    /// over 32 bits, `EFAULT` if the word cannot be read. No other wake-up shows, but the word
-    /// may have changed again since: look at it after every return.
+    /// sleeping; `u64::MAX`: never); `EINTR` if nobody has chosen the thread and it has a signal to
+    /// handle. `EINVAL` for an address not 4-byte aligned or an `expected` over 32 bits, `EFAULT`
+    /// if the word cannot be read. No other wake-up shows, but the word may have changed again
+    /// since: look at it after every return.
     pub const FUTEX_WAIT: u64 = 26;
     /// futex_wake(address, count): wakes up to `count` threads of the process that wait at
     /// `address`, the longest waiting first; returns how many. The word is not looked at.
@@ -189,11 +204,32 @@ pub mod sys {
     /// dup(old, new): makes descriptor `new` (0 to 63) the same object as `old`, closing what it
     /// was, and returns `new`. `EBADF` if `old` is not open or `new` is above 63.
     pub const DUP: u64 = 29;
+    /// kill(pid, signal): sends signal 2, 9, 15 or 17 to a process; 0 only asks whether it may.
+    /// `EINVAL` for another number, `ESRCH` if there is no such process, `EPERM` if it is neither
+    /// the caller nor a descendant. A finished child that was not waited for gives 0. The kernel
+    /// sends 17 to the parent of a process that has ended, once `wait` finds it.
+    pub const KILL: u64 = 30;
+    /// signal_action(signal, handler, restorer): what the process does with signal 2, 15 or 17:
+    /// `handler` is 0 for the default, 1 to ignore it, or the address of a function that is called
+    /// with the number and the address of the frame that holds the interrupted state. It returns to
+    /// `restorer`, which makes call [`SIGNAL_RETURN`]. Gives the `handler` before. `EINVAL` for
+    /// another signal, and for an address outside user space or not a multiple of 4.
+    pub const SIGNAL_ACTION: u64 = 31;
+    /// signal_mask(how, set): blocks (`how` 0) or unblocks (1) the signals of `set` for the calling
+    /// thread, or makes it all that is blocked (2). Bit n-1 is signal n; 9 and unknown ones are left
+    /// out. Gives the set before. `EINVAL` for another `how`.
+    pub const SIGNAL_MASK: u64 = 32;
+    /// signal_return(): goes on as the frame at the stack pointer says (`signal::Frame`): all
+    /// registers, the condition flags and the blocked signals. Ends the process if it cannot be
+    /// read.
+    pub const SIGNAL_RETURN: u64 = 33;
     /// pan_probe(addr): self-test only (refused unless the self-test enabled it). Makes the
     /// kernel read `addr` with an ordinary load; returns 1 if that faulted (PAN working), 0
     /// if it succeeded.
     pub const PAN_PROBE: u64 = 0x100;
+    pub const EPERM: i64 = -1;
     pub const ENOENT: i64 = -2;
+    pub const ESRCH: i64 = -3;
     pub const EINTR: i64 = -4;
     pub const ECHILD: i64 = -10;
     pub const EIO: i64 = -5;
@@ -242,6 +278,26 @@ pub enum Status {
         elr: u64,
         far: u64,
     },
+    /// Ended by the default of this signal, 2 or 15. Signal 9 is an explicit kill.
+    Signalled(u8),
+}
+
+impl Status {
+    const KILLED: Self = Self::Killed {
+        reason: "killed",
+        class: 0,
+        elr: 0,
+        far: 0,
+    };
+}
+
+impl BySignal for Status {
+    fn by_signal(signal: Signal) -> Self {
+        match signal {
+            Signal::Kill => Self::KILLED,
+            other => Self::Signalled(other.number()),
+        }
+    }
 }
 
 /// What the kernel keeps for a process beside its place in the table.
@@ -276,7 +332,7 @@ pub fn init() {
     kcore::irq::without_interrupts(|| {
         kcore::exception::set_syscall_handler(syscall);
         kcore::exception::set_user_fault_handler(user_fault);
-        kcore::exception::set_user_return_hook(before_user_return);
+        kcore::exception::set_user_return_hook(signals::before_user_return);
     });
 }
 
@@ -305,8 +361,9 @@ enum Start {
     /// At the start of a program.
     Program(Entry),
     /// Where the parent called `fork`, with these registers: a slice of one, as a `Vec` is what
-    /// can be allocated with a way to be refused. It keeps every table entry small.
-    Forked(Box<[TrapFrame]>),
+    /// can be allocated with a way to be refused. It keeps every table entry small. The key is that
+    /// of the thread that called.
+    Forked(Box<[TrapFrame]>, Key),
     /// Where `thread_create` said.
     Thread(ThreadStart),
 }
@@ -317,6 +374,19 @@ struct ThreadStart {
     sp: u64,
     arg: u64,
     tls: u64,
+}
+
+impl Start {
+    /// The registers with which the thread enters EL0; `None` cannot be.
+    fn registers(self) -> Option<TrapFrame> {
+        let mut frame = TrapFrame::default();
+        match self {
+            Self::Program(at) => frame.start_user(at.entry, at.sp, at.argc, at.argv),
+            Self::Forked(registers, _) => frame = *registers.first()?,
+            Self::Thread(at) => frame.start_user(at.entry, at.sp, at.arg, 0),
+        }
+        Some(frame)
+    }
 }
 
 /// The start of a loaded program.
@@ -355,6 +425,8 @@ pub enum SpawnError {
     NoMemory,
     /// The process table is full.
     TooManyProcesses,
+    /// The process that wants a child is ending.
+    ParentEnding,
 }
 
 impl SpawnError {
@@ -369,6 +441,8 @@ impl SpawnError {
             Self::File(e) => crate::files::errno(e),
             Self::BadArguments => sys::E2BIG,
             Self::MalformedArguments => sys::EINVAL,
+            // Never seen: the thread ends on the way back to EL0.
+            Self::ParentEnding => sys::EINTR,
         }
     }
 }
@@ -387,6 +461,7 @@ impl core::fmt::Display for SpawnError {
             Self::MalformedArguments => f.write_str("arguments not NUL-terminated"),
             Self::NoMemory => f.write_str("out of memory"),
             Self::TooManyProcesses => f.write_str("too many processes"),
+            Self::ParentEnding => f.write_str("the parent is ending"),
         }
     }
 }
@@ -530,23 +605,26 @@ fn admit(parent: Option<Pid>) -> Result<(), SpawnError> {
 
 /// The heap a new address space and thread take without a way to be refused is still there.
 fn heap_reserve() -> Result<(), SpawnError> {
-    let (free, total) = kcore::mm::heap_stats();
-    if free < total / memory::HEAP_RESERVE_FRACTION {
+    if memory::heap_is_low() {
         return Err(SpawnError::NoMemory);
     }
     Ok(())
 }
 
-/// Gives a loaded program a process, a child of `parent` (`None`: of the kernel), and a thread
-/// on `cpu`.
+/// Gives a loaded program a process, a child of `parent` or, in `job`, of the kernel (`None`), and a
+/// thread on `cpu`. A child of a process is in the job of its parent.
 fn start(
     parent: Option<Pid>,
+    job: Job,
     name: Name,
     (aspace, start): (Arc<AddressSpace>, Start),
     files: Descriptors<Object>,
     cpu: usize,
 ) -> Result<Pid, SpawnError> {
-    let forked = matches!(start, Start::Forked(_));
+    let forker = match start {
+        Start::Forked(_, key) => Some(key),
+        _ => None,
+    };
     let lock = SleepLock::new();
     lock.install(());
     let lock = TryArc::try_new(lock).map_err(|_| SpawnError::NoMemory)?;
@@ -556,14 +634,18 @@ fn start(
         files,
         lock,
     };
-    let (pid, key) =
-        PROCS
-            .with(|p| p.insert(parent, process, start))
-            .map_err(|(e, ..)| match e {
-                InsertError::Full => SpawnError::TooManyProcesses,
-                InsertError::NoMemory => SpawnError::NoMemory,
-            })?;
-    let spawned = if forked {
+    let (pid, key) = PROCS
+        .with(|p| match (parent, forker) {
+            (Some(parent), Some(key)) => p.insert_forked(parent, key, process, start),
+            (Some(_), None) => p.insert(parent, process, start),
+            (None, _) => p.insert_in_job(job, process, start),
+        })
+        .map_err(|(e, ..)| match e {
+            InsertError::Full => SpawnError::TooManyProcesses,
+            InsertError::NoMemory => SpawnError::NoMemory,
+            InsertError::ParentEnding => SpawnError::ParentEnding,
+        })?;
+    let spawned = if forker.is_some() {
         sched::spawn_forked(
             cpu,
             sched::PRIO_NORMAL,
@@ -585,6 +667,7 @@ fn start(
     // The thread finds its place by the key and records its id there ([`user_thread`]).
     if spawned.is_none() {
         drop(PROCS.with(|p| p.remove(pid)));
+        wake_flagged(); // another thread of the parent may wait for this child
         return Err(SpawnError::NoThread);
     }
     Ok(pid)
@@ -609,27 +692,36 @@ pub fn spawn(
     let mut source = bytes;
     let (aspace, entry) = load(&mut source, &args)?;
     let loaded = (aspace, Start::Program(entry));
-    start(None, name, loaded, console_files()?, cpu)
+    start(None, 0, name, loaded, console_files()?, cpu)
 }
 
 /// Starts the program at `path` as a new process of the kernel on `cpu`. Reads the disk, so it
 /// sleeps.
 pub fn spawn_path(path: &[u8], args: &ArgBlock, cpu: usize) -> Result<Pid, SpawnError> {
-    spawn_with_files(path, args, cpu, console_files()?)
+    spawn_in_job(0, path, args, cpu, console_files()?)
 }
 
-/// [`spawn_path`] with these descriptors. On an error they are dropped.
-pub fn spawn_with_files(
+/// The number of a job that has no process yet. Never given out again.
+pub fn new_job() -> Job {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// [`spawn_path`] of a program that belongs to `job`, with these descriptors. On an error they are
+/// dropped.
+pub fn spawn_in_job(
+    job: Job,
     path: &[u8],
     args: &ArgBlock,
     cpu: usize,
     files: Descriptors<Object>,
 ) -> Result<Pid, SpawnError> {
-    spawn_child(None, path, args, cpu, files)
+    spawn_child(None, job, path, args, cpu, files)
 }
 
 fn spawn_child(
     parent: Option<Pid>,
+    job: Job,
     path: &[u8],
     args: &ArgBlock,
     cpu: usize,
@@ -638,7 +730,7 @@ fn spawn_child(
     admit(parent)?;
     let (aspace, entry) = load_file(path, args)?;
     let loaded = (aspace, Start::Program(entry));
-    start(parent, Name::of_path(path), loaded, files, cpu)
+    start(parent, job, Name::of_path(path), loaded, files, cpu)
 }
 
 /// An open program file as [`load`] reads it.
@@ -716,27 +808,19 @@ fn user_thread(key: usize) {
             crate::timeline::since_entry_us("first-user")
         );
     }
-    // The end of the process may have come before the thread could be woken for it. From this
-    // look on, masked, an interrupt that is to bring the thread out waits for EL0.
+    if let Start::Thread(at) = &start {
+        kcore::thread::set_user_tls(at.tls);
+    }
+    // This frees what `start` owns: nothing after the next lines runs.
+    let Some(mut frame) = start.registers() else {
+        return;
+    };
+    // The end of the process, or a signal, may have come before the thread could be woken for it.
+    // So it looks as on every way to EL0. From the last look on, masked, an interrupt that is to
+    // bring the thread out waits for EL0.
     kcore::irq::disable();
-    if must_leave(me) {
-        drop(start); // `leave` does not come back
-        leave(None);
-    }
-    match start {
-        Start::Program(at) => kcore::user::enter_user(at.entry, at.sp, at.argc, at.argv),
-        Start::Forked(registers) => {
-            let Some(&frame) = registers.first() else {
-                return;
-            };
-            drop(registers); // nothing after the next line runs
-            kcore::user::resume_user(&frame)
-        }
-        Start::Thread(at) => {
-            kcore::thread::set_user_tls(at.tls);
-            kcore::user::enter_user(at.entry, at.sp, at.arg, 0)
-        }
-    }
+    signals::before_user_return(&mut frame);
+    kcore::user::resume_user(&frame)
 }
 
 /// The calling user thread; `None` for a kernel thread, and for one on its way out.
@@ -753,10 +837,11 @@ fn must_leave(me: Me) -> bool {
     PROCS.with(|p| p.must_leave(me.pid, me.key))
 }
 
-/// [`sched::park`] in a system call that may sleep for long: not if the thread must leave its
-/// process. Whoever says so later leaves a wake-up behind, which `park` does not sleep over.
+/// [`sched::park`] in a system call that may sleep for long: not if the thread is
+/// [`interrupted`]. Whoever makes it so later leaves a wake-up behind, which `park` does not sleep
+/// over.
 pub(crate) fn park() {
-    if !leaving() {
+    if !interrupted() {
         sched::park();
     }
 }
@@ -764,6 +849,13 @@ pub(crate) fn park() {
 /// Whether the calling thread must leave its process.
 pub(crate) fn leaving() -> bool {
     me().is_some_and(must_leave)
+}
+
+/// Whether the call that asks ends with `EINTR` instead of sleeping: the thread must leave its
+/// process, or has a signal to handle, which it takes for itself in this step. Ask only when there
+/// is nothing the call can do at once.
+pub(crate) fn interrupted() -> bool {
+    me().is_some_and(|me| PROCS.with(|p| p.interrupted(me.pid, me.key)))
 }
 
 /// Wakes the threads that a change of the table has flagged. Call after each such change, with
@@ -895,14 +987,15 @@ fn finish(pid: Pid, status: Status) {
     while let Some(gone) = PROCS.with(|p| p.collect()) {
         drop(gone);
     }
-    if let Status::Killed {
-        reason, elr, far, ..
-    } = status
-    {
-        kprintln!(
-            "process {pid} ({}) killed: {reason} (ELR {elr:#x}, FAR {far:#x})",
-            name.unwrap_or(Name::UNKNOWN)
-        );
+    let name = name.unwrap_or(Name::UNKNOWN);
+    match status {
+        Status::Killed {
+            reason, elr, far, ..
+        } => kprintln!("process {pid} ({name}) killed: {reason} (ELR {elr:#x}, FAR {far:#x})"),
+        Status::Signalled(number) => {
+            kprintln!("process {pid} ({name}) ended by signal {number}");
+        }
+        Status::Running | Status::Exited(_) => {}
     }
 }
 
@@ -916,10 +1009,7 @@ fn syscall(frame: &mut TrapFrame) {
             sched::yield_now();
             0
         }
-        sys::SLEEP_MS => {
-            sleep(a0.min(60_000));
-            0
-        }
+        sys::SLEEP_MS => sleep(a0.min(60_000)),
         sys::GETPID => current_pid().map_or(sys::EINVAL, |p| p as i64),
         sys::READ_INPUT => read_input(a0, a1),
         sys::DISPLAY_INFO => crate::displays::size().map_or(sys::ENODEV, |(w, h)| {
@@ -958,6 +1048,11 @@ fn syscall(frame: &mut TrapFrame) {
         sys::FUTEX_WAIT => sys_futex_wait(a0, a1, a2).unwrap_or_else(|errno| errno),
         sys::FUTEX_WAKE => sys_futex_wake(a0, a1).unwrap_or_else(|errno| errno),
         sys::GETTID => sched::current().map_or(sys::EINVAL, |tid| tid as i64),
+        sys::KILL => signals::kill(a0, a1),
+        sys::SIGNAL_ACTION => signals::action(a0, a1, a2),
+        sys::SIGNAL_MASK => signals::mask(a0, a1),
+        // As for `exec`: x0 is one of the registers it has set.
+        sys::SIGNAL_RETURN => return signals::signal_return(frame),
         sys::PAN_PROBE if PAN_PROBE_ENABLED.load(Ordering::Relaxed) => {
             i64::from(kcore::user::privileged_read_faults(a0))
         }
@@ -966,19 +1061,23 @@ fn syscall(frame: &mut TrapFrame) {
     frame.x[0] = result as u64;
 }
 
-/// The sleep of `sleep_ms`, cut short when the thread must leave. A wake-up sent just before the
-/// thread sleeps stays with it: `park_timeout` takes it and `sched::sleep_ms` would not.
-fn sleep(ms: u64) {
-    let Some(me) = me().filter(|_| ms != 0) else {
+/// The `sleep_ms` call. A wake-up sent just before the thread sleeps stays with it: `park_timeout`
+/// takes it and `sched::sleep_ms` would not. One for a signal that another thread took only makes
+/// it look again.
+fn sleep(ms: u64) -> i64 {
+    if ms == 0 {
         sched::yield_now();
-        return;
-    };
+        return 0;
+    }
     let freq = kcore::timer::frequency().max(1);
     let until = kcore::timer::counter() + (ms * freq).div_ceil(1000);
-    while !must_leave(me) {
+    loop {
         let left = until.saturating_sub(kcore::timer::counter());
         if left == 0 {
-            break;
+            return 0;
+        }
+        if interrupted() {
+            return sys::EINTR;
         }
         sched::park_timeout((left * 1000).div_ceil(freq));
     }
@@ -1022,7 +1121,7 @@ fn sys_spawn(path: u64, len: u64, args: u64, args_len: u64) -> Result<i64, i64> 
     let (name, args) = program_args(path, len, args, args_len)?;
     let parent = current_pid().ok_or(sys::EINVAL)?;
     let files = with_files(|files| files.try_clone_first(STANDARD)).map_err(crate::files::errno)?;
-    with_irqs(|| spawn_child(Some(parent), &name, &args, next_cpu(), files))
+    with_irqs(|| spawn_child(Some(parent), 0, &name, &args, next_cpu(), files))
         .map(|pid| pid as i64)
         .map_err(SpawnError::errno)
 }
@@ -1060,8 +1159,8 @@ fn sys_fork(frame: &TrapFrame) -> Result<i64, i64> {
             usize::MAX => next_cpu(),
             cpu => cpu,
         };
-        let start_at = (child, Start::Forked(registers));
-        start(Some(parent), name, start_at, files, cpu)
+        let start_at = (child, Start::Forked(registers, me.key));
+        start(Some(parent), 0, name, start_at, files, cpu)
             .map(|pid| pid as i64)
             .map_err(SpawnError::errno)
     })
@@ -1109,7 +1208,10 @@ fn become_only_thread(me: Me) -> Result<(), i64> {
     loop {
         // The last thread to go and a kill both flag this one under the same lock.
         match PROCS.with(|p| p.poll_exec(me.pid, me.key)) {
-            Exec::Alone => return Ok(()),
+            Exec::Alone => {
+                wake_flagged(); // a signal may end the new program before it begins
+                return Ok(());
+            }
             Exec::Ended => return Err(sys::EINTR),
             Exec::Wait => sched::park(),
         }
@@ -1145,7 +1247,7 @@ fn sys_thread_create(
     });
     let (key, name) = PROCS.with(|p| {
         let key = p
-            .add(me.pid, start, tid_address, thread_limit())
+            .add(me.pid, me.key, start, tid_address, thread_limit())
             .map_err(|(e, _)| match e {
                 AddError::Leaving => sys::EINTR, // it ends on the way back to EL0
                 AddError::Limit => sys::EAGAIN,
@@ -1156,6 +1258,7 @@ fn sys_thread_create(
     let made = make_thread(me.pid, key, name, aspace, tid_address);
     if made.is_err() {
         drop(PROCS.with(|p| p.cancel(me.pid, key)));
+        wake_flagged();
     }
     made
 }
@@ -1243,7 +1346,8 @@ fn sys_futex_wait(address: u64, expected: u64, timeout_ms: u64) -> Result<i64, i
         // it if it is not asleep yet. Any other wake-up only makes it look again.
         match PROCS.with(|p| p.futex_state(me.pid, me.key)) {
             Futex::Chosen => return Ok(0),
-            Futex::Leaving => return give_up(sys::EINTR),
+            // A waker may choose it until it is off the queue; then the call gives 0 all the same.
+            Futex::Leaving | Futex::Interrupted => return give_up(sys::EINTR),
             Futex::Waiting => {}
         }
         if until == u64::MAX {
@@ -1317,8 +1421,9 @@ fn sys_unmap(addr: u64, len: u64) -> Result<i64, i64> {
     })
 }
 
-/// The `wait` call. It sleeps until a child it may take has finished or it must leave. A child
-/// that is found is this thread's until its status is copied out, so no two threads report it.
+/// The `wait` call. It sleeps until a child it may take has finished, or it must leave or has a
+/// signal to handle. A child that is found is this thread's until its status is copied out, so no
+/// two threads report it.
 fn sys_wait(pid: u64, status_ptr: u64, flags: u64) -> Result<i64, i64> {
     if flags & !sys::WNOHANG != 0 {
         return Err(sys::EINVAL);
@@ -1334,7 +1439,7 @@ fn sys_wait(pid: u64, status_ptr: u64, flags: u64) -> Result<i64, i64> {
         // Looking and asking to be woken is one step, so a child that finishes in between
         // wakes us, and so does whoever ends the process.
         match PROCS.with(|p| p.wait(me.pid, me.key, which, sleep)) {
-            Wait::Leaving => return Err(sys::EINTR),
+            Wait::Leaving | Wait::Interrupted => return Err(sys::EINTR),
             Wait::NoChild => return Err(sys::ECHILD),
             Wait::Running if !sleep => return Ok(0),
             Wait::Running => sched::park(),
@@ -1367,6 +1472,7 @@ fn sys_wait(pid: u64, status_ptr: u64, flags: u64) -> Result<i64, i64> {
 fn status_word(status: Status) -> u32 {
     match status {
         Status::Exited(code) => ((code & 0xff) as u32) << 8,
+        Status::Signalled(number) => u32::from(number),
         Status::Running | Status::Killed { .. } => 9,
     }
 }
@@ -1416,6 +1522,7 @@ pub(crate) fn take_input(max: u64) -> Result<(usize, Vec<u8>), i64> {
         Ok(_) => {}
         Err(crate::inputs::ReadError::NoDevice) => return Err(sys::ENODEV),
         Err(crate::inputs::ReadError::NoMemory) => return Err(sys::ENOMEM),
+        Err(crate::inputs::ReadError::Interrupted) => return Err(sys::EINTR),
     }
     let freq = kcore::timer::frequency();
     let t0 = crate::timeline::entry_counter();
@@ -1541,25 +1648,26 @@ fn user_fault(frame: &mut TrapFrame, fault: UserFault) -> ! {
     }))
 }
 
-/// On every way back to EL0, with IRQs masked: a thread that must leave its process does so here.
-/// What asks it to after this look also sends an interrupt, taken as soon as EL0 is reached.
-fn before_user_return(_: &mut TrapFrame) {
-    if me().is_some_and(must_leave) {
-        leave(None);
-    }
-}
-
 /// Asks process `pid` to die; its threads do so the next time they would return to EL0.
 pub fn kill(pid: Pid) -> bool {
-    let killed = Status::Killed {
-        reason: "killed",
-        class: 0,
-        elr: 0,
-        far: 0,
-    };
-    let running = PROCS.with(|p| p.end(pid, killed, None)).is_some();
+    let running = PROCS.with(|p| p.end(pid, Status::KILLED, None)).is_some();
     wake_flagged();
     running
+}
+
+/// Sends `signal` to `pid`, whoever its parent is. `false` if there is no such process.
+pub fn send(pid: Pid, signal: Signal) -> bool {
+    let known = PROCS.with(|p| p.send_from_kernel(pid, signal));
+    wake_flagged();
+    known
+}
+
+/// Sends `signal` to all processes of `job` that run, descendants whose parent has ended too, and
+/// says to how many. After signal 9 none of them runs its program again or gets a child.
+pub fn signal_job(job: Job, signal: Signal) -> usize {
+    let reached = PROCS.with(|p| p.signal_job(job, signal));
+    wake_flagged();
+    reached
 }
 
 pub fn status(pid: Pid) -> Option<Status> {

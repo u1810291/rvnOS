@@ -21,10 +21,6 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
-extern crate alloc;
-
-use alloc::vec;
-
 pub use displaydev::Rect;
 use mmio::dma::{DmaAllocator, DmaMemory};
 use virtio::{Buffer, Transport, Virtqueue};
@@ -197,9 +193,17 @@ impl<T: Transport, M: DmaMemory> VirtioGpu<T, M> {
         if r.is_empty() {
             return;
         }
-        let row = vec![color.to_le_bytes(); r.width as usize].concat();
+        // On the stack: any program may ask for this, also when the heap is nearly full.
+        const PIXELS: usize = 256;
+        let mut piece = [0; PIXELS * BYTES_PER_PIXEL];
+        for pixel in piece.as_chunks_mut::<BYTES_PER_PIXEL>().0 {
+            *pixel = color.to_le_bytes();
+        }
         for y in r.y..r.y + r.height {
-            d.fb.write_bytes(d.offset(r.x, y), &row);
+            for x in (0..r.width).step_by(PIXELS) {
+                let bytes = (r.width - x).min(PIXELS as u32) as usize * BYTES_PER_PIXEL;
+                d.fb.write_bytes(d.offset(r.x + x, y), &piece[..bytes]);
+            }
         }
     }
 
