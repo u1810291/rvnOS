@@ -19,6 +19,22 @@ impl<T: Clone> Descriptors<T> {
         Self { slots: Vec::new() }
     }
 
+    /// The bytes of heap that [`Self::insert`] (`None`) or [`Self::set`] of `number` takes now, 0
+    /// while there is room: for a caller that asks for them before the call.
+    pub fn growth(&self, number: Option<u32>) -> usize {
+        let len = self.slots.len();
+        let need = match number {
+            None if self.slots.iter().any(Option::is_none) => 0,
+            None => len + 1,
+            Some(number) => number as usize + 1,
+        };
+        let held = self.slots.capacity();
+        if need <= held || need > MAX_DESCRIPTORS as usize {
+            return 0;
+        }
+        need.max(2 * held).max(4) * size_of::<Option<T>>()
+    }
+
     /// Stores `value` under the lowest free number.
     pub fn insert(&mut self, value: T) -> Result<u32, Error> {
         let free = self.slots.iter().position(Option::is_none);

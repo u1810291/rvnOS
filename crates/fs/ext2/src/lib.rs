@@ -123,9 +123,26 @@ struct Volume {
     inode_tables: Vec<AtomicU32>,
     /// How many readers keep pointer blocks between calls (`inode::Keep`).
     keeping: AtomicUsize,
+    /// What [`Ext2::mount`] was given.
+    may_take: fn() -> bool,
 }
 
 impl Volume {
+    /// `NoMemory` while the caller of [`Ext2::mount`] says that no more may be taken.
+    fn ask(&self) -> Result<(), Error> {
+        if !(self.may_take)() {
+            return Err(Error::NoMemory);
+        }
+        Ok(())
+    }
+
+    /// A buffer of one block. It is taken in the middle of a call and held while the disk
+    /// answers, so it is asked for first.
+    fn block_buffer(&self) -> Result<Vec<u8>, Error> {
+        self.ask()?;
+        buffer(self.block_size as usize)
+    }
+
     fn read_disk(&self, sector: u64, buf: &mut [u8]) -> Result<(), Error> {
         self.disk.read(sector, buf).map_err(|_| Error::Io)
     }
@@ -195,15 +212,25 @@ pub struct Ext2 {
 
 impl Ext2 {
     /// Reads and checks the superblock. Nothing is ever written to `disk`.
-    pub fn mount(disk: Arc<dyn BlockDevice>) -> Result<Arc<Self>, MountError> {
+    ///
+    /// `may_take` says whether memory may still be taken, so that calls that have slept cannot
+    /// use up what their caller keeps. It is asked before each buffer, and before an object that
+    /// cannot be refused once the disk has been read for it; `false` is `NoMemory`.
+    pub fn mount(
+        disk: Arc<dyn BlockDevice>,
+        may_take: fn() -> bool,
+    ) -> Result<Arc<Self>, MountError> {
         let capacity = disk.capacity();
         let first = SUPERBLOCK_AT / SECTOR_SIZE as u64;
         if capacity < first + (SUPERBLOCK_LEN / SECTOR_SIZE) as u64 {
             return Err(MountError::NotExt2);
         }
+        if !may_take() {
+            return Err(MountError::NoMemory);
+        }
         let mut sb = buffer(SUPERBLOCK_LEN).map_err(|_| MountError::NoMemory)?;
         disk.read(first, &mut sb).map_err(MountError::Io)?;
-        let volume = Volume::parse(disk, &sb)?;
+        let volume = Volume::parse(disk, &sb, may_take)?;
         Ok(Arc::new(Self {
             volume: Arc::new(volume),
         }))
@@ -212,7 +239,11 @@ impl Ext2 {
 
 impl Volume {
     /// Spec, "Superblock" and the sections of each field.
-    fn parse(disk: Arc<dyn BlockDevice>, sb: &[u8]) -> Result<Self, MountError> {
+    fn parse(
+        disk: Arc<dyn BlockDevice>,
+        sb: &[u8],
+        may_take: fn() -> bool,
+    ) -> Result<Self, MountError> {
         use MountError::BadGeometry;
         let short = |_| BadGeometry("short superblock");
         let word = |at| le32(sb, at).map_err(short);
@@ -298,6 +329,7 @@ impl Volume {
             filetype: incompatible & INCOMPAT_FILETYPE != 0,
             inode_tables,
             keeping: AtomicUsize::new(0),
+            may_take,
         })
     }
 }
@@ -308,6 +340,8 @@ impl vfs::FileSystem for Ext2 {
         if vfs::Inode::metadata(&root).kind != vfs::Kind::Directory {
             return Err(Error::Corrupt);
         }
+        // As in `lookup`.
+        self.volume.ask()?;
         Ok(Arc::new(root))
     }
 }

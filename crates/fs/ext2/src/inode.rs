@@ -8,7 +8,7 @@ use core::sync::atomic::Ordering;
 use blockdev::SECTOR_SIZE;
 use vfs::{DirEntry, Error, Kind, Metadata};
 
-use crate::{Volume, buffer, le16, le32};
+use crate::{Volume, le16, le32};
 
 /// Spec, "i_block": 12 direct blocks, then single, double and triple indirect.
 const DIRECT: u64 = 12;
@@ -146,7 +146,7 @@ impl Inode {
             self.volume.check_block(block)?;
             if *held != block {
                 if data.is_empty() {
-                    *data = buffer(self.volume.block_size as usize)?;
+                    *data = self.volume.block_buffer()?;
                 }
                 // Not valid while it is being overwritten.
                 *held = 0;
@@ -167,7 +167,7 @@ impl Inode {
     /// Reads all of disk block `block` into `cursor.data`.
     pub(crate) fn load_block(&self, cursor: &mut Cursor, block: u32) -> Result<(), Error> {
         if cursor.data.is_empty() {
-            cursor.data = buffer(self.volume.block_size as usize)?;
+            cursor.data = self.volume.block_buffer()?;
         }
         self.volume
             .read_disk(self.volume.sector_of(block), &mut cursor.data)
@@ -255,7 +255,11 @@ impl vfs::Inode for Inode {
             return Err(Error::NotDirectory);
         }
         let number = self.find(name)?.ok_or(Error::NotFound)?;
-        Ok(Arc::new(Self::load(&self.volume, number)?))
+        let found = Self::load(&self.volume, number)?;
+        // The disk has been read for it. The `Arc`, and the `Box` of a reader that may follow
+        // with no disk read between, cannot be refused: asked here.
+        self.volume.ask()?;
+        Ok(Arc::new(found))
     }
 
     fn reader(self: Arc<Self>) -> Box<dyn vfs::Reader> {
@@ -414,7 +418,7 @@ mod tests {
             reads: AtomicU32::new(0),
             fail: AtomicU32::new(u32::MAX),
         });
-        let fs = Ext2::mount(disk.clone()).unwrap();
+        let fs = Ext2::mount(disk.clone(), || true).unwrap();
         (disk, fs)
     }
 

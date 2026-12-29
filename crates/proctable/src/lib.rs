@@ -617,6 +617,12 @@ impl<P, S: Copy + BySignal, T: Copy, M, A: Asked> Table<P, S, T, M, A> {
         Some((self.remove(pid)?, status))
     }
 
+    /// The bytes of heap that [`Self::add`] to `pid` takes now, for a caller that asks for them
+    /// before it.
+    pub fn add_growth(&self, pid: Pid) -> usize {
+        self.entry(pid).map_or(0, |e| e.members.growth())
+    }
+
     /// Adds a member to a running process; `limit` is the most it may have. `tid_address` is kept
     /// for [`Self::tid_address`]. It blocks the signals that the thread `by`, which makes it, does.
     /// What is refused comes back.

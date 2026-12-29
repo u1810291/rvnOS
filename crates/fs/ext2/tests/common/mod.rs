@@ -140,7 +140,7 @@ impl BlockDevice for TestDisk {
 }
 
 pub fn mount_bytes(data: Vec<u8>) -> Result<Arc<Ext2>, MountError> {
-    Ext2::mount(Arc::new(RamDisk::from_bytes(data)))
+    Ext2::mount(Arc::new(RamDisk::from_bytes(data)), || true)
 }
 
 pub fn mount(name: &str) -> Arc<Ext2> {

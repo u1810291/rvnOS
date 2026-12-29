@@ -871,6 +871,22 @@ const HEAP_RESERVE_FRACTION: u64 = 8;
 /// still refused, so that they cannot use up all of the reserve.
 const COPY_RESERVE_FRACTION: u64 = 16;
 
+/// Whether a list may grow by `bytes`: the reserve is there after it. 0, for a list that has room,
+/// takes nothing and is never refused.
+fn may_grow(bytes: usize) -> bool {
+    bytes == 0 || heap_leaves(bytes as u64, HEAP_RESERVE_FRACTION)
+}
+
+/// Room for `more` entries in `list`, asked for before it is taken: a `Vec` doubles.
+fn room_for<T>(list: &mut Vec<T>, more: usize) -> Result<(), UserMapError> {
+    let (need, held) = (list.len() + more, list.capacity());
+    if need > held && !may_grow(need.max(2 * held).max(4) * size_of::<T>()) {
+        return Err(UserMapError::OutOfMemory);
+    }
+    list.try_reserve(more)
+        .map_err(|_| UserMapError::OutOfMemory)
+}
+
 /// Pages mapped, unmapped or shared by `fork` per critical section, which masks IRQs.
 const BATCH: usize = 16;
 
@@ -1019,9 +1035,7 @@ impl AddressSpace {
         attrs: Attributes,
     ) -> Result<(), UserMapError> {
         self.frames.with(|f| {
-            f.pages
-                .try_reserve(batch.len())
-                .map_err(|_| UserMapError::OutOfMemory)?;
+            room_for(&mut f.pages, batch.len())?;
             let at = f.pages.partition_point(|p| p.va < va);
             let old = f.pages.len();
             let result = (va..)
@@ -1029,9 +1043,7 @@ impl AddressSpace {
                 .zip(batch.iter_mut().map_while(Option::take))
                 .try_for_each(|(va, page)| {
                     // At most three new tables, recorded as they are made.
-                    f.tables
-                        .try_reserve(3)
-                        .map_err(|_| UserMapError::OutOfMemory)?;
+                    room_for(&mut f.tables, 3)?;
                     let tables = &mut f.tables;
                     let mut memory = PhysTables {
                         alloc: || {
@@ -1092,9 +1104,7 @@ impl AddressSpace {
                 return Err(UserMapError::TooManyShared);
             }
             // The level-3 tables of the range, one more at either end, and those above them.
-            f.tables
-                .try_reserve(pages / ENTRIES + 6)
-                .map_err(|_| UserMapError::OutOfMemory)?;
+            room_for(&mut f.tables, pages / ENTRIES + 6)?;
             let tables = &mut f.tables;
             let mut memory = PhysTables {
                 alloc: || {
@@ -1133,7 +1143,12 @@ impl AddressSpace {
             .ok_or(UserMapError::NoRoom)?;
         let va = self
             .frames
-            .with(|f| f.window.insert(bytes))
+            .with(|f| {
+                if !may_grow(f.window.growth()) {
+                    return Err(WindowError::NoMemory);
+                }
+                f.window.insert(bytes)
+            })
             .map_err(|e| match e {
                 WindowError::Invalid => UserMapError::BadRange,
                 WindowError::Full => UserMapError::NoRoom,
@@ -1164,6 +1179,9 @@ impl AddressSpace {
                 return Err(UserMapError::NotMapped);
             }
             // Now, so that nothing can fail half way.
+            if !may_grow(f.window.growth()) {
+                return Err(UserMapError::OutOfMemory);
+            }
             f.window
                 .reserve_split()
                 .map_err(|_| UserMapError::OutOfMemory)
@@ -1231,11 +1249,15 @@ impl AddressSpace {
     /// left read-only although writable by intent, which the write-fault path repairs.
     pub fn fork(&self) -> Result<Arc<AddressSpace>, UserMapError> {
         let child = Self::try_new(ASIDS_KEPT_FOR_THE_KERNEL)?;
-        let (count, window) = self.frames.with(|f| (f.pages.len(), f.window.try_clone()));
-        let window = window.map_err(|_| UserMapError::OutOfMemory)?;
-        // The child's whole list at once: what a big program takes of the heap is refused here,
-        // and the heap left after it must still hold the reserve. A page itself is not copied:
-        // sharing it only raises its count.
+        // The child's whole list at once and its ranges: what a big program takes of the heap is
+        // refused here, before it is taken, unless the reserve is there after it. A page itself is
+        // not copied: sharing it only raises its count.
+        let (count, window) = self.frames.with(|f| {
+            let bytes = f.pages.len() * size_of::<Mapped>() + f.window.size();
+            let window = may_grow(bytes).then(|| f.window.try_clone().ok());
+            (f.pages.len(), window.flatten())
+        });
+        let window = window.ok_or(UserMapError::OutOfMemory)?;
         child
             .frames
             .with(|c| {
@@ -1243,9 +1265,6 @@ impl AddressSpace {
                 c.pages.try_reserve_exact(count)
             })
             .map_err(|_| UserMapError::OutOfMemory)?;
-        if heap_below(HEAP_RESERVE_FRACTION) {
-            return Err(UserMapError::OutOfMemory);
-        }
         let mut next = 0;
         let result = loop {
             match self.share(&child, &mut next) {
@@ -1267,13 +1286,7 @@ impl AddressSpace {
                 let rest = &parent.pages[at..];
                 let batch = &rest[..rest.len().min(BATCH)];
                 // Room again, should the list have grown since it was counted.
-                let grows = c.pages.capacity() - c.pages.len() < batch.len();
-                c.pages
-                    .try_reserve(batch.len())
-                    .map_err(|_| UserMapError::OutOfMemory)?;
-                if grows && heap_below(HEAP_RESERVE_FRACTION) {
-                    return Err(UserMapError::OutOfMemory);
-                }
+                room_for(&mut c.pages, batch.len())?;
                 for p in batch {
                     let mut attrs = p.attrs;
                     if attrs.writable {
@@ -1281,9 +1294,7 @@ impl AddressSpace {
                         paging::protect_page(&mut user_tables(), self.root, p.va, attrs)
                             .map_err(|_| UserMapError::Unmapped)?;
                     }
-                    c.tables
-                        .try_reserve(3)
-                        .map_err(|_| UserMapError::OutOfMemory)?;
+                    room_for(&mut c.tables, 3)?;
                     let tables = &mut c.tables;
                     let mut memory = PhysTables {
                         alloc: || {

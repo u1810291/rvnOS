@@ -34,7 +34,11 @@ const PAUSED_ROUNDS: &str = "100";
 /// The pause for calls that must start again: longer than the 1 ms after which the other thread
 /// of `user again` changes the IDs.
 const AGAIN_PAUSE_US: u64 = 3000;
-const AGAIN: [&[u8]; 3] = [b"open", b"spawn", b"exec"];
+const AGAIN: [&[u8]; 4] = [b"open", b"spawn", b"exec", b"refused"];
+/// The pause for `refused`, in which the other thread changes the IDs once: longer than a time
+/// slice of 2 ticks of 10 ms. On one CPU the caller, itself woken from the disk, is not displaced
+/// by that thread before its slice ends.
+const REFUSED_PAUSE_US: u64 = 50_000;
 /// Events queued for `user devices`, one for each read it is allowed.
 const ALLOWED_READS: usize = 2;
 /// Bytes of the long write of `user console-race`, and the chunk of `write_console`: at most
@@ -62,7 +66,11 @@ impl Drop for Paused {
 
 /// `user again CALL`, during which that call must have started again.
 fn again(cpu: usize, call: &[u8]) -> Result<(), String> {
-    let _pause = Paused::new(AGAIN_PAUSE_US);
+    let us = match call {
+        b"refused" => REFUSED_PAUSE_US,
+        _ => AGAIN_PAUSE_US,
+    };
+    let _pause = Paused::new(us);
     let before = process::RESTARTS.load(Ordering::Relaxed);
     run(cpu, &[b"again", call])?;
     if process::RESTARTS.load(Ordering::Relaxed) == before {
@@ -411,13 +419,14 @@ fn table(cpu: usize) -> Result<(), String> {
 }
 
 /// What `user-recovery` uses up, one after the other, and with how many users from [`FIRST`] on.
-const CASES: [(&str, u32); 6] = [
+const CASES: [(&str, u32); 7] = [
     ("entries", 4),
     ("threads", 2),
     ("asids", 3),
     ("heap", 2),
     ("frames", 6),
     ("pipes", 4),
+    ("readers", 2),
 ];
 const FIRST: u32 = 1001;
 /// The most `kill user` may take to end all of them.
@@ -462,7 +471,7 @@ fn used_up(what: &str, users: &Range<u32>) -> bool {
         // These do not reach the limit of ASIDs by themselves: the test holds the rest.
         "asids" => running_of(users) == users.len() * USER_PROCESSES,
         // Whole blocks count, not bytes: pipes leave gaps in which nothing of the kernel fits.
-        "heap" => crate::memory::heap_is_low(),
+        "heap" | "readers" => crate::memory::heap_is_low(),
         "frames" => kcore::mm::frame_stats().0 < FRAMES_LEFT,
         _ => crate::pipe::new().is_none(),
     }
@@ -537,6 +546,9 @@ fn use_up(cpu: usize, what: &'static str, count: u32) -> Result<Used, String> {
     if what == "heap" {
         sched::sleep_ms(500); // they go on to take what the reserve still holds
     }
+    if what == "readers" {
+        sched::sleep_ms(3000); // the readers go on against the full heap
+    }
     used.processes = processes().count();
     used.threads = system_threads();
     used.heap_free = kcore::mm::heap_stats().0;
@@ -593,13 +605,35 @@ fn listing_allocates(cpu: usize) -> Result<(), String> {
     }
 }
 
+/// The run queues keep room for the most threads a CPU has had at once, and how those of
+/// `readers` fall on the CPUs differs from run to run: each CPU has this many once, before what is
+/// compared.
+fn grow_run_queues() -> Result<(), String> {
+    const PER_CPU: usize = 200;
+    fn nap(_: usize) {
+        sched::sleep_ms(1000);
+    }
+    let before = system_threads();
+    let cpus = (0..crate::smp::cpus().len()).filter(|&cpu| crate::smp::is_ready(cpu));
+    for cpu in cpus {
+        let made = (0..PER_CPU)
+            .filter_map(|_| sched::spawn(cpu, sched::PRIO_NORMAL, "queued", nap, 0))
+            .count();
+        let gone = wait_until(LIMIT_MS, || system_threads() == before);
+        if made != PER_CPU || !gone {
+            return Err(format!("CPU {cpu}: {made} threads made, all gone {gone}"));
+        }
+    }
+    Ok(())
+}
+
 /// Row `user-recovery`.
 fn recovery(r: &mut Results, cpu: usize, threads: bool) {
     let listing = listing_allocates(cpu);
     let cases = || {
         CASES
             .into_iter()
-            .filter(|&(what, _)| threads || what != "threads")
+            .filter(|&(what, _)| threads || !matches!(what, "threads" | "readers"))
     };
     let mut found = [Used::default(); CASES.len()];
     let mut round = || -> Result<_, String> {
@@ -612,7 +646,7 @@ fn recovery(r: &mut Results, cpu: usize, threads: bool) {
         Ok((kept, counts, open))
     };
     // The first round also grows what the kernel keeps: the table and the queues.
-    let lost = round().and_then(|before| {
+    let lost = grow_run_queues().and_then(|()| round()).and_then(|before| {
         let after = round()?;
         if before == after {
             Ok(())
@@ -628,7 +662,7 @@ fn recovery(r: &mut Results, cpu: usize, threads: bool) {
         "user-recovery",
         listing.is_ok() && lost.is_ok(),
         format_args!(
-            "ordinary users use up each of these, ps and the kernel's program work, kill user ends them all within {GONE_MS} ms, a pipeline of user 1000 runs, nothing is lost: {lost:?}; ps and threads without allocation: {listing:?}; {numbers:?}"
+            "ordinary users use up each of these, ps works, the kernel's program works with entries and ASIDs used up and is refused with the heap full, kill user ends them all within {GONE_MS} ms, a pipeline of user 1000 runs, nothing is lost: {lost:?}; ps and threads without allocation: {listing:?}; {numbers:?}"
         ),
     );
 }

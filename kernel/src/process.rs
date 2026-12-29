@@ -743,6 +743,8 @@ fn start(
         Start::Forked(_, key) => Some(key),
         _ => None,
     };
+    // The thread and its records cannot be refused, and the program's load has slept.
+    heap_reserve()?;
     let lock = SleepLock::new();
     lock.install(());
     let lock = TryArc::try_new(lock).map_err(|_| SpawnError::NoMemory)?;
@@ -1039,7 +1041,18 @@ pub(crate) fn object(fd: u32) -> Result<Object, vfs::Error> {
 pub(crate) fn add_object(object: &Object) -> Result<u32, vfs::Error> {
     // The table gets a clone: a refused one only drops a count under the lock, and the object
     // itself closes in the caller.
-    with_files(|files| files.insert(object.clone()))
+    with_files(|files| {
+        room_for_descriptor(files, None)?;
+        files.insert(object.clone())
+    })
+}
+
+/// Refuses, before the table takes it, growth that would leave less than the heap's reserve.
+fn room_for_descriptor(files: &Descriptors<Object>, number: Option<u32>) -> Result<(), vfs::Error> {
+    if !memory::may_grow(files.growth(number)) {
+        return Err(vfs::Error::NoMemory);
+    }
+    Ok(())
 }
 
 /// [`add_object`] if the IDs of the process are still those that `seen` was given with, in one step
@@ -1051,7 +1064,7 @@ pub(crate) fn add_object_unchanged(object: &Object, seen: Changes) -> Result<u32
             return Err(Refused::Changed);
         }
         let files = &mut p.get_mut(pid).ok_or(sys::EBADF)?.files;
-        let added = files.insert(object.clone());
+        let added = room_for_descriptor(files, None).and_then(|()| files.insert(object.clone()));
         Ok(added.map_err(crate::files::errno)?)
     })
 }
@@ -1078,6 +1091,7 @@ pub(crate) fn dup(old: u32, new: u32) -> Result<Option<Object>, vfs::Error> {
         if old == new {
             return Ok(None);
         }
+        room_for_descriptor(files, Some(new))?;
         files.set(new, object)
     })
 }
@@ -1321,6 +1335,8 @@ fn sys_fork(frame: &TrapFrame) -> Result<i64, i64> {
         // before a `set_ids` of another thread, or all from after it. Lock order: this one, then
         // `PROCS`.
         let _unchanging = lock.lock();
+        // Asked again: others may have filled the heap while this one slept for the lock.
+        heap_reserve().map_err(SpawnError::errno)?;
         let child = aspace.fork().map_err(|e| SpawnError::from(e).errno())?;
         race_pause(false);
         let (name, files, leaving) = PROCS.with(|p| {
@@ -1433,6 +1449,9 @@ fn sys_thread_create(
         tls,
     });
     let (key, name) = PROCS.with(|p| {
+        if !memory::may_grow(p.add_growth(me.pid)) {
+            return Err(sys::ENOMEM);
+        }
         let key = p
             .add(me.pid, me.key, start, tid_address, thread_limit())
             .map_err(|(e, _)| match e {
@@ -1706,6 +1725,8 @@ fn read_input(buf: u64, max: u64) -> i64 {
 /// [`crate::inputs::read`] says; callers inside the kernel pass `|| true`.
 pub(crate) fn take_input(max: u64, allowed: impl Fn() -> bool) -> Result<(usize, Vec<u8>), i64> {
     let max = (max as usize).min(MAX_INPUT_EVENTS);
+    // Small, and not asked of the heap's reserve: the owner of the screen must go on when others
+    // have filled the heap.
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(max * INPUT_EVENT_SIZE)

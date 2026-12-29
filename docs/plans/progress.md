@@ -10,7 +10,8 @@ whenever a step ends. Details are in the linked documents.
 **P3 is finished and in `main`** (#41, #42), and so are the faster `exec` and the system calls without shared locks (#43).
 
 **Working on:** P4, users and permissions, on `feat/p4-users`. The
-[design](../design/users-and-permissions.md) is approved. Steps 1 to 4 of 5 are done; step 5 (full suite, measurements, review) is next.
+[design](../design/users-and-permissions.md) is approved. Steps 1 to 4 of 5 are done. Of step 5 the independent review and its
+fixes are done; the full suite and the measurements are left.
 
 | Work | Branch | State |
 |---|---|---|

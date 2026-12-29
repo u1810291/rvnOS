@@ -193,7 +193,7 @@ impl Synth {
             reads: AtomicU32::new(0),
             fail_from: AtomicU32::new(u32::MAX),
         });
-        let fs = Ext2::mount(disk.clone()).unwrap();
+        let fs = Ext2::mount(disk.clone(), || true).unwrap();
         (disk, fs)
     }
 }

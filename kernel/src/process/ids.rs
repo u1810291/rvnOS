@@ -36,7 +36,8 @@ impl From<SpawnError> for Refused {
 }
 
 /// Runs `attempt` with the IDs of the process as they are now, and again whenever it finds that they
-/// have changed before it took effect. An attempt that says so has changed nothing yet.
+/// have changed before it took effect, or gives an errno after they have. An attempt that does
+/// either has changed nothing yet.
 ///
 /// It ends: each repetition needs another successful `set_ids`, and after user 0 is given up there is
 /// none. A thread that must leave meanwhile gets `EINTR` instead of a new attempt.
@@ -48,8 +49,11 @@ pub(crate) fn with_ids<T>(
         let (ids, seen) = PROCS.with(|p| p.credentials(me.pid)).ok_or(sys::EINVAL)?;
         match attempt(&ids, seen) {
             Ok(done) => return Ok(done),
-            Err(Refused::Errno(errno)) => return Err(errno),
-            Err(Refused::Changed) => {
+            // A refusal judged by IDs that are gone may be wrong now: again, as after `Changed`.
+            Err(Refused::Errno(errno)) if PROCS.with(|p| p.unchanged(me.pid, seen)) => {
+                return Err(errno);
+            }
+            Err(Refused::Errno(_) | Refused::Changed) => {
                 RESTARTS.fetch_add(1, Ordering::Relaxed);
             }
         }

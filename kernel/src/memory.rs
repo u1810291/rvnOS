@@ -18,6 +18,12 @@ pub fn heap_is_low() -> bool {
     kcore::mm::heap_below(HEAP_RESERVE_FRACTION)
 }
 
+/// Whether a list may grow by `bytes` for a program: the reserve is there after it. 0, for a
+/// list that has room, takes nothing and is never refused.
+pub fn may_grow(bytes: usize) -> bool {
+    bytes == 0 || kcore::mm::heap_leaves(bytes as u64, HEAP_RESERVE_FRACTION)
+}
+
 /// An empty buffer with room for `size` bytes, for sizes a program or a disk chooses; `None`
 /// if the heap left after it would go below the reserve.
 ///

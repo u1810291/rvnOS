@@ -86,7 +86,7 @@ fn a_fork_takes_the_ids_of_the_step_that_adds() {
 }
 
 #[test]
-fn an_open_is_wholly_before_a_change_or_starts_again() {
+fn unchanged_says_whether_the_ids_changed_since_they_were_looked_at() {
     for when in WHEN {
         let mut t = T::new();
         let (p, a) = start(&mut t, 0);

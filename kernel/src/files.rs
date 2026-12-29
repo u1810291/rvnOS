@@ -104,8 +104,10 @@ fn try_open(path: u64, len: u64, flags: u64) -> Result<i64, i64> {
     let mut name = buffer(len as usize)?;
     kcore::user::copy_from_user(&mut name, path).map_err(|_| sys::EFAULT)?;
     process::with_ids(|who, seen| {
-        let file = crate::fs::open(&name, who, Access::Read).map_err(errno)?;
+        let file = crate::fs::open(&name, who, Access::Read);
+        // Before a refusal too: it was judged by the IDs as well.
         process::race_pause(true);
+        let file = file.map_err(errno)?;
         // If the table is full or the IDs have changed, the file closes here, outside its lock.
         let fd = process::add_object_unchanged(&Object::File(file), seen)?;
         Ok(i64::from(fd))

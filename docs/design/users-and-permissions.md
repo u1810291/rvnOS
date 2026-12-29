@@ -187,6 +187,10 @@ copied. Accounts of memory per user are not needed for what P4 protects, so they
 - **The heap's reserve counts whole free blocks of 2 KiB**, not free bytes. An address space, a thread and map nodes are allocated
   without a way to be refused, and each fits a block (checked when the kernel is built). Measured before that: users who only
   made pipes and forked left 531 KiB free, more than the reserve, but no piece larger than 512 bytes, and the kernel panicked.
+- **Who asks the reserve, and when.** Lists that grow ask for 1/8 of the heap to be left, before they take the memory. What cannot be
+  refused asks again after the last sleep before it. ext2, whose buffers are held while the disk works, stops at 1/16. Without this,
+  readers of a large file took the usable reserve down to 0 bytes in one of three boots (without a panic); with it about 250 KiB stayed.
+  Small buffers of a single call that can be refused do not ask: the registers and descriptors of `fork`, arguments, paths, waiters.
 
 **So recovery means ending processes, not starting one.** Ending one allocates nothing.
 

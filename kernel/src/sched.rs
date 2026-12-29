@@ -136,7 +136,13 @@ fn spawn_inner(
     arg: usize,
     memory: Memory,
 ) -> Option<Tid> {
-    SCHED.with(|s| {
+    // If nothing is started, kept until the lock is free: dropping the last reference to an address
+    // space frees all of it, which is too long to do with the lock held and IRQs masked.
+    let mut kept = match &memory {
+        Memory::Kernel => None,
+        Memory::User(a) | Memory::Forked(a) => Some(a.clone()),
+    };
+    let spawned = SCHED.with(|s| {
         let s = s.as_mut()?;
         // Create the context before the thread becomes runnable, under the scheduler lock,
         // so no CPU can pick it up half-built.
@@ -151,9 +157,14 @@ fn spawn_inner(
         s.add_claimed(tid, cpu, priority, idle).ok()?;
         START.with(|m| m.insert(tid, (f, arg)));
         NAMES.with(|n| n.insert(tid, name));
+        // Before the thread can run: from then on only its process holds its memory, which `exec`
+        // relies on to give up the screen. `ctx` has a reference, so nothing is freed here.
+        kept = None;
         s.attach(tid, ctx).ok()?;
         Some(tid)
-    })
+    });
+    drop(kept);
+    spawned
 }
 
 /// Starts `f(arg)` in a new kernel thread on `cpu` at `priority` (0 = highest).

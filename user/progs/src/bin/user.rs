@@ -80,6 +80,7 @@ fn main() -> i64 {
             Some(b"open") => opens_again(),
             Some(b"spawn") => spawns_again(),
             Some(b"exec") => execs_again(),
+            Some(b"refused") => refused_again(),
             _ => 99,
         },
         Some(b"files") => perm::files(),
@@ -412,6 +413,31 @@ fn opens_again() -> i64 {
         sys::close(fd as u64);
         0
     })
+}
+
+fn refused_again() -> i64 {
+    // A refusal is judged by the IDs too: user 0 finds no such file below /perm/closed, and a
+    // user may not look. With the IDs dropped during the call, the first must not come out.
+    in_child(|| {
+        let Ok(stack) = Mapping::new(STACK) else {
+            return 78;
+        };
+        expect!(79, thread::spawn(drops_soon, &stack, 0).is_ok(), true);
+        while DROPPING.load(Ordering::Acquire) == 0 {
+            sys::yield_now();
+        }
+        expect!(80, sys::open("/perm/closed/missing"), sys::EACCES);
+        0
+    })
+}
+
+static DROPPING: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn drops_soon(_: u64) -> ! {
+    DROPPING.store(1, Ordering::Release);
+    sys::sleep_ms(1);
+    become_user(1000);
+    thread::exit()
 }
 
 fn spawns_again() -> i64 {

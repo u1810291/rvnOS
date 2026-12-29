@@ -46,7 +46,7 @@ fn run(data: &Arc<Vec<u8>>, changed: Option<(usize, u8)>) -> u32 {
     let disk = TestDisk::new(data.clone(), changed);
     // Cuts an endless loop short; the assertion below then fails.
     disk.fail_from.store(REQUESTS, Ordering::Relaxed);
-    if let Ok(fs) = Ext2::mount(disk.clone())
+    if let Ok(fs) = Ext2::mount(disk.clone(), || true)
         && let Ok(root) = fs.root()
     {
         visit(&root, 4);

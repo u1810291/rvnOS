@@ -34,7 +34,10 @@ pub fn mount_root(value: Option<&str>) {
         kprintln!("boot: no root filesystem: no disk {number}");
         return;
     };
-    match ext2::Ext2::mount(disk) {
+    // What ext2 takes after it has read the disk may go further down than what a program asks
+    // for, but not to the end of the heap.
+    let may_take = || !kcore::mm::heap_below(16);
+    match ext2::Ext2::mount(disk, may_take) {
         Ok(fs) => {
             let fs: Arc<dyn FileSystem> = fs;
             let old = ROOT.with(|root| root.replace(fs));
@@ -61,6 +64,10 @@ pub fn lookup(path: &[u8], who: &Credentials) -> Result<Arc<dyn Inode>, Error> {
 /// ([`Access::Execute`] for a program to load).
 pub fn open(path: &[u8], who: &Credentials, access: Access) -> Result<Arc<File>, Error> {
     let open = OpenFile::open(lookup(path, who)?, who, access)?;
+    // The `Arc` below cannot be refused.
+    if crate::memory::heap_is_low() {
+        return Err(Error::NoMemory);
+    }
     let lock = SleepLock::new();
     lock.install(open);
     OPEN_FILES.fetch_add(1, Ordering::Relaxed);

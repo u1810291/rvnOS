@@ -171,6 +171,15 @@ impl<S: Copy + BySignal, T: Copy, M, A: Asked> Members<S, T, M, A> {
         }
     }
 
+    /// The bytes of heap that one more member takes now, 0 while there is room.
+    pub fn growth(&self) -> usize {
+        let held = self.list.capacity();
+        if self.list.len() < held {
+            return 0;
+        }
+        (2 * held).max(4) * size_of::<Member<T, M, A>>()
+    }
+
     /// The new member blocks the signals that the member `by` does. `user_full`: the process's
     /// user may have no more threads.
     pub fn add(
