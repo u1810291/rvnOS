@@ -9,7 +9,8 @@
 //! another thread of it opens a file of user 0, or executes or spawns a program of user 0. signal:
 //! who may signal whom. limit THREADS: the processes and threads of one user. table: users fill the
 //! table up to its reserve, and wait for signal 15 to leave it. same, inherited, kept, check,
-//! root-spawned and root-exec are the programs it starts.
+//! root-spawned and root-exec are the programs it starts. devices, screen, console and what else
+//! uses the screen, the input and the console are in ../devices.rs.
 
 #![no_std]
 #![no_main]
@@ -27,6 +28,9 @@ use signals::*;
 
 #[path = "../perm.rs"]
 mod perm;
+
+#[path = "../devices.rs"]
+mod devices;
 
 ulib::entry!(main);
 
@@ -85,6 +89,7 @@ fn main() -> i64 {
                 Some(b"open") => Form::Open,
                 Some(b"exec") => Form::Exec,
                 Some(b"spawn-root") => Form::SpawnRoot,
+                Some(b"map") => Form::Map,
                 _ => return 99,
             };
             let rounds = args.next().and_then(ulib::decimal).unwrap_or(0);
@@ -101,6 +106,15 @@ fn main() -> i64 {
             }
         }
         Some(b"table") => table(),
+        Some(b"devices") => devices::devices(),
+        Some(b"screen") => devices::screen(),
+        Some(b"screen-lost") => devices::probe(sys::EPERM),
+        Some(b"screen-root") => devices::probe(0),
+        Some(b"screen-exec") => devices::after_exec(),
+        Some(b"sleeper") => devices::sleeper(),
+        Some(b"next") => devices::next(),
+        Some(b"console") => devices::console(),
+        Some(b"console-race") => devices::console_race(args.next().and_then(ulib::decimal)),
         Some(b"same") => same(),
         Some(b"inherited") => inherited(),
         Some(b"kept") => kept(),
@@ -490,6 +504,7 @@ enum Form {
     Open,
     Exec,
     SpawnRoot,
+    Map,
 }
 /// How long thread A waits, in ticks of the counter.
 static DELAY: AtomicU64 = AtomicU64::new(0);
@@ -546,6 +561,11 @@ extern "C" fn drops(_: u64) -> ! {
         sys::dup(1, 0);
     }
     become_user(1000);
+    if form == Form::Map as u32 {
+        // Whether the screen was claimed before `set_ids` returned: if not, it never may be.
+        let owned = sys::fb_flush(0, 0, 1, 1) == 0;
+        HELD.store(u32::from(owned), Ordering::Relaxed);
+    }
     if form == Form::Open as u32 {
         let held = open_descriptors();
         HELD.store(held, Ordering::Relaxed);
@@ -578,6 +598,34 @@ fn opening() -> i64 {
         return 24;
     }
     10 + i64::from(HELD.load(Ordering::Relaxed) > 0) + 2 * i64::from(refused)
+}
+
+/// How long thread B of the `map` form waits before it maps, in ticks: 50 us, well within the
+/// delays of thread A, so that either may be first.
+fn map_after() -> u64 {
+    sys::clock_frequency() / 20_000
+}
+
+/// Thread B of the `map` form: maps the screen. 11 if it got it, and then thread A must have
+/// found it claimed, or 12 if refused, and then nothing is claimed; 26 and 27 if not so.
+fn mapping(yields: bool) -> i64 {
+    // With one CPU, thread A runs first only if this one lets it.
+    if yields {
+        sys::yield_now();
+    }
+    spin_for(map_after());
+    let mapped = sys::fb_map(ulib::fb::BASE);
+    while GONE.load(Ordering::Acquire) == 0 {
+        sys::yield_now();
+    }
+    let flushed = sys::fb_flush(0, 0, 1, 1);
+    match mapped {
+        stride if stride > 0 && HELD.load(Ordering::Relaxed) == 0 => 26,
+        stride if stride > 0 && flushed == 0 => 11,
+        sys::EPERM if flushed == sys::EBUSY => 12,
+        sys::EPERM => 27,
+        _ => 28,
+    }
 }
 
 /// One process of user 0 whose thread A drops it while this one, B, goes on as `form` says. 10,
@@ -616,6 +664,7 @@ fn drop_round(form: Form, length: Option<u64>, share: u64) -> i64 {
     GO.store(1, Ordering::Release);
     match form {
         Form::Open => return opening(),
+        Form::Map => return mapping(share % 2 == 1),
         Form::Exec => {
             // The program of user 0 exits with 11. A successful `exec` ends thread A.
             let refused = sys::exec("/perm/x-root", b"x-root\0root-exec\0") == sys::EACCES;
@@ -669,6 +718,8 @@ fn length_of(form: Form) -> u64 {
     };
     match form {
         Form::Fork => 0, // each round measures its own
+        // Not measured: what counts is which of the two threads takes the process's lock first.
+        Form::Map => 2 * map_after(),
         Form::Spawn => spawn("/bin/user", b"/bin/user\0check\0"),
         Form::Exec | Form::SpawnRoot => spawn("/perm/x-root", b"x-root\0root-spawned\0"),
         Form::Open => {
@@ -690,6 +741,7 @@ fn dropping(form: Form, rounds: u64) -> i64 {
         Form::Open => "open",
         Form::Exec => "exec",
         Form::SpawnRoot => "spawn-root",
+        Form::Map => "map",
     };
     // The range of the delays, which is steered but for `fork`: the length in a round can be several
     // times what it is when measured here.
@@ -704,7 +756,7 @@ fn dropping(form: Form, rounds: u64) -> i64 {
         let code = in_child(|| drop_round(form, (form != Form::Fork).then_some(length), share));
         if !(10..=13).contains(&code) {
             eprintln!(
-                "user: drop {name}: round {round} of {rounds} after {} ms, delay {share}/1000: {code} (22 the word, 23 the descriptor, 24 opened late, 25 root's program as another)",
+                "user: drop {name}: round {round} of {rounds} after {} ms, delay {share}/1000: {code} (22 the word, 23 the descriptor, 24 opened late, 25 root's program as another, 26 the screen claimed late)",
                 ms_since(started)
             );
             return 160;
@@ -714,7 +766,9 @@ fn dropping(form: Form, rounds: u64) -> i64 {
         users += u64::from(seen & 2 != 0);
         both += u64::from(seen == 3);
         // Towards a drop that comes after the child was made in a quarter of the rounds.
-        length = if seen & 1 != 0 {
+        length = if form == Form::Map {
+            measured
+        } else if seen & 1 != 0 {
             length - length * 3 / 64
         } else {
             (length + length / 64 + 1).min(measured * 16)

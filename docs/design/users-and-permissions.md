@@ -87,7 +87,7 @@ than 16 groups, an ID of `u32::MAX`, or anything but 0 in the fourth word. Place
 - [x] in the random test of the process table an ordinary process never changes its IDs, and every process it makes has the same ones
   (a child made before the change keeps user 0, see section 2);
 - [ ] bad arguments of `as` start nothing;
-- [ ] no escape byte of an ordinary program reaches the UART.
+- [x] no escape byte of an ordinary program reaches the UART.
 
 ## 2. One step for all threads
 
@@ -152,11 +152,11 @@ The change takes effect in step 4.
 
 **Accepted when** (`user-inherit`, `user-devices`)
 
-- [ ] every cell of the table has a check;
+- [x] every cell of the table has a check;
 - [x] a file of user 0 opened before the change stays readable, in a forked child too, while opening it again gives `EACCES`;
-- [ ] an owner of the screen that gave up user 0 can flush and read input; after `exec`, exit or kill it can do neither, and
+- [x] an owner of the screen that gave up user 0 can flush and read input; after `exec`, exit or kill it can do neither, and
   another process can claim the screen;
-- [ ] a reader asleep in `read_input` while its process gives up user 0 gets no event.
+- [x] a reader asleep in `read_input` while its process gives up user 0 gets no event.
 
 ## 4. Threat model and exhaustion
 

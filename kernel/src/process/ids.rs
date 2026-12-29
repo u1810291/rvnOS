@@ -59,6 +59,19 @@ pub(crate) fn with_ids<T>(
     }
 }
 
+/// Whether the process of the calling thread is of user 0 now. `false` for a thread without one.
+pub(crate) fn is_root() -> bool {
+    current_pid()
+        .and_then(|pid| PROCS.with(|p| p.credentials(pid)))
+        .is_some_and(|(ids, _)| ids.user() == 0)
+}
+
+/// Whether the calling program may read input: user 0 and the owner of the screen. Kernel threads
+/// do not come here. The two locks are taken one after the other.
+pub(crate) fn may_read_input() -> bool {
+    is_root() || current_pid().is_some_and(|pid| crate::displays::owner() == Some(pid))
+}
+
 /// The `get_ids` call.
 pub(super) fn get(buf: u64) -> Result<i64, i64> {
     let pid = current_pid().ok_or(sys::EINVAL)?;

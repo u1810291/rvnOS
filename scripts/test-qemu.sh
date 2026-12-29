@@ -210,11 +210,12 @@ fs_rows() { # reads $log
     signal-basic signal-registers signal-frame signal-sleep signal-child signal-family signal-job \
     signal-threads signal-nested signal-stack signal-end signal-leak \
     user-ids user-inherit user-signal user-files user-exec user-limit user-drop user-leak \
+    user-console \
     fs-unbind; do
     grep -q "TEST $test: PASS" "$log" || return 1
   done
   # Without a display these say they were skipped.
-  for test in exec-framebuffer fork-framebuffer map-framebuffer thread-framebuffer; do
+  for test in exec-framebuffer fork-framebuffer map-framebuffer thread-framebuffer user-devices; do
     if [[ $args == *--devices* ]]; then
       grep -q "TEST $test: PASS" "$log" || return 1
     else

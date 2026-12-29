@@ -184,7 +184,9 @@ fn try_write(fd: u64, buf: u64, len: u64) -> Result<i64, i64> {
     written.map(|n| n as i64)
 }
 
-/// Copies through the checked user-copy path.
+/// Copies through the checked user-copy path. A caller that is not user 0 gets printable text
+/// only, whoever opened the descriptor. That is judged for each chunk once it is copied, so after
+/// `set_ids` returns at most the chunk under way appears as it was.
 fn write_console(buf: u64, len: u64) -> Result<u64, i64> {
     let len = len.min(CONSOLE_MAX);
     let mut chunk = [0u8; 256];
@@ -193,6 +195,9 @@ fn write_console(buf: u64, len: u64) -> Result<u64, i64> {
         let n = (len - done).min(chunk.len() as u64) as usize;
         if kcore::user::copy_from_user(&mut chunk[..n], buf + done).is_err() {
             return partial(done, sys::EFAULT);
+        }
+        if !process::is_root() {
+            cmdline::to_printable(&mut chunk[..n]);
         }
         crate::console::write_bytes(&chunk[..n]);
         done += n as u64;

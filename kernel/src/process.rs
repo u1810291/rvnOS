@@ -100,16 +100,20 @@ pub const MAX_THREADS: usize = 64;
 /// walks them all.
 const MAX_SYSTEM_THREADS: usize = 512;
 
+pub(crate) use ids::is_root;
+
 /// The descriptors a program made with `spawn` gets from its parent: 0 to 2.
 const STANDARD: u32 = 3;
 
 pub mod sys {
     pub const EXIT: u64 = 0;
-    /// write(fd, buf, len): the bytes written, at most 4096 per call to the console. To a pipe all
-    /// of them, sleeping while it is full: pieces of up to 4096 bytes enter it whole, never
-    /// mixed with another's. `EPIPE` if its end to read is closed; an error after some pieces gives
-    /// the bytes of those instead, and so does a signal between two pieces. `EINTR` if the first
-    /// one waits for room and a signal is to be handled. `EBADF` for a file or the end to read.
+    /// write(fd, buf, len): the bytes written, at most 4096 per call to the console; from a caller
+    /// that is not user 0 the console gets `.` for every byte but printable ASCII, newline and tab,
+    /// whoever opened the descriptor. To a pipe all of them, sleeping while it is full: pieces of
+    /// up to 4096 bytes enter it whole, never mixed with another's. `EPIPE` if its end to read is
+    /// closed; an error after some pieces gives the bytes of those instead, and so does a signal
+    /// between two pieces. `EINTR` if the first one waits for room and a signal is to be handled.
+    /// `EBADF` for a file or the end to read.
     pub const WRITE: u64 = 1;
     pub const YIELD: u64 = 2;
     /// sleep_ms(ms): 0 after at least `ms` milliseconds, at most a minute; `EINTR` before that if
@@ -119,19 +123,24 @@ pub mod sys {
     /// read_input(buf, max): up to `max` 16-byte events (le16 type, le16 code, le32 value,
     /// le64 microseconds since kernel entry); blocks while there are none. Returns the
     /// count (0 after a wake-up without events), or `EINTR` if there are none and the thread has a
-    /// signal to handle.
+    /// signal to handle. `EPERM`, also for `read_input(NULL, 0)`, unless the caller is user 0 or
+    /// owns the screen: asked before each look at the queue and before the copy, so events already
+    /// taken are lost.
     pub const READ_INPUT: u64 = 5;
     /// display_info(): `width << 32 | height`.
     pub const DISPLAY_INFO: u64 = 6;
     /// fill_rect(x | y << 32, width | height << 32, 0x00RRGGBB): fills and shows a rectangle.
+    /// `EPERM` unless the caller is user 0.
     pub const FILL_RECT: u64 = 7;
     /// fb_map(va): maps the framebuffer read-write at page-aligned user address `va` and makes
     /// the caller the compositor. Returns the row stride in bytes; `EBUSY` if another process
     /// owns the framebuffer, `ENODEV` without a display. Pixels are 0x00RRGGBB little-endian
     /// u32s, `width * 4` bytes per row (see display_info). Released when the process ends.
+    /// `EPERM`, before any other error, unless the caller is user 0; an owner that gives up user 0
+    /// keeps the screen.
     pub const FB_MAP: u64 = 8;
     /// fb_flush(x | y << 32, width | height << 32): shows that rectangle of the framebuffer
-    /// (compositor only).
+    /// (compositor only, whatever its IDs; else `EBUSY`).
     pub const FB_FLUSH: u64 = 9;
     /// clock(which): 0 = the virtual counter (CNTVCT_EL0) in ticks, 1 = its frequency in Hz.
     /// EL0 cannot read the counter itself (CNTKCTL_EL1.EL0VCTEN stays 0), so benchmarks ask.
@@ -285,9 +294,9 @@ pub const SAME_CPU: usize = usize::MAX - 1;
 /// Threads one process may have (`threads=N`).
 static THREAD_LIMIT: AtomicUsize = AtomicUsize::new(MAX_THREADS);
 static FIRST_USER: AtomicBool = AtomicBool::new(true);
-/// Microseconds `open`, `spawn`, `fork` and `exec` spin between what they take of the process and
-/// the step that makes it count, for the tests (0: none): another thread then gets into that gap,
-/// which is too short to hit by chance.
+/// Microseconds `open`, `spawn`, `fork`, `exec` and `fb_map` spin between what they take of the
+/// process and the step that makes it count, for the tests (0: none): another thread then gets into
+/// that gap, which is too short to hit by chance.
 pub static RACE_PAUSE_US: AtomicU64 = AtomicU64::new(0);
 
 /// Spins for [`RACE_PAUSE_US`] with IRQs enabled, so that the CPU can switch to the other thread.
@@ -1661,12 +1670,16 @@ fn write(fd: u64, buf: u64, len: u64) -> i64 {
 }
 
 fn read_input(buf: u64, max: u64) -> i64 {
-    let (count, bytes) = match take_input(max) {
+    let (count, bytes) = match take_input(max, ids::may_read_input) {
         Ok(taken) => taken,
         Err(errno) => return errno,
     };
     if count == 0 {
         return 0; // also the presence check: read_input(NULL, 0)
+    }
+    // Rights may have gone since the events were taken: they are lost, not handed over.
+    if !ids::may_read_input() {
+        return sys::EPERM;
     }
     // Events already taken from the queue are lost if the copy faults, like a bad read()
     // buffer on Linux.
@@ -1678,16 +1691,18 @@ fn read_input(buf: u64, max: u64) -> i64 {
 
 /// The kernel side of `read_input`: takes up to `max` events from the queue and encodes them.
 /// `Err` is the errno to return. Both buffers are reserved before the first event leaves the
-/// queue, so a failed allocation (`ENOMEM`) loses nothing.
-pub(crate) fn take_input(max: u64) -> Result<(usize, Vec<u8>), i64> {
+/// queue, so a failed allocation (`ENOMEM`) loses nothing. `allowed` is asked as
+/// [`crate::inputs::read`] says; callers inside the kernel pass `|| true`.
+pub(crate) fn take_input(max: u64, allowed: impl Fn() -> bool) -> Result<(usize, Vec<u8>), i64> {
     let max = (max as usize).min(MAX_INPUT_EVENTS);
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(max * INPUT_EVENT_SIZE)
         .map_err(|_| sys::ENOMEM)?;
     let mut events = Vec::new();
-    match crate::inputs::read(&mut events, max) {
+    match crate::inputs::read(&mut events, max, allowed) {
         Ok(_) => {}
+        Err(crate::inputs::ReadError::NotAllowed) => return Err(sys::EPERM),
         Err(crate::inputs::ReadError::NoDevice) => return Err(sys::ENODEV),
         Err(crate::inputs::ReadError::NoMemory) => return Err(sys::ENOMEM),
         Err(crate::inputs::ReadError::Interrupted) => return Err(sys::EINTR),
@@ -1724,6 +1739,11 @@ fn fb_map(va: u64) -> i64 {
     };
     with_irqs(|| {
         let _unchanging = lock.lock();
+        // Under the lock, so that a `set_ids` is wholly before or after the check and the claim.
+        if !ids::is_root() {
+            return sys::EPERM;
+        }
+        race_pause(false);
         let fb = match crate::displays::claim(pid) {
             Ok(fb) => fb,
             Err(e) => return display_errno(e),
@@ -1777,6 +1797,9 @@ fn fb_flush(xy: u64, size: u64) -> i64 {
 }
 
 fn fill_rect(xy: u64, size: u64, color: u64) -> i64 {
+    if !ids::is_root() {
+        return sys::EPERM;
+    }
     if framebuffer_owner().is_some() {
         return sys::EBUSY; // the compositor draws the screen
     }

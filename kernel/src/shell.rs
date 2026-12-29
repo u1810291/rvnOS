@@ -127,11 +127,7 @@ fn print_file(path: &str) -> Result<(), vfs::Error> {
             return Ok(());
         }
         let chunk = buf.get_mut(..n).ok_or(vfs::Error::Io)?;
-        for b in chunk.iter_mut() {
-            if !matches!(*b, 0x20..=0x7e | b'\n' | b'\t') {
-                *b = b'.';
-            }
-        }
+        cmdline::to_printable(chunk);
         crate::console::write_bytes(chunk);
     }
 }

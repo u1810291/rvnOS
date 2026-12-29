@@ -12,6 +12,8 @@ use signal::Signal;
 use super::pipe::{known, no_pipe_left, others};
 use super::thread::no_thread_lost;
 use super::{exited, run_disk, spawn_disk};
+use crate::console;
+use crate::inputs;
 use crate::process::{self, Status};
 use crate::selftest::{Results, wait_until};
 
@@ -29,6 +31,14 @@ const PAUSED_ROUNDS: &str = "100";
 /// of `user again` changes the IDs.
 const AGAIN_PAUSE_US: u64 = 3000;
 const AGAIN: [&[u8]; 3] = [b"open", b"spawn", b"exec"];
+/// Events queued for `user devices`, one for each read it is allowed.
+const ALLOWED_READS: usize = 2;
+/// Bytes of the long write of `user console-race`, and the chunk of `write_console`: at most
+/// that much may still come as it was after `set_ids` returned.
+const LONG_WRITE: usize = 2048;
+const CHUNK: usize = 256;
+/// Rounds of `user console-race`.
+const RACE_ROUNDS: usize = 200;
 
 /// [`process::RACE_PAUSE_US`] is set while this lives.
 struct Paused;
@@ -74,12 +84,44 @@ pub(super) fn rows(r: &mut Results, cpu: usize, long: bool) {
             "every result of get_ids and set_ids, 16 groups, no way back after giving up user 0 by fork, spawn, exec or thread_create, all threads see a change at once, the record is copied once, open, spawn and exec each start again (threads {threads}): {ids:?}"
         ),
     );
-    let inherit = run(cpu, &[b"inherit"]);
+    let missing = missing_devices();
+    let inherit = run(cpu, &[b"inherit"]).and_then(|()| match missing {
+        Some(_) => Ok(()),
+        None => run(cpu, &[b"screen"]),
+    });
     r.check(
         "user-inherit",
         inherit.is_ok(),
         format_args!(
-            "descriptors 0 to 2 and above over set_ids, fork, spawn and exec, and close_from: {inherit:?}"
+            "descriptors 0 to 2 and above over set_ids, fork, spawn and exec, and close_from, and the same for the screen and the input (skipped: {}): {inherit:?}",
+            missing.unwrap_or("nothing")
+        ),
+    );
+    match missing {
+        Some(why) => r.skip("user-devices", why),
+        None => {
+            let checked = devices(cpu, threads);
+            r.check(
+                "user-devices",
+                checked.is_ok(),
+                format_args!(
+                    "an ordinary user gets EPERM from fb_map, fill_rect and read_input, EBUSY from fb_flush; an owner of the screen keeps it and its input, exit, kill and exec release it; a sleeping reader that loses user 0 gets EPERM and no event (threads {threads}): {checked:?}"
+                ),
+            );
+        }
+    }
+    let written = console_bytes(cpu).and_then(|()| {
+        if threads {
+            console_race(cpu)
+        } else {
+            Ok(String::from("no race with threads=1"))
+        }
+    });
+    r.check(
+        "user-console",
+        written.is_ok(),
+        format_args!(
+            "of an ordinary user only printable ASCII, newline and tab reach the console, through a descriptor of user 0 too, pipes carry all bytes, and after set_ids at most one chunk of a write comes as it was: {written:?}"
         ),
     );
     let signals = run(cpu, &[b"signal"]);
@@ -121,21 +163,21 @@ pub(super) fn rows(r: &mut Results, cpu: usize, long: bool) {
     }
     let rounds = format!("{}", if long { LONG_ROUNDS } else { ROUNDS });
     let from = kcore::timer::counter();
-    let dropped = FORMS
-        .into_iter()
+    let screen = crate::displays::size().map(|_| &b"map"[..]);
+    let forms = || FORMS.into_iter().chain(screen);
+    let dropped = forms()
         .try_for_each(|form| run(cpu, &[b"drop", form, rounds.as_bytes()]))
         .and_then(|()| {
             let _pause = Paused::new(DROP_PAUSE_US);
-            FORMS
-                .into_iter()
-                .try_for_each(|form| run(cpu, &[b"drop", form, PAUSED_ROUNDS.as_bytes()]))
+            forms().try_for_each(|form| run(cpu, &[b"drop", form, PAUSED_ROUNDS.as_bytes()]))
         });
     let ms = (kcore::timer::counter() - from) * 1000 / kcore::timer::frequency().max(1);
     r.check(
         "user-drop",
         dropped.is_ok(),
         format_args!(
-            "{rounds} rounds each of fork, spawn, open, exec and spawn of root's program as another thread gives up user 0, and {PAUSED_ROUNDS} with {DROP_PAUSE_US} us in the gap: no child of the new user finds a wiped word or a closed descriptor, no file opens later, root's program runs as root only; {ms} ms: {dropped:?}"
+            "{rounds} rounds each of fork, spawn, open, exec and spawn of root's program, and fb_map with a display ({}), as another thread gives up user 0, and {PAUSED_ROUNDS} with {DROP_PAUSE_US} us in the gap: no child of the new user finds a wiped word or a closed descriptor, no file opens later, root's program runs as root only, the screen is claimed before set_ids returns or not at all; {ms} ms: {dropped:?}",
+            screen.is_some()
         ),
     );
     let lost = no_thread_lost(|| {
@@ -154,6 +196,13 @@ pub(super) fn rows(r: &mut Results, cpu: usize, long: bool) {
         ] {
             run(cpu, args)?;
         }
+        if missing_devices().is_none() {
+            run(cpu, &[b"screen"])?;
+            run(cpu, &[b"drop", b"map", LEAK_ROUNDS])?;
+            devices(cpu, threads)?;
+        }
+        console_bytes(cpu)?;
+        console_race(cpu)?;
         AGAIN.iter().try_for_each(|call| again(cpu, call))
     });
     r.check(
@@ -163,6 +212,145 @@ pub(super) fn rows(r: &mut Results, cpu: usize, long: bool) {
             "every error of set_ids, EACCES on paths and from spawn and exec, EAGAIN at the limits and calls that start again, twice: no pipe, file, frame, heap byte, ASID, process or thread is lost; ms {lost:?}"
         ),
     );
+}
+
+/// Why the rows about the screen and the input cannot run.
+fn missing_devices() -> Option<&'static str> {
+    if crate::displays::size().is_none() {
+        Some("no display")
+    } else if !inputs::is_present() {
+        Some("no input device")
+    } else {
+        None
+    }
+}
+
+fn drain_input() {
+    let mut events = Vec::new();
+    while inputs::queued() > 0 && inputs::read(&mut events, 32, || true).is_ok() {
+        events.clear();
+    }
+}
+
+/// `user devices`, then the sleeping reader woken by an event and by nothing.
+fn devices(cpu: usize, threads: bool) -> Result<(), String> {
+    drain_input();
+    inputs::test_enqueue(ALLOWED_READS);
+    run(cpu, &[b"devices"])?;
+    if inputs::queued() != 0 {
+        return Err(format!("devices: {} events left", inputs::queued()));
+    }
+    if !threads {
+        return Ok(());
+    }
+    refused_sleeper(cpu, true)?;
+    // The event it did not get is for the next one.
+    if inputs::queued() != 1 {
+        return Err(format!("sleeper: {} events left, not 1", inputs::queued()));
+    }
+    run(cpu, &[b"next"])?;
+    refused_sleeper(cpu, false)
+}
+
+/// `user sleeper`: its reader is asleep when the process gives up user 0, and is then woken by
+/// an event, or without one. It must be refused and no longer be registered.
+fn refused_sleeper(cpu: usize, event: bool) -> Result<(), String> {
+    let known = known();
+    let pid = spawn_disk(cpu, &[b"/bin/user", b"sleeper"]).map_err(|e| format!("{e}"))?;
+    let dropped = wait_until(LIMIT_MS, || process::bytes_written(pid) > 0);
+    let reader = inputs::waiting_reader();
+    match reader {
+        Some(_) if event => {
+            inputs::test_enqueue(1);
+            inputs::wake_reader();
+        }
+        Some(tid) => crate::sched::unpark(tid),
+        None => {}
+    }
+    let status = process::wait_reap(pid, LIMIT_MS);
+    let registered = inputs::waiting_reader().is_some();
+    if dropped && reader.is_some() && status == Some(Status::Exited(0)) && !registered {
+        return no_pipe_left(known.len());
+    }
+    for pid in others(&known) {
+        process::kill(pid);
+    }
+    Err(format!(
+        "sleeper (event {event}): dropped {dropped}, asleep {}, {status:?}, registered after {registered}",
+        reader.is_some()
+    ))
+}
+
+/// What `user console` writes, as it must come.
+fn console_bytes(cpu: usize) -> Result<(), String> {
+    let all: Vec<u8> = (0..=u8::MAX).collect();
+    let mut filtered = all.clone();
+    cmdline::to_printable(&mut filtered);
+    let mut want = all;
+    for _ in 0..5 {
+        want.extend_from_slice(&filtered);
+    }
+    console::tap_start(2 * want.len());
+    let ran = run(cpu, &[b"console"]);
+    let got = console::tap_stop();
+    ran?;
+    if got != want {
+        let at = got.iter().zip(&want).position(|(a, b)| a != b);
+        return Err(format!(
+            "console: {} bytes, want {}, first difference {at:?}",
+            got.len(),
+            want.len()
+        ));
+    }
+    Ok(())
+}
+
+/// `user console-race`, over and over, with the delay steered into the long write.
+fn console_race(cpu: usize) -> Result<String, String> {
+    let many = (0..crate::smp::cpus().len())
+        .filter(|&cpu| crate::smp::is_ready(cpu))
+        .count()
+        > 1;
+    let mut delay = 100u64;
+    let mut within = 0;
+    for round in 0..RACE_ROUNDS {
+        console::tap_start(2 * LONG_WRITE);
+        let ran = run(cpu, &[b"console-race", format!("{delay}").as_bytes()]);
+        let got = console::tap_stop();
+        ran?;
+        let marker = got.iter().position(|&b| b == b'M');
+        let written = got.iter().filter(|&&b| b == 1 || b == b'.').count();
+        let (Some(marker), LONG_WRITE, true) = (marker, written, got.len() == LONG_WRITE + 1)
+        else {
+            return Err(format!(
+                "console-race round {round}: {} bytes, {written} of the write, marker {marker:?}",
+                got.len()
+            ));
+        };
+        let late = got[marker..].iter().filter(|&&b| b == 1).count();
+        if late > CHUNK {
+            return Err(format!(
+                "console-race round {round}: {late} bytes came as they were after set_ids returned"
+            ));
+        }
+        let raw = got.iter().filter(|&&b| b == 1).count();
+        if raw == LONG_WRITE {
+            delay = delay * 3 / 4;
+        } else if raw == 0 {
+            delay = delay * 5 / 4 + 1;
+        } else {
+            within += 1;
+        }
+    }
+    // With one CPU the other thread may never run in the middle of the write.
+    if many && within == 0 {
+        return Err(format!(
+            "console-race: no set_ids in the middle of a write, delay {delay}"
+        ));
+    }
+    Ok(format!(
+        "{within} of {RACE_ROUNDS} changes within the write"
+    ))
 }
 
 /// Runs `user ARGS`, which must exit with 0 in time and leave nothing.

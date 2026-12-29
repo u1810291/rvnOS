@@ -15,6 +15,16 @@ pub const CTRL_BACKSLASH: u8 = 28;
 /// The longest line, and how many keys typed ahead are kept.
 pub const ROOM: usize = 128;
 
+/// Makes `text` safe for a terminal, which answers some sequences as if they were typed: every
+/// byte but printable ASCII, newline and tab becomes `.`, 0x80 to 0x9F included.
+pub fn to_printable(text: &mut [u8]) {
+    for b in text {
+        if !matches!(*b, 0x20..=0x7e | b'\n' | b'\t') {
+            *b = b'.';
+        }
+    }
+}
+
 /// The signal that a key typed while programs run sends to them.
 pub fn signal_of(key: u8) -> Option<Signal> {
     match key {
@@ -194,6 +204,16 @@ mod tests {
 
     fn kept(ahead: &mut Ahead) -> Vec<u8> {
         core::iter::from_fn(|| ahead.next_key()).collect()
+    }
+
+    #[test]
+    fn only_printable_ascii_newline_and_tab_reach_a_terminal() {
+        let mut text: Vec<u8> = (0..=255).collect();
+        to_printable(&mut text);
+        for (byte, shown) in (0..=255u8).zip(text) {
+            let kept = byte == b'\n' || byte == b'\t' || (b' '..=b'~').contains(&byte);
+            assert_eq!(shown, if kept { byte } else { b'.' }, "byte {byte:#x}");
+        }
     }
 
     #[test]
