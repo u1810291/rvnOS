@@ -18,7 +18,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use gic_v3::Trigger;
 use kcore::smp::MAX_CPUS;
-use kcore::sync::IrqCell;
+use kcore::sync::{CacheAligned, IrqCell};
 use kcore::thread::Thread;
 use proc::Name;
 use sched::Scheduler;
@@ -43,7 +43,8 @@ static START: IrqCell<StartTable> = IrqCell::new(BTreeMap::new());
 static NAMES: IrqCell<BTreeMap<Tid, Name>> = IrqCell::new(BTreeMap::new());
 /// Threads that have exited and are not reaped yet. Changes under `SCHED` only.
 static EXITED: AtomicUsize = AtomicUsize::new(0);
-static NEED_RESCHED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+static NEED_RESCHED: [CacheAligned<AtomicBool>; MAX_CPUS] =
+    [const { CacheAligned(AtomicBool::new(false)) }; MAX_CPUS];
 
 pub fn is_running() -> bool {
     SCHED.with(|s| s.is_some())
@@ -236,10 +237,10 @@ fn spawn_on(
     Some(tid)
 }
 
-/// Thread running on this CPU.
+/// Thread running on this CPU; `None` before the scheduler runs there. Without `SCHED`: every
+/// context was made or adopted with its [`Tid`] as its ID.
 pub fn current() -> Option<Tid> {
-    let cpu = kcore::cpu::id();
-    SCHED.with(|s| s.as_ref().and_then(|s| s.current(cpu)))
+    kcore::thread::with_current(Thread::id)
 }
 
 /// Renames the calling thread (`exec`: a thread is called after its program).
@@ -452,11 +453,22 @@ pub fn park_until(until: u64) {
 }
 
 pub fn unpark(tid: Tid) {
+    wake(tid);
+}
+
+/// [`unpark`]. Gives the CPU on which the thread was running already.
+fn wake(tid: Tid) -> Option<usize> {
     crate::trace::event(crate::trace::Event::Wake, tid as u64, 0);
-    if let Some(Ok(Some(cpu))) = SCHED.with(|s| s.as_mut().map(|s| s.wake(tid))) {
+    let (running, woken) = SCHED.with(|s| {
+        let s = s.as_mut()?;
+        let running = s.thread(tid).filter(|t| t.state == State::Running);
+        Some((running.map(|t| t.cpu), s.wake(tid)))
+    })?;
+    if let Ok(Some(cpu)) = woken {
         poke(cpu);
         preempt_now_if_needed(cpu);
     }
+    running
 }
 
 /// [`unpark`] for a thread that may be running a program on another CPU: that CPU then also
@@ -464,15 +476,8 @@ pub fn unpark(tid: Tid) {
 /// at its next tick. A thread that is ready but not running was preempted by an interrupt, or
 /// is in the kernel, and passes it as it goes on.
 pub fn rouse(tid: Tid) {
-    // Looked at first: a thread that starts to run after this does so from the kernel.
-    let running = SCHED.with(|s| {
-        s.as_ref()
-            .and_then(|s| s.thread(tid))
-            .filter(|t| t.state == State::Running)
-            .map(|t| t.cpu)
-    });
-    unpark(tid);
-    if let Some(cpu) = running.filter(|&cpu| cpu != kcore::cpu::id())
+    // A thread that starts to run after this look does so from the kernel.
+    if let Some(cpu) = wake(tid).filter(|&cpu| cpu != kcore::cpu::id())
         && let Some(desc) = crate::smp::cpus().get(cpu)
     {
         crate::interrupts::send_sgi(IPI_RESCHED, desc.affinity);

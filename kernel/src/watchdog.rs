@@ -15,20 +15,23 @@
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use kcore::smp::MAX_CPUS;
+use kcore::sync::CacheAligned;
 use sched::watchdog::{Setting, counts_to_ms, ms_to_counts, parse, stalled_for};
 
 /// Limit used when the command line does not say (`watchdog=<ms>`), in milliseconds.
 const DEFAULT_MS: u64 = 1000;
 
 /// Counter value at each CPU's latest timer interrupt; 0 until its first.
-static BEAT: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+static BEAT: [CacheAligned<AtomicU64>; MAX_CPUS] =
+    [const { CacheAligned(AtomicU64::new(0)) }; MAX_CPUS];
 /// Longest interval between two timer interrupts on each CPU, in counter values.
 static MAX_GAP: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 /// Counter value at which a checking CPU first saw each CPU online without a heartbeat.
 static SEEN: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 /// Set while a CPU is in tickless idle (F2): its periodic tick is stopped on purpose, so a quiet
 /// heartbeat there is not a hang. A CPU that hangs while idle is not caught by the heartbeat.
-static IDLE: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+static IDLE: [CacheAligned<AtomicBool>; MAX_CPUS] =
+    [const { CacheAligned(AtomicBool::new(false)) }; MAX_CPUS];
 /// The limit in counter values; 0 while off or not yet armed.
 static LIMIT: AtomicU64 = AtomicU64::new(0);
 

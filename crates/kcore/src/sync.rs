@@ -289,7 +289,27 @@ impl SpinLock {
     }
 }
 
-/// Mutable state shared between CPUs and interrupt handlers: a value behind a [`SpinLock`].
+/// Puts a value on cache lines of its own: a CPU that writes to a line takes it away from the
+/// others, also from those that only use what lies beside the value. For what each CPU has one of,
+/// and for what one CPU writes and others read often.
+///
+/// 128 bytes is the line of the Apple M1 (`sysctl hw.cachelinesize` on it), the longest of the CPUs
+/// this runs on. The Cortex cores of the GS101 should have 64; not verified here (CTR_EL0.CWG tells).
+#[repr(align(128))]
+#[derive(Default)]
+pub struct CacheAligned<T>(pub T);
+
+impl<T> core::ops::Deref for CacheAligned<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+/// Mutable state shared between CPUs and interrupt handlers: a value behind a [`SpinLock`], on
+/// cache lines of its own as in [`CacheAligned`].
+#[repr(align(128))]
 pub struct IrqCell<T> {
     lock: SpinLock,
     value: UnsafeCell<T>,

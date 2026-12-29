@@ -3,22 +3,20 @@
 What is done, what is left and how to continue. **Start here when picking the work up again**, and update this file
 whenever a step ends. Details are in the linked documents.
 
-**Last updated:** 2026-12-29, 14:30.
+**Last updated:** 2026-12-29, 15:00.
 
 ## Where we are right now
 
 **P3 is finished and in `main`** (#41, #42).
 
-**Working on:** system calls without locks shared by all CPUs (F8 of the audit). Measured: four CPUs making simple system calls
-together do only **0.22 times** the work of one; a loop without system calls does 4.0 times. The rule was to change something below
-3 times. An agent is writing the fix: each thread carries its own answers to "who am I" and "is a signal waiting for me".
+**Working on:** the full test suite for the branch `perf/exec-wakeup` (slow `exec` and shared locks), then its pull request.
 
 | Work | Branch | State |
 |---|---|---|
 | Pipes (P3.4) | `feat/p3-pipes` | In `main` (#41) |
 | Signals, known limits, parallel tests, memory review and its fixes | `feat/p3-signals` | In `main` (#42) |
 | Slow `exec` beside busy threads: **23.5 s before, 0.17 s now** | `perf/exec-wakeup` | Done, only on the Mac |
-| How long CPUs wait for each other's locks (F8) | `perf/exec-wakeup` | In progress |
+| System calls without shared locks (F8): four CPUs do **3.8 times** the work of one, before 0.2 | `perf/exec-wakeup` | Done, only on the Mac |
 
 **Next, in this order**
 
@@ -412,7 +410,9 @@ After P3, before P4:
       it beside 8 busy threads on one CPU: 23.5 s before, 0.17 s now. Woken threads get at most about half of the time while
       busy ones wait, so nobody starves. A switch between threads takes 2 to 4% longer. The disk and program tests with one CPU
       take 79 s instead of 171 s. Checks: 458 host tests, self-test, 114 disk and program tests with one CPU and with four.
-- [ ] Measure how long CPUs wait for each other's locks (F8 of the audit). Change something only if the numbers justify it
+- [x] Measure how long CPUs wait for each other's locks (F8 of the audit). Limit for a change: four CPUs do less than 3 times
+      the work of one. Measured 0.2 for simple system calls. Now each thread carries its own answers to "who am I" and "is a
+      signal waiting", so such a call takes no shared lock: 3.8 times, and 18% faster on one CPU.
 
 ### 4. P4, users and permissions (medium)
 
@@ -452,6 +452,9 @@ D3.1, reading the device tree and bindings, needs no phone.
 
 - Files are read-only. There is no disk cache.
 - Threads stay on the CPU they start on.
+- All CPUs share one scheduler lock. Programs that do nothing but switch gain nothing from more CPUs: four do 1.05 times
+  the work of one, with futexes 0.56 times. That matters from about a million switches a second on. One lock per CPU comes
+  together with moving threads between CPUs, as the audit recommends: both change the same code.
 - The context switch is about 15% slower than before reliability task F1 on real cores, and 33% under emulation.
 
 ## How to continue

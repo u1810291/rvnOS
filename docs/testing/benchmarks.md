@@ -307,6 +307,57 @@ count. Where the locks lie in memory matters: with every `IrqCell` on a cache li
 `getpid` on 4 CPUs reached 4.37 million (3 boots). So a change that only moves data can change these numbers by a factor of two;
 compare versions with that in mind. Nothing was measured on a phone.
 
+#### After: no shared lock in a null system call
+
+Changed (`threads-pipes-signals.md`, "Without a lock when there is nothing to do"): a thread keeps its place in the process
+table and a flag that says whether to ask that table; every `IrqCell` and frequently written per-CPU value has cache lines
+of its own; waking a futex waiter takes the scheduler's lock once less. Base 3243610 and the change were booted in turn on
+the same day, HVF, 5 boots each with 4 CPUs (lines for 1, 2 and 4) and 3 with 8 CPUs (lines for 8). Million operations per
+second of all CPUs together, median and range; "factor" is the rate over that of one CPU in the same boots.
+
+| Scenario | CPUs | Before | After | Factor before | Factor after |
+|---|---:|---:|---:|---:|---:|
+| `scale_compute` | 1 | 4.54 (4.49-4.56) | 4.57 (4.53-4.58) | | |
+| | 2 | 8.89 (8.89-8.91) | 8.91 (8.89-8.93) | 1.96 | 1.95 |
+| | 4 | 17.10 (16.89-17.14) | 17.13 (16.97-17.24) | 3.76 | 3.75 |
+| | 8 | 25.95 (25.63-26.09) | 25.79 (25.62-25.83) | 5.65 | 5.66 |
+| `scale_getpid` | 1 | 17.75 (17.75-17.78) | 21.91 (21.81-21.93) | | |
+| | 2 | 6.10 (5.95-6.36) | 43.37 (42.97-43.56) | 0.34 | 1.98 |
+| | 4 | 3.64 (3.59-3.64) | 83.53 (83.20-83.82) | 0.21 | 3.81 |
+| | 8 | 1.44 (1.42-1.46) | 121.31 (119.80-122.18) | 0.08 | 5.54 |
+| `scale_yield` | 1 | 6.47 (6.41-6.49) | 6.77 (6.75-6.77) | | |
+| | 2 | 5.35 (5.25-5.40) | 10.71 (10.61-10.84) | 0.83 | 1.58 |
+| | 4 | 3.39 (3.34-3.41) | 7.10 (6.99-7.17) | 0.52 | 1.05 |
+| | 8 | 0.99 (0.95-1.06) | 2.19 (1.82-2.21) | 0.16 | 0.33 |
+| `scale_futex` | 1 | 3.53 (3.53-3.54) | 4.01 (3.98-4.02) | | |
+| | 2 | 1.41 (1.40-1.43) | 3.36 (3.34-3.42) | 0.40 | 0.84 |
+| | 4 | 0.84 (0.81-0.86) | 2.23 (2.21-2.23) | 0.24 | 0.56 |
+| | 8 | 0.28 (0.04-0.32) | 1.28 (0.50-1.42) | 0.08 | 0.33 |
+
+The null system call now grows with the CPUs as the control does. Yield and futex still take the scheduler's lock and, for
+the futex, that of the process table. Share of the CPU time spent waiting for them after the change, counted in the path
+that waits (3 boots, a temporary build): yield, scheduler 40% with 4 CPUs and 75% with 8; futex, process table 5% and 22%,
+scheduler 1% and 11%. In `getpid` no wait was counted.
+
+The rates of the base are higher than in the table above, also in the control: 1.5 to 1.6 times with 1 to 4 CPUs, 1.3 to 1.6
+times with 8. That table came with this very commit. The cause was not looked for; the clock of the host's cores is one
+possibility. So compare only within one table.
+
+With one CPU (`--smp 1`, 20 boots each in turn, median and middle half, `tools/bench-compare.py`):
+
+| Scenario | Before | After | Verdict |
+|---|---:|---:|---|
+| null system call | 56.9 ns (56.5-57.5) | 46.6 ns (46.1-46.9) | -18%, clear |
+| clock read by system call | 65.3 ns (64.2-65.4) | 56.1 ns (55.3-56.3) | -14%, clear |
+| turn of two threads through a futex | 282.0 ns (281.2-282.5) | 248.4 ns (247.3-248.8) | -12%, clear |
+| signal to oneself, empty handler and return | 591.1 ns (587.2-593.7) | 579.2 ns (576.7-583.3) | -2%, likely |
+| yield between two processes | 320.4 ns (305.8-330.5) | 305.7 ns (291.5-314.0) | within noise |
+| yield between two threads | 262.6 ns (250.2-266.8) | 249.8 ns (237.2-253.5) | within noise |
+| start a trivial process and wait for it | 69.6 us (68.1-71.7) | 69.7 us (66.7-71.4) | within noise |
+
+It costs memory: a `Thread` with its reference counts takes 640 bytes instead of 208, the image in memory 20 KiB more. There
+is no scenario for pipes. Nothing was measured on a phone.
+
 ## Sleep sweep (TMR-001)
 
 Why: the v1 benchmark `sleep_10ms` reported 19.7 ms for a 10 ms sleep (ratio 1.87 against

@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 
 use signal::{Action, Actions, Change, Effect, Set, Signal};
 
-use crate::BySignal;
+use crate::{Asked, BySignal};
 
 /// Names a member, also before its thread runs. Never reused.
 pub type Key = u64;
@@ -77,7 +77,7 @@ struct Place {
     order: u64,
 }
 
-struct Member<T, M> {
+struct Member<T, M, A> {
     key: Key,
     /// Once it runs.
     thread: Option<T>,
@@ -95,10 +95,12 @@ struct Member<T, M> {
     claimed: Option<Signal>,
     /// To be woken.
     wake: bool,
+    /// Once it runs. If it is clear, the table has nothing for the thread ([`Asked`]).
+    asked: Option<A>,
 }
 
-pub(crate) struct Members<S, T, M> {
-    list: Vec<Member<T, M>>,
+pub(crate) struct Members<S, T, M, A> {
+    list: Vec<Member<T, M, A>>,
     /// The first cause of the process's end.
     ending: Option<S>,
     /// The member in `exec`.
@@ -114,7 +116,7 @@ pub(crate) struct Members<S, T, M> {
     claims: usize,
 }
 
-impl<S: Copy + BySignal, T: Copy, M> Members<S, T, M> {
+impl<S: Copy + BySignal, T: Copy, M, A: Asked> Members<S, T, M, A> {
     pub fn new() -> Self {
         Self {
             list: Vec::new(),
@@ -141,15 +143,29 @@ impl<S: Copy + BySignal, T: Copy, M> Members<S, T, M> {
         self.ending
     }
 
-    fn find(&mut self, key: Key) -> Option<&mut Member<T, M>> {
+    pub fn has(&self, key: Key) -> bool {
+        self.list.iter().any(|m| m.key == key)
+    }
+
+    fn find(&mut self, key: Key) -> Option<&mut Member<T, M, A>> {
         self.list.iter_mut().find(|m| m.key == key)
     }
 
     /// Sets the `wake` flag of the members that `which` accepts.
-    fn flag(&mut self, which: impl Fn(&Member<T, M>) -> bool) {
+    fn flag(&mut self, which: impl Fn(&Member<T, M, A>) -> bool) {
         for m in self.list.iter_mut().filter(|m| which(m)) {
             m.wake = true;
             self.flagged = true;
+        }
+    }
+
+    /// Tells every member that runs to ask the table before it goes to EL0 or sleeps. Needed with
+    /// each change after which a member may have to leave or have a signal to handle. For all of
+    /// them, as it only costs a store each: one too many asks once for nothing, one forgotten
+    /// would run on.
+    fn ask_all(&self) {
+        for asked in self.list.iter().filter_map(|m| m.asked.as_ref()) {
+            asked.raise();
         }
     }
 
@@ -183,6 +199,7 @@ impl<S: Copy + BySignal, T: Copy, M> Members<S, T, M> {
             mask,
             claimed: None,
             wake: false,
+            asked: None,
         });
         Ok(())
     }
@@ -195,9 +212,11 @@ impl<S: Copy + BySignal, T: Copy, M> Members<S, T, M> {
         gone.start
     }
 
-    pub fn begin(&mut self, key: Key, thread: T) -> Option<M> {
+    pub fn begin(&mut self, key: Key, thread: T, asked: A) -> Option<M> {
         let m = self.find(key)?;
+        asked.raise(); // it has not looked yet
         m.thread = Some(thread);
+        m.asked = Some(asked);
         m.wake = false;
         m.start.take()
     }
@@ -205,6 +224,7 @@ impl<S: Copy + BySignal, T: Copy, M> Members<S, T, M> {
     pub fn end(&mut self, status: S, by: Option<Key>) -> bool {
         let first = self.ending.is_none();
         self.ending.get_or_insert(status);
+        self.ask_all();
         self.flag(|m| Some(m.key) != by);
         first
     }
@@ -218,6 +238,7 @@ impl<S: Copy + BySignal, T: Copy, M> Members<S, T, M> {
             return false;
         }
         self.exec = Some(key);
+        self.ask_all();
         self.flag(|m| m.key != key);
         true
     }
@@ -344,7 +365,7 @@ impl<S: Copy + BySignal, T: Copy, M> Members<S, T, M> {
     /// Whether the member may take `signal`. One that has claimed the same signal does not: it
     /// blocks it as soon as it handles the first, and the second would wait while others sleep on.
     /// If it is the only one, it is asked when its handler returns.
-    fn takes(&self, m: &Member<T, M>, signal: Signal) -> bool {
+    fn takes(&self, m: &Member<T, M, A>, signal: Signal) -> bool {
         !m.mask.contains(signal) && m.claimed != Some(signal) && !self.must_leave(m.key)
     }
 
@@ -373,6 +394,9 @@ impl<S: Copy + BySignal, T: Copy, M> Members<S, T, M> {
             }
             self.list[at].wake = true;
             self.flagged = true;
+        }
+        if !self.waiting.is_empty() {
+            self.ask_all();
         }
     }
 
@@ -405,6 +429,10 @@ impl<S: Copy + BySignal, T: Copy, M> Members<S, T, M> {
             return false;
         };
         m.claimed = Some(signal);
+        // Set already, as the signal waited. Said again so that a claim does not depend on that.
+        if let Some(asked) = &m.asked {
+            asked.raise();
+        }
         self.claims += 1;
         self.waiting = waiting.without(signal);
         true
@@ -437,7 +465,18 @@ impl<S: Copy + BySignal, T: Copy, M> Members<S, T, M> {
         next
     }
 
+    /// The one place that clears what [`Self::ask_all`] sets.
     pub fn next_signal(&mut self, key: Key) -> Next {
+        let next = self.look(key);
+        if next == Next::Nothing
+            && let Some(asked) = self.find(key).and_then(|m| m.asked.as_ref())
+        {
+            asked.clear();
+        }
+        next
+    }
+
+    fn look(&mut self, key: Key) -> Next {
         if self.must_leave(key) {
             return Next::Leave;
         }
@@ -506,6 +545,22 @@ impl<S: Copy + BySignal, T: Copy, M> Members<S, T, M> {
         for m in &mut self.list {
             m.mask = mask;
         }
+        self.ask_all(); // tells nobody yet: the one member has not begun
+    }
+
+    /// Every member that runs: its key, its flag, and whether the table has something for it by
+    /// the rules, written here apart from the code above.
+    #[cfg(test)]
+    pub fn asked(&self) -> impl Iterator<Item = (Key, &A, bool)> {
+        self.list.iter().filter_map(|m| {
+            let leaves = self.ending.is_some() || self.exec.is_some() && self.exec != Some(m.key);
+            let takes = |s: &Signal| {
+                let acts = self.actions.effect(*s) != Effect::Nothing;
+                acts && !m.mask.contains(*s)
+            };
+            let signal = m.claimed.is_some() || self.waiting.iter().any(|s| takes(&s));
+            Some((m.key, m.asked.as_ref()?, leaves || signal))
+        })
     }
 
     #[cfg(test)]

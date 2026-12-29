@@ -2,13 +2,14 @@
 //! each step as the kernel makes it: one call of the table, then things outside its lock.
 
 use super::*;
+use asked_tests::{Checked, Flag};
 
 const LIMIT: usize = 5;
 const PROCESSES: usize = 12;
 /// Futex addresses. Every process uses the same ones.
 const ADDRESSES: u64 = 2;
 
-type T = Table<(), u32, usize, ()>;
+type T = Checked<(), u32, usize, ()>;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum At {
@@ -259,12 +260,15 @@ impl World {
         };
         match at {
             At::New => {
-                assert_eq!(self.t.begin(key, tid), Some((pid, ())));
+                assert_eq!(self.t.begin(key, tid, Flag::default()), Some((pid, ())));
                 self.threads[tid].at = At::Kernel;
             }
             // The way back to the program.
             At::Kernel => {
-                if self.t.must_leave(pid, key) {
+                let leaves = self.t.must_leave(pid, key);
+                let next = self.t.next_signal(pid, key);
+                assert_eq!(next, if leaves { Next::Leave } else { Next::Nothing });
+                if leaves {
                     self.leave(tid);
                 } else {
                     self.threads[tid].at = At::User;
@@ -478,6 +482,7 @@ fn run(seed: u64) -> [usize; 6] {
             w.check_sleepers();
         }
     }
+    assert!(w.t.clear.get() > 1000, "the flags are hardly ever clear");
     // Everything is killed: all must go, by the wake-ups alone.
     w.closing = true;
     let pids: Vec<Pid> = w.processes.iter().map(|p| p.pid).collect();
@@ -533,7 +538,7 @@ fn process(n: usize) -> (T, Pid, Vec<Key>) {
         keys.push(t.add(pid, first, (), 4 * i as u64, 64).unwrap());
     }
     for (i, &key) in keys.iter().enumerate() {
-        assert_eq!(t.begin(key, i), Some((pid, ())));
+        assert_eq!(t.begin(key, i, Flag::default()), Some((pid, ())));
     }
     (t, pid, keys)
 }
@@ -605,9 +610,9 @@ fn a_thread_that_has_not_run_looks_for_itself() {
     let key = t.add(pid, keys[0], (), 0, 64).unwrap();
     t.end(pid, 9, None);
     assert_eq!(woken(&mut t), [0]);
-    assert_eq!(t.begin(key, 1), Some((pid, ())));
+    assert_eq!(t.begin(key, 1, Flag::default()), Some((pid, ())));
     assert!(t.must_leave(pid, key));
-    assert!(t.begin(key, 1).is_none(), "begun already");
+    assert!(t.begin(key, 1, Flag::default()).is_none(), "begun already");
 }
 
 #[test]
@@ -647,7 +652,7 @@ fn the_limit_counts_members_until_they_leave() {
 fn a_futex_wakes_the_longest_waiting_at_that_address_only() {
     let (mut t, pid, keys) = process(6);
     let (other, only) = t.insert(None, (), ()).unwrap();
-    assert_eq!(t.begin(only, 9), Some((other, ())));
+    assert_eq!(t.begin(only, 9, Flag::default()), Some((other, ())));
     assert!(t.futex_enter(other, only, 8));
     // Not in the order of the list.
     for i in [3, 1, 4, 0] {

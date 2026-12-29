@@ -138,7 +138,9 @@ by physical address. It is exclusive, contiguous and freed on drop. DMA buffers 
 - **After the MMU is on (K4),** `IrqCell` and `SpinLock` are FIFO ticket locks:
   - they mask IRQs while held;
   - re-acquiring a lock on the CPU that holds it panics instead of deadlocking;
-  - the console lock alone is re-entrant, so panics still print.
+  - the console lock alone is re-entrant, so panics still print;
+  - every `IrqCell` has cache lines of its own (128 bytes, the line of the Apple M1), as have the values each CPU writes on
+    frequent paths (`CacheAligned`): CPUs that use different locks do not take lines from each other.
 - `BootCell::set` refuses to run once secondaries have started.
 - Self-tests check the locks with 4 CPUs × 20,000 contended increments (none lost) against an
   unlocked control that does lose updates.

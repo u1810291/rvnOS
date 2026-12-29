@@ -163,8 +163,10 @@ the program runs and while it sleeps in a call) and `signal-frame` (2000 childre
 frame or stack pointer) (`kernel/src/fstest/signal.rs`, `user/progs/src/bin/signaler.rs`). Each of the first two runs with the
 child on another CPU and on the same one. All run with `threads=1` too. The frame and the flags a program may set have host
 tests in `crates/signal`. Who takes a signal has host tests in `crates/proctable`, among them random interleavings
-(`signal_tests.rs`) that compare the table with a plain model. The system call sweep of the self-test calls the first three
-with bad arguments. In these rows a process has one thread; which of several takes a signal is for step 4.
+(`signal_tests.rs`) that compare the table with a plain model. Before every call these and those of `interleaving_tests.rs`
+also check the flag that lets a thread go to EL0 without the table's lock (`asked_tests.rs`). The system call sweep of the
+self-test calls the first three with bad arguments. In these rows a process has one thread; which of several takes a signal
+is for step 4.
 
 Step 2 adds three rows, each with the children on another CPU and on the same one, and with `threads=1`:
 

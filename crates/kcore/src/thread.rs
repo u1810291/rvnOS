@@ -15,11 +15,11 @@
 
 use alloc::sync::Arc;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::mm::{AddressSpace, KernelStack};
 use crate::smp::MAX_CPUS;
-use crate::sync::IrqCell;
+use crate::sync::{CacheAligned, IrqCell};
 
 #[repr(C)]
 #[derive(Default)]
@@ -57,6 +57,15 @@ struct FpState {
     tpidr: u64,
 }
 
+/// What the owner of a thread keeps with it, to be found from the running thread without a lock
+/// that other CPUs use ([`with_current`]). Nothing here reads it or gives it a meaning.
+pub struct Note {
+    /// 0 at first.
+    pub words: [AtomicU64; 2],
+    /// Set at first.
+    pub flag: AtomicBool,
+}
+
 pub struct Thread {
     ctx: UnsafeCell<Context>,
     /// FP/SIMD registers and TPIDR_EL0, for user threads only (zero at creation: nothing
@@ -73,6 +82,8 @@ pub struct Thread {
     /// [`Thread::address_space`], hence the lock.
     aspace: IrqCell<Option<Arc<AddressSpace>>>,
     id: usize,
+    /// On a line of its own: other CPUs may set the flag while the thread runs.
+    note: CacheAligned<Note>,
 }
 
 // SAFETY: `ctx` is written only by `switch_to` on the CPU that is switching this thread out
@@ -84,6 +95,15 @@ unsafe impl Sync for Thread {}
 // SAFETY: as above; the stack frames are plain owned memory.
 unsafe impl Send for Thread {}
 
+impl Note {
+    const fn new() -> Self {
+        Self {
+            words: [const { AtomicU64::new(0) }; 2],
+            flag: AtomicBool::new(true),
+        }
+    }
+}
+
 impl Thread {
     /// The thread's kernel stack (`None` for a context adopted from boot).
     pub fn stack(&self) -> Option<&KernelStack> {
@@ -92,6 +112,10 @@ impl Thread {
 
     pub fn id(&self) -> usize {
         self.id
+    }
+
+    pub fn note(&self) -> &Note {
+        &self.note
     }
 
     /// A reference to the thread's address space now: the thread may replace it later.
@@ -129,6 +153,7 @@ pub fn adopt_current(id: usize) -> Option<Arc<Thread>> {
         _stack: None,
         aspace: IrqCell::new(None),
         id,
+        note: CacheAligned(Note::new()),
     });
     CURRENT[cpu].with(|c| {
         if c.is_some() {
@@ -172,6 +197,7 @@ pub fn create(
         _stack: Some(stack),
         aspace: IrqCell::new(aspace),
         id,
+        note: CacheAligned(Note::new()),
     }))
 }
 
@@ -202,6 +228,15 @@ pub fn create_forked(
 
 pub fn current() -> Option<Arc<Thread>> {
     CURRENT[crate::cpu::id()].with(|c| c.clone())
+}
+
+/// Calls `f` with the calling thread; `None` before this CPU has one. In an interrupt handler that
+/// is the thread it interrupted.
+///
+/// Takes only this CPU's own lock, and counts no reference: the count is shared with other CPUs.
+/// `f` runs with interrupts masked and must not ask for the current thread again.
+pub fn with_current<R>(f: impl FnOnce(&Thread) -> R) -> Option<R> {
+    CURRENT[crate::cpu::id()].with(|c| c.as_deref().map(f))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
