@@ -1,6 +1,6 @@
 # Threads, futexes, pipes and signals (P3)
 
-Status: approved on 2026-12-27 with the recommendations below; P3.0 to P3.4 implemented. Plan step P3 in
+Status: approved on 2026-12-27 with the recommendations below; P3.0 to P3.5 implemented. Plan step P3 in
 [`driver-and-linux-parity-plan.md`](../plans/driver-and-linux-parity-plan.md). Builds on
 [`processes-from-disk.md`](processes-from-disk.md).
 
@@ -258,9 +258,10 @@ dropping the last reference closes that end and wakes the other side. Ends are d
 
 ## P3.5: signals
 
-Status: detailed design **approved on 2026-12-29** with the recommendations below. Steps 1 to 3 of 4 are implemented (`crates/signal`,
+Status: detailed design **approved on 2026-12-29** with the recommendations below. All 4 steps are implemented (`crates/signal`,
 `crates/proctable`, `kernel/src/process/signals.rs`, `ulib::signal`): the calls, delivery and return, sleeping calls that end
-with `EINTR`, the signal for a child that has ended, and the shell (`kernel/src/shell.rs`, `crates/cmdline`).
+with `EINTR`, the signal for a child that has ended, the shell (`kernel/src/shell.rs`, `crates/cmdline`), and the tests with
+several threads. Results: [`test-plan.md`](../testing/test-plan.md) and [`benchmarks.md`](../testing/benchmarks.md).
 
 A signal asks a process to do something: stop (Ctrl-C), or look at a child that has ended. A program can react with a function
 of its own, a handler. Without one the default happens.
@@ -307,7 +308,10 @@ The numbers are Linux's (`include/uapi/asm-generic/signal.h`, v6.12). A process 
   thread could end or block the signal, and the others would sleep on.
 - **Rule for sleepers:** a call gives `EINTR` only to a thread that will run the handler. In the step that decides this, the
   thread takes the signal for itself. Without this, another thread could take it in between, and the call would fail
-  for no visible reason. If the thread leaves instead, the signal goes back to the process.
+  for no visible reason. If the thread leaves instead, the signal goes back to the process. Only `exec` in another thread
+  makes a thread leave while the process goes on, and there the signal waits for the new program.
+- That ends when the frame of the handler is written. If `exec` drives the thread out after that, before the handler's first
+  instruction, the signal is gone with the program it was handled for.
 - A new thread that could not be made after all counts as one that leaves: a signal may have chosen it.
 - All of this is pure code in `crates/proctable`, under the lock that already decides who must leave, with the random
   interleavings its host tests have.
@@ -406,7 +410,7 @@ may hold it; the documentation says so.
 | `signal-registers` | A program checks all its registers, flags and q0 to q31 in a loop while another CPU sends signals: nothing changes |
 | `signal-frame` | Thousands of hostile frames, each in a child: the child faults or goes on, the kernel is unharmed, no privilege is gained |
 | `signal-sleep` | Each sleeping call at every moment: `EINTR` with the handler run, or the call's result. Never a sleep that stays |
-| `signal-threads` | Masks change, threads end and start while signals arrive: each is taken once, by a thread that does not block it |
+| `signal-threads` | Masks change, threads end and start while signals arrive: each is taken once, by a thread that does not block it. The two moments between a claim and its handler: the same signal again, and `exec` in another thread |
 | `signal-nested`, `signal-stack` | Handlers inside handlers; a stack that is full, unmapped or shared with a forked child |
 | `signal-child` | Many children end at once; `wait` in the handler finds all |
 | `signal-family` | `fork`, `exec`, `spawn` and threads as in the table; `kill` on strangers is refused |
