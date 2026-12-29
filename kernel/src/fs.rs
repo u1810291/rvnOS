@@ -7,6 +7,7 @@
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+use cred::{Access, Credentials};
 use kcore::sync::IrqCell;
 use vfs::{Error, FileSystem, Inode, OpenFile};
 
@@ -49,15 +50,17 @@ pub fn is_mounted() -> bool {
     ROOT.with(|root| root.is_some())
 }
 
-/// The inode at the absolute `path`; `NotFound` while nothing is mounted.
-pub fn lookup(path: &[u8]) -> Result<Arc<dyn Inode>, Error> {
+/// The inode at the absolute `path`; `NotFound` while nothing is mounted. `who` says on whose
+/// behalf it is asked, so the kernel's own reads say so too.
+pub fn lookup(path: &[u8], who: &Credentials) -> Result<Arc<dyn Inode>, Error> {
     let root = ROOT.with(|root| root.clone()).ok_or(Error::NotFound)?;
-    vfs::walk(&*root, path)
+    vfs::walk(&*root, path, who)
 }
 
-/// Opens the file or directory at the absolute `path`, read-only.
-pub fn open(path: &[u8]) -> Result<Arc<File>, Error> {
-    let open = OpenFile::open(lookup(path)?)?;
+/// Opens the file or directory at the absolute `path`, read-only, if `who` may have `access` to it
+/// ([`Access::Execute`] for a program to load).
+pub fn open(path: &[u8], who: &Credentials, access: Access) -> Result<Arc<File>, Error> {
+    let open = OpenFile::open(lookup(path, who)?, who, access)?;
     let lock = SleepLock::new();
     lock.install(open);
     OPEN_FILES.fetch_add(1, Ordering::Relaxed);

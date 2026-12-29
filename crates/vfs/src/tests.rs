@@ -5,6 +5,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+use cred::{Access, Credentials};
+
 use super::*;
 
 /// An in-memory tree, enough to walk and open.
@@ -12,6 +14,9 @@ struct Node {
     id: u64,
     kind: Kind,
     data: Vec<u8>,
+    mode: u16,
+    user: u32,
+    group: u32,
     children: Vec<(&'static [u8], Arc<Node>)>,
 }
 
@@ -24,8 +29,10 @@ impl Inode for Handle {
             inode: self.0.id,
             kind: self.0.kind,
             size: self.0.data.len() as u64,
-            mode: 0,
+            mode: self.0.mode,
             links: 1,
+            user: self.0.user,
+            group: self.0.group,
         }
     }
 
@@ -95,6 +102,9 @@ fn node(id: u64, kind: Kind, data: &[u8], children: Vec<(&'static [u8], Arc<Node
         id,
         kind,
         data: data.to_vec(),
+        mode: 0,
+        user: 0,
+        group: 0,
         children,
     })
 }
@@ -120,7 +130,7 @@ fn tree() -> Tree {
 }
 
 fn id(path: &[u8]) -> Result<u64, Error> {
-    walk(&tree(), path).map(|i| i.metadata().inode)
+    walk(&tree(), path, &Credentials::ROOT).map(|i| i.metadata().inode)
 }
 
 #[test]
@@ -173,7 +183,8 @@ fn a_symlink_is_not_followed() {
 }
 
 fn open(path: &[u8]) -> OpenFile {
-    OpenFile::open(walk(&tree(), path).unwrap()).unwrap()
+    let inode = walk(&tree(), path, &Credentials::ROOT).unwrap();
+    OpenFile::open(inode, &Credentials::ROOT, Access::Read).unwrap()
 }
 
 /// The name and the cookie after it of the entry at the offset, which does not move.
@@ -193,13 +204,18 @@ fn an_open_file_can_move_to_another_thread() {
     check::<OpenFile>();
 }
 
+/// The error of opening `inode` to read it.
+fn open_as(inode: Arc<dyn Inode>, who: &Credentials) -> Option<Error> {
+    OpenFile::open(inode, who, Access::Read).err()
+}
+
 #[test]
 fn open_refuses_links_and_devices() {
-    let dev = walk(&tree(), b"/dev").unwrap();
-    assert_eq!(OpenFile::open(dev).err(), Some(Error::Unsupported));
+    let dev = walk(&tree(), b"/dev", &Credentials::ROOT).unwrap();
+    assert_eq!(open_as(dev, &Credentials::ROOT), Some(Error::Unsupported));
     let root = tree().root().unwrap();
     let link = root.lookup(b"link").unwrap();
-    assert_eq!(OpenFile::open(link).err(), Some(Error::Unsupported));
+    assert_eq!(open_as(link, &Credentials::ROOT), Some(Error::Unsupported));
 }
 
 #[test]
@@ -337,6 +353,8 @@ impl Inode for SelfLoop {
             size: 0,
             mode: 0,
             links: 1,
+            user: 0,
+            group: 0,
         }
     }
 
@@ -359,7 +377,7 @@ impl FileSystem for SelfLoop {
 /// The result of walking `path` and the lookups it took.
 fn loop_walk(path: &str) -> (Result<(), Error>, usize) {
     let fs = SelfLoop(Arc::default());
-    let result = walk(&fs, path.as_bytes()).map(|_| ());
+    let result = walk(&fs, path.as_bytes(), &Credentials::ROOT).map(|_| ());
     (result, fs.0.load(Ordering::Relaxed))
 }
 
@@ -475,4 +493,137 @@ fn a_cloned_table_shares_the_objects_and_nothing_else() {
     assert!(copy.get(2).is_ok());
     drop(copy);
     assert_eq!(Arc::strong_count(&shared), 2);
+}
+
+/// A node with an owner and a mode.
+fn owned(
+    (mode, user, group): (u16, u32, u32),
+    kind: Kind,
+    children: Vec<(&'static [u8], Arc<Node>)>,
+) -> Arc<Node> {
+    Arc::new(Node {
+        id: 1,
+        kind,
+        data: vec![],
+        mode,
+        user,
+        group,
+        children,
+    })
+}
+
+/// `/a/b/f`, owned by user 0, with the modes of `/`, `a`, `b` and `f`.
+fn modes(root: u16, a: u16, b: u16, f: u16) -> Tree {
+    let file = owned((f, 0, 0), Kind::File, vec![]);
+    let b = owned((b, 0, 0), Kind::Directory, vec![(b"f", file)]);
+    let a = owned((a, 0, 0), Kind::Directory, vec![(b"b", b)]);
+    Tree(owned((root, 0, 0), Kind::Directory, vec![(b"a", a)]))
+}
+
+fn user() -> Credentials {
+    Credentials::new(1000, 1000, &[5, 2000]).unwrap()
+}
+
+/// The error of walking `path` of `tree` as an ordinary user.
+fn refused(tree: &Tree, path: &[u8]) -> Option<Error> {
+    walk(tree, path, &user()).err()
+}
+
+#[test]
+fn walk_needs_search_on_every_directory_it_looks_in() {
+    assert_eq!(refused(&modes(0o1, 0o1, 0o1, 0), b"/a/b/f"), None);
+    for tree in [
+        modes(0o6, 0o1, 0o1, 0),
+        modes(0o1, 0o6, 0o1, 0),
+        modes(0o1, 0o1, 0o6, 0),
+    ] {
+        assert_eq!(refused(&tree, b"/a/b/f"), Some(Error::Denied));
+        assert!(walk(&tree, b"/a/b/f", &Credentials::ROOT).is_ok());
+    }
+}
+
+#[test]
+fn dot_and_dot_dot_need_search_and_slashes_do_not() {
+    let closed = modes(0o1, 0o1, 0, 0);
+    for path in [&b"/a/b"[..], b"/a/b/", b"//a//b//"] {
+        assert_eq!(refused(&closed, path), None);
+    }
+    for path in [&b"/a/b/."[..], b"/a/b/..", b"/a/b/../b", b"/a/b/f"] {
+        assert_eq!(refused(&closed, path), Some(Error::Denied), "{path:?}");
+    }
+    let root = modes(0, 0o1, 0o1, 0);
+    assert_eq!(refused(&root, b"/"), None);
+    assert_eq!(refused(&root, b"/."), Some(Error::Denied));
+    assert_eq!(refused(&root, b"/.."), Some(Error::Denied));
+}
+
+#[test]
+fn not_a_directory_comes_first_then_denied_then_the_name() {
+    let tree = modes(0o1, 0o1, 0o1, 0);
+    for path in [&b"/a/b/f/"[..], b"/a/b/f/..", b"/a/b/f/x"] {
+        assert_eq!(refused(&tree, path), Some(Error::NotDirectory), "{path:?}");
+    }
+    let closed = modes(0o1, 0o1, 0, 0);
+    let long = [&b"/a/b/"[..], &[b'n'; NAME_MAX + 1]].concat();
+    assert_eq!(refused(&closed, &long), Some(Error::Denied));
+    assert_eq!(refused(&closed, b"/a/b/missing"), Some(Error::Denied));
+    assert_eq!(refused(&tree, &long), Some(Error::NameTooLong));
+}
+
+/// The error of opening a node of `kind` for `who`.
+fn opened(
+    (mode, owner, group): (u16, u32, u32),
+    kind: Kind,
+    who: &Credentials,
+    access: Access,
+) -> Option<Error> {
+    let tree = Tree(owned((mode, owner, group), kind, vec![]));
+    OpenFile::open(tree.root().unwrap(), who, access).err()
+}
+
+#[test]
+fn open_asks_the_bits_of_one_class_only() {
+    let read = |file| opened(file, Kind::File, &user(), Access::Read);
+    // The owner without the bit is refused, though all others have it.
+    assert_eq!(read((0o077, 1000, 1000)), Some(Error::Denied));
+    assert_eq!(read((0o400, 1000, 0)), None);
+    // So is a member, through the own group and through a further one.
+    for group in [1000, 2000] {
+        assert_eq!(read((0o604, 0, group)), Some(Error::Denied));
+        assert_eq!(read((0o040, 0, group)), None);
+    }
+    assert_eq!(read((0o004, 0, 0)), None);
+    assert_eq!(read((0o770, 0, 0)), Some(Error::Denied));
+    assert_eq!(
+        opened((0, 5, 5), Kind::File, &Credentials::ROOT, Access::Read),
+        None
+    );
+}
+
+#[test]
+fn execute_and_read_are_separate() {
+    let file = |mode, who: &Credentials, access| opened((mode, 0, 0), Kind::File, who, access);
+    for who in [user(), Credentials::ROOT] {
+        assert_eq!(file(0o111, &who, Access::Execute), None);
+        assert_eq!(file(0o644, &who, Access::Execute), Some(Error::Denied));
+    }
+    assert_eq!(file(0o111, &user(), Access::Read), Some(Error::Denied));
+    assert_eq!(file(0o004, &user(), Access::Read), None);
+    assert_eq!(file(0o004, &user(), Access::Execute), Some(Error::Denied));
+}
+
+#[test]
+fn what_is_never_opened_is_refused_before_the_bits_are_asked() {
+    for access in [Access::Read, Access::Execute] {
+        for kind in [Kind::Symlink, Kind::Other] {
+            assert_eq!(
+                opened((0, 0, 0), kind, &user(), access),
+                Some(Error::Unsupported)
+            );
+        }
+    }
+    let directory = |mode, access| opened((mode, 0, 0), Kind::Directory, &user(), access);
+    assert_eq!(directory(0, Access::Execute), Some(Error::IsDirectory));
+    assert_eq!(directory(0o001, Access::Read), Some(Error::Denied));
+    assert_eq!(directory(0o004, Access::Read), None);
 }

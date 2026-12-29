@@ -5,6 +5,7 @@
 use alloc::vec::Vec;
 
 use cmdline::{Ahead, Edit, Line};
+use cred::{Access, Credentials};
 use fdt::Fdt;
 
 use crate::files::Object;
@@ -89,7 +90,7 @@ fn ls(path: &str) {
 }
 
 fn list_directory(path: &str) -> Result<(), vfs::Error> {
-    let inode = crate::fs::lookup(path.as_bytes())?;
+    let inode = crate::fs::lookup(path.as_bytes(), &Credentials::ROOT)?;
     if inode.metadata().kind != vfs::Kind::Directory {
         ls_line(Some(inode.metadata()), path);
         return Ok(());
@@ -114,7 +115,7 @@ fn cat(path: &str) {
 /// Writes the file to the console, with every byte that is not printable ASCII, newline or tab
 /// shown as '.': a terminal would act on others, 0x80 to 0x9F included.
 fn print_file(path: &str) -> Result<(), vfs::Error> {
-    let file = crate::fs::open(path.as_bytes())?;
+    let file = crate::fs::open(path.as_bytes(), &Credentials::ROOT, Access::Read)?;
     let mut buf = Vec::new();
     buf.try_reserve_exact(4096)
         .map_err(|_| vfs::Error::NoMemory)?;
@@ -207,6 +208,7 @@ fn start_stage(
     }
     crate::process::spawn_in_job(
         job,
+        Credentials::ROOT,
         path.as_bytes(),
         &args,
         crate::process::next_cpu(),

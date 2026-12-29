@@ -5,6 +5,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
+use cred::Credentials;
 use proctable::{KERNEL_ENTRIES, MAX_ENTRIES};
 use signal::Signal;
 
@@ -22,6 +23,7 @@ const LONG_ROUNDS: u64 = 5000;
 const LEAK_ROUNDS: &[u8] = b"100";
 /// The part of `user-drop` with a pause in the gap: the pause, and its rounds of each form.
 const DROP_PAUSE_US: u64 = 100;
+const FORMS: [&[u8]; 5] = [b"fork", b"spawn", b"open", b"exec", b"spawn-root"];
 const PAUSED_ROUNDS: &str = "100";
 /// The pause for calls that must start again: longer than the 1 ms after which the other thread
 /// of `user again` changes the IDs.
@@ -88,6 +90,22 @@ pub(super) fn rows(r: &mut Results, cpu: usize, long: bool) {
             "a process signals those of its user and itself, user 0 all, the IDs of the moment count, a parent waits for a child it cannot signal: {signals:?}"
         ),
     );
+    let files = run(cpu, &[b"files"]);
+    r.check(
+        "user-files",
+        files.is_ok(),
+        format_args!(
+            "open, read, getdents and fstat of /perm as user 0, the owner, members through the own and the 16th further group and others, search on the way, ENOTDIR before EACCES, a file opened before set_ids: {files:?}"
+        ),
+    );
+    let starts = run(cpu, &[b"perm-exec", flag]);
+    r.check(
+        "user-exec",
+        starts.is_ok(),
+        format_args!(
+            "spawn and exec of programs as those users, execute without read, user 0 and a file without x, a refused exec changes nothing (threads {threads}): {starts:?}"
+        ),
+    );
     let limits = run(cpu, &[b"limit", flag]).and_then(|()| table(cpu));
     r.check(
         "user-limit",
@@ -103,12 +121,12 @@ pub(super) fn rows(r: &mut Results, cpu: usize, long: bool) {
     }
     let rounds = format!("{}", if long { LONG_ROUNDS } else { ROUNDS });
     let from = kcore::timer::counter();
-    let dropped = [&b"fork"[..], b"spawn"]
+    let dropped = FORMS
         .into_iter()
         .try_for_each(|form| run(cpu, &[b"drop", form, rounds.as_bytes()]))
         .and_then(|()| {
             let _pause = Paused::new(DROP_PAUSE_US);
-            [&b"fork"[..], b"spawn"]
+            FORMS
                 .into_iter()
                 .try_for_each(|form| run(cpu, &[b"drop", form, PAUSED_ROUNDS.as_bytes()]))
         });
@@ -117,7 +135,7 @@ pub(super) fn rows(r: &mut Results, cpu: usize, long: bool) {
         "user-drop",
         dropped.is_ok(),
         format_args!(
-            "{rounds} rounds each of fork and spawn as another thread gives up user 0, and {PAUSED_ROUNDS} with {DROP_PAUSE_US} us in the gap: no child of the new user finds a wiped word or a closed descriptor; {ms} ms: {dropped:?}"
+            "{rounds} rounds each of fork, spawn, open, exec and spawn of root's program as another thread gives up user 0, and {PAUSED_ROUNDS} with {DROP_PAUSE_US} us in the gap: no child of the new user finds a wiped word or a closed descriptor, no file opens later, root's program runs as root only; {ms} ms: {dropped:?}"
         ),
     );
     let lost = no_thread_lost(|| {
@@ -125,9 +143,14 @@ pub(super) fn rows(r: &mut Results, cpu: usize, long: bool) {
             &[&b"ids"[..], flag, many][..],
             &[b"inherit"],
             &[b"signal"],
+            &[b"files"],
+            &[b"perm-exec", flag],
             &[b"limit", flag],
             &[b"drop", b"fork", LEAK_ROUNDS],
             &[b"drop", b"spawn", LEAK_ROUNDS],
+            &[b"drop", b"open", LEAK_ROUNDS],
+            &[b"drop", b"exec", LEAK_ROUNDS],
+            &[b"drop", b"spawn-root", LEAK_ROUNDS],
         ] {
             run(cpu, args)?;
         }
@@ -137,7 +160,7 @@ pub(super) fn rows(r: &mut Results, cpu: usize, long: bool) {
         "user-leak",
         lost.is_ok(),
         format_args!(
-            "every error of set_ids, EAGAIN at the limits and calls that start again, twice: no pipe, file, frame, heap byte, ASID, process or thread is lost; ms {lost:?}"
+            "every error of set_ids, EACCES on paths and from spawn and exec, EAGAIN at the limits and calls that start again, twice: no pipe, file, frame, heap byte, ASID, process or thread is lost; ms {lost:?}"
         ),
     );
 }
@@ -173,8 +196,8 @@ fn table(cpu: usize) -> Result<(), String> {
         args.push(arg).map_err(|e| format!("{e:?}"))?;
     }
     let files = process::console_files().map_err(|e| format!("{e}"))?;
-    let pid =
-        process::spawn_in_job(job, b"/bin/user", &args, cpu, files).map_err(|e| format!("{e}"))?;
+    let pid = process::spawn_in_job(job, Credentials::ROOT, b"/bin/user", &args, cpu, files)
+        .map_err(|e| format!("{e}"))?;
     let full = wait_until(LIMIT_MS, || process::bytes_written(pid) > 0);
     let entries = process::list().len();
     let started = run_disk(cpu, &[b"/bin/args", b"exit", b"0"]);

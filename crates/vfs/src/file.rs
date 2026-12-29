@@ -3,6 +3,8 @@
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 
+use cred::{Access, Credentials};
+
 use crate::{DirEntry, Error, Inode, Kind, Metadata, Reader};
 
 /// Where a seek counts from.
@@ -23,15 +25,21 @@ pub struct OpenFile {
 }
 
 impl OpenFile {
-    /// Opens a file or a directory. Symbolic links, devices and the like are refused.
-    pub fn open(inode: Arc<dyn Inode>) -> Result<Self, Error> {
-        match inode.metadata().kind {
-            Kind::File | Kind::Directory => Ok(Self {
-                reader: inode.reader(),
-                offset: 0,
-            }),
-            Kind::Symlink | Kind::Other => Err(Error::Unsupported),
+    /// Opens a file or a directory for `who`, to read it or, a file only, to run it as a program.
+    /// Symbolic links, devices and the like are refused, and a directory to run; only then the
+    /// permission bits are asked, those of the very inode that is opened.
+    pub fn open(inode: Arc<dyn Inode>, who: &Credentials, access: Access) -> Result<Self, Error> {
+        let meta = inode.metadata();
+        match meta.kind {
+            Kind::Directory if access == Access::Execute => return Err(Error::IsDirectory),
+            Kind::File | Kind::Directory => {}
+            Kind::Symlink | Kind::Other => return Err(Error::Unsupported),
         }
+        meta.check(who, access)?;
+        Ok(Self {
+            reader: inode.reader(),
+            offset: 0,
+        })
     }
 
     pub fn metadata(&self) -> Metadata {

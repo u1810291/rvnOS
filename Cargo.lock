@@ -55,6 +55,7 @@ name = "ext2"
 version = "0.1.0"
 dependencies = [
  "blockdev",
+ "cred",
  "vfs",
 ]
 
@@ -207,6 +208,9 @@ dependencies = [
 [[package]]
 name = "vfs"
 version = "0.1.0"
+dependencies = [
+ "cred",
+]
 
 [[package]]
 name = "virtio"

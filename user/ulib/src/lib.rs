@@ -86,6 +86,7 @@ pub mod sys {
     pub const EBUSY: i64 = -16;
     pub const ENOMEM: i64 = -12;
     pub const EFAULT: i64 = -14;
+    pub const EACCES: i64 = -13;
     pub const ENODEV: i64 = -19;
     pub const EINVAL: i64 = -22;
     pub const ENOSYS: i64 = -38;
@@ -276,6 +277,8 @@ pub mod sys {
         pub size: u64,
         pub mode: u32,
         pub links: u32,
+        pub user: u32,
+        pub group: u32,
     }
 
     pub fn fstat(fd: u64) -> Result<Stat, i64> {
@@ -290,6 +293,8 @@ pub mod sys {
             size: word(8),
             mode: word(16) as u32,
             links: (word(16) >> 32) as u32,
+            user: word(24) as u32,
+            group: (word(24) >> 32) as u32,
         })
     }
 

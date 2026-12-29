@@ -28,6 +28,8 @@ pub(crate) struct Inode {
     kind: Kind,
     mode: u16,
     links: u16,
+    user: u32,
+    group: u32,
     size: u64,
     block: [u32; POINTERS],
 }
@@ -49,6 +51,13 @@ impl Inode {
         if mode == 0 || links == 0 {
             return Err(Error::Corrupt);
         }
+        // Spec, "Inode Table" and "Inode i_osd2 Structure: Linux": the low and high halves of the
+        // IDs, joined as Linux's `ext2_iget` does. Mounting checked that the creator is Linux.
+        let id = |low, high| -> Result<u32, Error> {
+            Ok(u32::from(le16(&raw, low)?) | u32::from(le16(&raw, high)?) << 16)
+        };
+        let user = id(2, 120)?;
+        let group = id(24, 122)?;
         // Spec, "i_mode": the file format bits.
         let kind = match mode & 0xF000 {
             0x8000 => Kind::File,
@@ -89,6 +98,8 @@ impl Inode {
             kind,
             mode,
             links,
+            user,
+            group,
             size,
             block,
         })
@@ -234,6 +245,8 @@ impl vfs::Inode for Inode {
             size: self.size,
             mode: self.mode,
             links: self.links,
+            user: self.user,
+            group: self.group,
         }
     }
 

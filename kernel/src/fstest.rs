@@ -16,6 +16,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use cred::{Access, Credentials};
 use kcore::mm::AddressSpace;
 use proc::ArgBlock;
 
@@ -627,7 +628,7 @@ fn read_start(file: &crate::fs::File) -> Result<usize, vfs::Error> {
 }
 
 fn unbind(r: &mut Results, cpu: usize) {
-    let file = match crate::fs::open(b"/pattern.bin") {
+    let file = match crate::fs::open(b"/pattern.bin", &Credentials::ROOT, Access::Read) {
         Ok(file) => file,
         Err(e) => {
             r.check("fs-unbind", false, format_args!("open: {e}"));
@@ -639,11 +640,11 @@ fn unbind(r: &mut Results, cpu: usize) {
     let ready = user.is_some_and(|p| wait_until(5000, || process::bytes_written(p) > 0));
     let unbound = crate::block::unbind();
     let gone = read_start(&file);
-    let open_gone = crate::fs::open(b"/pattern.bin").err();
+    let open_gone = crate::fs::open(b"/pattern.bin", &Credentials::ROOT, Access::Read).err();
     let status = user.and_then(|p| process::wait_reap(p, 10_000));
     let rebound = crate::block::rebind();
     let old = read_start(&file);
-    let again = crate::fs::open(b"/pattern.bin").err();
+    let again = crate::fs::open(b"/pattern.bin", &Credentials::ROOT, Access::Read).err();
     drop(file);
     r.check(
         "fs-unbind",

@@ -5,6 +5,7 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use cred::Access;
 use kcore::try_arc::TryArc;
 use vfs::{Error, Kind, Metadata, PATH_MAX, Whence};
 
@@ -54,6 +55,7 @@ pub(crate) fn errno(e: Error) -> i64 {
         Error::Invalid => sys::EINVAL,
         Error::TooManyFiles => sys::EMFILE,
         Error::ReadOnly => sys::EROFS,
+        Error::Denied => sys::EACCES,
         Error::NameTooLong => sys::ENAMETOOLONG,
         Error::Unsupported => sys::EOPNOTSUPP,
     }
@@ -101,8 +103,8 @@ fn try_open(path: u64, len: u64, flags: u64) -> Result<i64, i64> {
     }
     let mut name = buffer(len as usize)?;
     kcore::user::copy_from_user(&mut name, path).map_err(|_| sys::EFAULT)?;
-    process::with_ids(|_, seen| {
-        let file = crate::fs::open(&name).map_err(errno)?;
+    process::with_ids(|who, seen| {
+        let file = crate::fs::open(&name, who, Access::Read).map_err(errno)?;
         process::race_pause(true);
         // If the table is full or the IDs have changed, the file closes here, outside its lock.
         let fd = process::add_object_unchanged(&Object::File(file), seen)?;
@@ -278,6 +280,8 @@ fn try_fstat(fd: u64, buf: u64) -> Result<i64, i64> {
         size: 0,
         mode,
         links: 1,
+        user: 0,
+        group: 0,
     };
     let meta = match object(fd)? {
         Object::File(file) => file.lock().map_err(errno)?.metadata(),

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use common::*;
 use ext2::{Ext2, MountError};
-use vfs::{Error, FileSystem, Inode, Kind, OpenFile, Whence};
+use vfs::{Error, FileSystem, Inode, Kind, Whence};
 
 /// Reads `length` bytes at `offset` in calls of at most `step`, against `expected(position)`:
 /// with a fresh reader for each call, and with one for all.
@@ -239,7 +239,7 @@ fn symlinks_and_wrong_kinds_are_refused() {
         assert_eq!(link.metadata().kind, Kind::Symlink);
         assert_eq!(read_at(&link, 0, &mut [0; 8]), Err(Error::Unsupported));
         assert_eq!(read_dir(&link, 0), Err(Error::NotDirectory));
-        assert_eq!(OpenFile::open(link).err(), Some(Error::Unsupported));
+        assert_eq!(open_file(link).err(), Some(Error::Unsupported));
         let dir = find(&fs, "/dir").unwrap();
         assert_eq!(read_at(&dir, 0, &mut [0; 8]), Err(Error::IsDirectory));
         let hello = find(&fs, "/hello.txt").unwrap();
@@ -252,7 +252,7 @@ fn symlinks_and_wrong_kinds_are_refused() {
 #[test]
 fn an_open_file_reads_through() {
     let fs = mount("ext2-1k.img");
-    let mut file = OpenFile::open(find(&fs, "/pattern.bin").unwrap()).unwrap();
+    let mut file = open_file(find(&fs, "/pattern.bin").unwrap()).unwrap();
     assert_eq!(file.seek(Whence::End, -4), Ok(PATTERN_LEN as u64 - 4));
     let mut buf = [0; 16];
     assert_eq!(file.read(&mut buf), Ok(4));
@@ -422,7 +422,7 @@ fn a_kept_reader_has_no_data_once_the_disk_fails() {
     for path in ["/hello.txt", "/pattern.bin"] {
         let disk = TestDisk::new(Arc::new(image("ext2-1k.img")), None);
         let fs = Ext2::mount(disk.clone()).unwrap();
-        let mut file = OpenFile::open(find(&fs, path).unwrap()).unwrap();
+        let mut file = open_file(find(&fs, path).unwrap()).unwrap();
         // Of the longer file, this leaves the reader its indirect block.
         assert!(file.read(&mut [0; 20_000]).unwrap() > 0);
         file.seek(Whence::Start, 0).unwrap();

@@ -53,6 +53,8 @@ pub enum MountError {
     NotExt2,
     /// Incompatible features this driver does not have: their bits.
     Incompatible(u32),
+    /// Made for another system than Linux: its `s_creator_os`.
+    Creator(u32),
     /// The superblock contradicts itself or the disk.
     BadGeometry(&'static str),
     Io(blockdev::Error),
@@ -70,6 +72,7 @@ impl core::fmt::Display for MountError {
                 }
                 Ok(())
             }
+            Self::Creator(os) => write!(f, "made for another system than Linux: creator OS {os}"),
             Self::BadGeometry(why) => write!(f, "bad superblock: {why}"),
             Self::Io(e) => write!(f, "disk: {e}"),
             Self::NoMemory => f.write_str("out of memory"),
@@ -219,6 +222,14 @@ impl Volume {
         let revision = word(76)?;
         if revision > 1 {
             return Err(BadGeometry("unknown revision"));
+        }
+        // Spec, "s_creator_os"; 0 is Linux. The specification defines the high halves of the
+        // owner's IDs for each system separately, so those of another would be read wrongly, and a
+        // wrong owner gives access. Linux's ext2 does not look at the field; `mke2fs -o linux`
+        // makes such a disk again.
+        let creator = word(72)?;
+        if creator != 0 {
+            return Err(MountError::Creator(creator));
         }
         // Revision 0 has neither feature flags nor an inode size field.
         let (incompatible, inode_size) = if revision == 0 {

@@ -19,9 +19,14 @@ struct Image {
 
 impl Image {
     fn new() -> Self {
+        Self::of("ext2-1k.img")
+    }
+
+    /// An image with 1 KiB blocks.
+    fn of(name: &str) -> Self {
         Self {
-            data: image("ext2-1k.img"),
-            clean: mount("ext2-1k.img"),
+            data: image(name),
+            clean: mount(name),
         }
     }
 
@@ -51,7 +56,12 @@ impl Image {
 
     fn inode_number(&self, number: usize) -> usize {
         let table = self.get32(2 * BLOCK + 8) as usize;
-        let size = usize::from(u16::from_le_bytes([self.data[1112], self.data[1113]]));
+        // Revision 0 has no field for the size: it is 128.
+        let size = if self.get32(1024 + 76) == 0 {
+            128
+        } else {
+            usize::from(u16::from_le_bytes([self.data[1112], self.data[1113]]))
+        };
         table * BLOCK + (number - 1) * size
     }
 
@@ -432,5 +442,42 @@ fn a_directory_that_names_itself_stops_at_the_lookup_limit() {
     assert_eq!(
         walk(format!("/nested{}", "/a".repeat(2044))),
         Err(Error::NameTooLong)
+    );
+}
+
+#[test]
+fn owners_have_thirty_two_bits() {
+    for name in ["ext2-1k.img", "ext2-rev0.img"] {
+        for (user, group) in [
+            (0, 65535),
+            (65535, 65536),
+            (65536, 0xFFFF_FFFE),
+            (0xFFFF_FFFE, 0),
+            (0xFFFF_FFFF, 0x1234_5678),
+        ] {
+            let mut image = Image::of(name);
+            let at = image.inode("/hello.txt");
+            image.put16(at + 2, user as u16);
+            image.put16(at + 120, (user >> 16) as u16);
+            image.put16(at + 24, group as u16);
+            image.put16(at + 122, (group >> 16) as u16);
+            let meta = open(image.data, "/hello.txt").unwrap().metadata();
+            assert_eq!((meta.user, meta.group), (user, group), "{name}");
+        }
+    }
+}
+
+#[test]
+fn another_creator_than_linux_is_refused() {
+    for name in ["ext2-1k.img", "ext2-rev0.img"] {
+        for os in [1, 2, 3, 4, u32::MAX] {
+            let data = Image::of(name).superblock(72, os);
+            let error = mount_bytes(data).err();
+            assert_eq!(error, Some(MountError::Creator(os)), "{name}");
+        }
+    }
+    assert_eq!(
+        MountError::Creator(3).to_string(),
+        "made for another system than Linux: creator OS 3"
     );
 }

@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 use core::cell::Cell;
 use core::sync::atomic::Ordering;
 
+use cred::Credentials;
 use signal::Signal;
 
 use super::pipe::{known, no_pipe_left, others};
@@ -230,7 +231,8 @@ fn start_in(job: Job, cpu: usize, mode: &[u8]) -> Result<Pid, String> {
         args.push(arg).map_err(|e| format!("{e:?}"))?;
     }
     let files = process::console_files().map_err(|e| format!("{e}"))?;
-    process::spawn_in_job(job, b"/bin/signaler", &args, cpu, files).map_err(|e| format!("{e}"))
+    process::spawn_in_job(job, Credentials::ROOT, b"/bin/signaler", &args, cpu, files)
+        .map_err(|e| format!("{e}"))
 }
 
 /// Ends [`JOBS`] jobs one after the other, beside one that must not notice.

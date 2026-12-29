@@ -78,7 +78,9 @@ fn metadata(data: &[u8]) -> Vec<usize> {
         let size = le32(data, at + 4) as usize;
         // The root, and one file of each shape, have every used field changed.
         if number == 2 || (kind == 0x8000 && size > 12 * BLOCK) {
-            dense.extend((at..at + 8).chain(at + 26..at + 28));
+            // Mode, owners (both halves), size and links.
+            dense.extend((at..at + 8).chain(at + 24..at + 28));
+            dense.extend(at + 120..at + 124);
             dense.extend((at + 40..at + 100).chain(at + 108..at + 112));
         }
         let pointer = |i: usize| le32(data, at + 40 + 4 * i) as usize;

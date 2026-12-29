@@ -50,7 +50,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 
-use cred::Credentials;
+use cred::{Access, Credentials};
 use kcore::exception::{Esr, TrapFrame, UserFault};
 use kcore::mm::{
     AddressSpace, MAP_BASE, MAP_END, STACK_PAGES, STACK_TOP, USER_BASE, USER_TOP, UserMapError,
@@ -264,6 +264,7 @@ pub mod sys {
     pub const ENOMEM: i64 = -12;
     pub const EBUSY: i64 = -16;
     pub const EFAULT: i64 = -14;
+    pub const EACCES: i64 = -13;
     pub const ENODEV: i64 = -19;
     pub const EINVAL: i64 = -22;
     pub const ENOSYS: i64 = -38;
@@ -697,8 +698,8 @@ impl From<InsertError> for SpawnError {
 /// Who a new process is a child of.
 #[derive(Clone, Copy)]
 enum Maker {
-    /// The kernel, in this job.
-    Kernel(Job),
+    /// The kernel, in this job, for a process with these IDs.
+    Kernel(Job, Credentials),
     /// A process that spawns, whose IDs were these when the call began.
     Spawn(Pid, Changes),
     /// A process one of whose threads forks.
@@ -709,7 +710,7 @@ impl Maker {
     /// The parent, `None` for the kernel.
     fn parent(self) -> Option<Pid> {
         match self {
-            Self::Kernel(_) => None,
+            Self::Kernel(..) => None,
             Self::Spawn(parent, _) | Self::Fork(parent) => Some(parent),
         }
     }
@@ -739,7 +740,7 @@ fn start(
     };
     let (pid, key) = PROCS
         .with(|p| match maker {
-            Maker::Kernel(job) => p.insert_from_kernel(job, Credentials::ROOT, process, start),
+            Maker::Kernel(job, who) => p.insert_from_kernel(job, who, process, start),
             Maker::Spawn(parent, seen) => p.insert(parent, seen, process, start),
             // Only a `Start::Forked` has a key; no thread has the key 0.
             Maker::Fork(parent) => p.insert_forked(parent, forker.unwrap_or(0), process, start),
@@ -792,13 +793,19 @@ pub fn spawn(
     let mut source = bytes;
     let (aspace, entry) = load(&mut source, &args)?;
     let loaded = (aspace, Start::Program(entry));
-    start(Maker::Kernel(0), name, loaded, console_files()?, cpu)
+    start(
+        Maker::Kernel(0, Credentials::ROOT),
+        name,
+        loaded,
+        console_files()?,
+        cpu,
+    )
 }
 
-/// Starts the program at `path` as a new process of the kernel on `cpu`. Reads the disk, so it
-/// sleeps.
+/// Starts the program at `path` as a new process of the kernel on `cpu`, as user 0: for boot and
+/// the tests. Reads the disk, so it sleeps.
 pub fn spawn_path(path: &[u8], args: &ArgBlock, cpu: usize) -> Result<Pid, SpawnError> {
-    spawn_in_job(0, path, args, cpu, console_files()?)
+    spawn_in_job(0, Credentials::ROOT, path, args, cpu, console_files()?)
 }
 
 /// The number of a job that has no process yet. Never given out again.
@@ -807,27 +814,29 @@ pub fn new_job() -> Job {
     LAST.fetch_add(1, Ordering::Relaxed) + 1
 }
 
-/// [`spawn_path`] of a program that belongs to `job`, with these descriptors. On an error they are
-/// dropped.
+/// [`spawn_path`] of a program that belongs to `job`, with these descriptors, as a process with
+/// the IDs `who`, which the path is checked with. On an error the descriptors are dropped.
 pub fn spawn_in_job(
     job: Job,
+    who: Credentials,
     path: &[u8],
     args: &ArgBlock,
     cpu: usize,
     files: Descriptors<Object>,
 ) -> Result<Pid, SpawnError> {
-    spawn_child(Maker::Kernel(job), path, args, cpu, files)
+    spawn_child(Maker::Kernel(job, who), &who, path, args, cpu, files)
 }
 
 fn spawn_child(
     maker: Maker,
+    who: &Credentials,
     path: &[u8],
     args: &ArgBlock,
     cpu: usize,
     files: Descriptors<Object>,
 ) -> Result<Pid, SpawnError> {
     admit(maker.parent())?;
-    let (aspace, entry) = load_file(path, args)?;
+    let (aspace, entry) = load_file(path, who, args)?;
     race_pause(false);
     let loaded = (aspace, Start::Program(entry));
     start(maker, Name::of_path(path), loaded, files, cpu)
@@ -861,19 +870,20 @@ impl elf::Source for FileSource<'_> {
     }
 }
 
-/// [`load`] of the regular file at `path`, closed again on return.
-fn load_file(path: &[u8], args: &ArgBlock) -> Result<(Arc<AddressSpace>, Entry), SpawnError> {
-    let file = crate::fs::open(path)?;
+/// [`load`] of the file at `path`, closed again on return. `who` needs to execute it, not to
+/// read it.
+fn load_file(
+    path: &[u8],
+    who: &Credentials,
+    args: &ArgBlock,
+) -> Result<(Arc<AddressSpace>, Entry), SpawnError> {
+    // Only a regular file opens for this.
+    let file = crate::fs::open(path, who, Access::Execute)?;
     let mut open = file.lock()?;
-    let meta = open.metadata();
-    match meta.kind {
-        vfs::Kind::File => {}
-        vfs::Kind::Directory => return Err(SpawnError::File(vfs::Error::IsDirectory)),
-        _ => return Err(SpawnError::File(vfs::Error::Unsupported)),
-    }
+    let size = open.metadata().size;
     let mut source = FileSource {
         open: &mut open,
-        size: meta.size,
+        size,
     };
     load(&mut source, args)
 }
@@ -1261,12 +1271,12 @@ fn sys_spawn(path: u64, len: u64, args: u64, args_len: u64) -> Result<i64, i64> 
     let parent = current_pid().ok_or(sys::EINVAL)?;
     // All of it again after a change of IDs: the program is looked up and the descriptors are taken
     // with the new ones.
-    with_ids(|_, seen| {
+    with_ids(|who, seen| {
         let (name, args) = program_args(path, len, args, args_len)?;
         let files =
             with_files(|files| files.try_clone_first(STANDARD)).map_err(crate::files::errno)?;
         let maker = Maker::Spawn(parent, seen);
-        let pid = with_irqs(|| spawn_child(maker, &name, &args, next_cpu(), files))?;
+        let pid = with_irqs(|| spawn_child(maker, who, &name, &args, next_cpu(), files))?;
         Ok(pid as i64)
     })
 }
@@ -1321,11 +1331,11 @@ fn sys_exec(frame: &mut TrapFrame) -> Result<(), i64> {
     let me = me().ok_or(sys::EINVAL)?;
     // Up to `begin_exec` nothing of the caller changes, so all of that starts again after a change
     // of IDs.
-    let (path, aspace, start) = with_ids(|_, seen| {
+    let (path, aspace, start) = with_ids(|who, seen| {
         let (path, args) = program_args(frame.x[0], frame.x[1], frame.x[2], frame.x[3])?;
         with_irqs(|| {
             heap_reserve().map_err(SpawnError::errno)?;
-            let (aspace, start) = load_file(&path, &args).map_err(SpawnError::errno)?;
+            let (aspace, start) = load_file(&path, who, &args).map_err(SpawnError::errno)?;
             race_pause(false);
             // Without the process's lock: another thread may need it to finish what it does.
             become_only_thread(me, seen)?;

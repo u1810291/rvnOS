@@ -5,7 +5,8 @@
 # /bin/touch, for fork /bin/forker, for map /bin/mapper, for threads /bin/threader, for futexes
 # /bin/futexer, for pipes /bin/piper, /bin/cat and /bin/wc, for signals /bin/signaler and
 # /bin/stormer, for users /bin/user, and /bin/large, 6 MiB) and programs that must be refused or are
-# written by hand.
+# written by hand. /perm holds the files of the permission tests. Every owner and mode on the disk is
+# set from the table below and checked.
 # Usage: scripts/make-root-image.sh OUT
 # Needs e2fsprogs (mke2fs, e2fsck); without it: exit status 3.
 set -euo pipefail
@@ -29,7 +30,7 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 src="$work/src"
 ext2_content "$src"
-mkdir -p "$src/sbin" "$src/bin"
+mkdir -p "$src/sbin" "$src/bin" "$src/perm/closed/sub" "$src/perm/search" "$src/perm/list"
 cp "$built/init" "$src/sbin/init"
 for program in args spawner tpidr waiter execer chain dirty fresh touch forker mapper threader futexer piper signaler stormer user cat wc large; do
     cp "$built/$program" "$src/bin/$program"
@@ -39,9 +40,15 @@ if [[ -x $strip ]]; then
 fi
 # Cut inside a segment's bytes.
 head -c $((5 << 20)) "$src/bin/large" > "$src/bin/large-cut"
-python3 -I - "$src/bin" <<'PY'
+# A root-only program for user-drop.
+cp "$src/bin/user" "$src/perm/x-root"
+for file in root owner owner-not group group-not other big closed/file closed/sub/file search/file \
+    list/file; do
+    printf '%s\n' "$file" >"$src/perm/$file"
+done
+python3 -I - "$src/bin" "$src/perm" <<'PY'
 import struct, sys
-bin = sys.argv[1]
+bin, perm = sys.argv[1:]
 
 
 def elf(code, memsz=None, flags=5):
@@ -93,6 +100,10 @@ files = {
 for name, data in files.items():
     with open(f"{bin}/{name}", "wb") as f:
         f.write(data)
+# Each exits with a code of its own.
+for name, status in (("x-only", 33), ("x-owner", 34), ("no-x", 35)):
+    with open(f"{perm}/{name}", "wb") as f:
+        f.write(elf(exits(status)))
 # Large files, for loading that must not depend on the kernel's heap: one as large as it and one
 # a large part of it (both sparse, neither an ELF), and a program that is nearly all relocations.
 with open(bin + "/heap-4m", "wb") as f:
@@ -133,6 +144,27 @@ ext2_fixed "$src"
 
 uuid=11111111-2222-3333-4444-555555555555
 rm -f "$out"
-"$bin/mke2fs" -q -F -N 160 -m 0 -U "$uuid" -b 1024 -t ext2 -O "none,filetype,sparse_super" \
+"$bin/mke2fs" -q -F -N 192 -m 0 -U "$uuid" -b 1024 -t ext2 -O "none,filetype,sparse_super" \
     -E "root_owner=0:0,hash_seed=$uuid" -d "$src" "$out" 32m
+# Programs, and what the tests expect ENOEXEC from, may be run by everybody.
+cat >"$work/owners" <<'TABLE'
+0755 0 0 /sbin/init
+0755 0 0 /bin/*
+0755 0 0 /empty
+0600 0 0 /perm/root
+0400 1000 0 /perm/owner
+0044 1000 1000 /perm/owner-not
+0040 0 2000 /perm/group
+0604 0 2000 /perm/group-not
+0004 0 0 /perm/other
+0400 70000 80000 /perm/big
+0700 0 0 /perm/closed
+0711 0 0 /perm/search
+0744 0 0 /perm/list
+0111 0 0 /perm/x-only
+0700 0 0 /perm/x-root
+0500 1000 0 /perm/x-owner
+0644 0 0 /perm/no-x
+TABLE
+ext2_owners "$out" "$src" "$work/owners"
 checked="$("$bin/e2fsck" -fn "$out" 2>&1)" || { echo "$checked" >&2; exit 1; }

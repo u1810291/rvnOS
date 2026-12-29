@@ -3,11 +3,13 @@
 //!
 //! ids THREADS MANY: every result of get_ids and set_ids; THREADS 0 leaves out what needs
 //! threads, MANY 1 says that there is more than one CPU. again CALL: open, spawn or exec while
-//! another thread changes the IDs. inherit: what descriptors do over set_ids, fork, spawn and exec, and close_from. drop FORM
-//! ROUNDS: a child is made at the moment its parent gives up user 0, by fork or spawn. signal: who
-//! may signal whom. limit THREADS: the processes and threads of one user. table: users fill the
-//! table up to its reserve, and wait for signal 15 to leave it. same, inherited, kept and check are
-//! the programs it starts.
+//! another thread changes the IDs. files and perm-exec THREADS: the permission checks on files
+//! (../perm.rs). inherit: what descriptors do over set_ids, fork, spawn and exec, and close_from.
+//! drop FORM ROUNDS: at the moment a process gives up user 0 it makes a child by fork or spawn, or
+//! another thread of it opens a file of user 0, or executes or spawns a program of user 0. signal:
+//! who may signal whom. limit THREADS: the processes and threads of one user. table: users fill the
+//! table up to its reserve, and wait for signal 15 to leave it. same, inherited, kept, check,
+//! root-spawned and root-exec are the programs it starts.
 
 #![no_std]
 #![no_main]
@@ -22,6 +24,9 @@ use ulib::{eprintln, println, signal as sig, sys, thread};
 #[path = "../signals.rs"]
 mod signals;
 use signals::*;
+
+#[path = "../perm.rs"]
+mod perm;
 
 ulib::entry!(main);
 
@@ -70,11 +75,20 @@ fn main() -> i64 {
             Some(b"exec") => execs_again(),
             _ => 99,
         },
+        Some(b"files") => perm::files(),
+        Some(b"perm-exec") => perm::starts(args.next() != Some(b"0")),
         Some(b"inherit") => inherit(),
         Some(b"drop") => {
-            let form = args.next();
+            let form = match args.next() {
+                Some(b"fork") => Form::Fork,
+                Some(b"spawn") => Form::Spawn,
+                Some(b"open") => Form::Open,
+                Some(b"exec") => Form::Exec,
+                Some(b"spawn-root") => Form::SpawnRoot,
+                _ => return 99,
+            };
             let rounds = args.next().and_then(ulib::decimal).unwrap_or(0);
-            dropping(form == Some(b"spawn"), rounds)
+            dropping(form, rounds)
         }
         Some(b"signal") => signal(),
         Some(b"limit") => {
@@ -91,6 +105,10 @@ fn main() -> i64 {
         Some(b"inherited") => inherited(),
         Some(b"kept") => kept(),
         Some(b"check") => check_spawned(),
+        // A program that only user 0 may start must never find itself anything else.
+        Some(b"root-spawned") => i64::from(current()[0] != 0) * 5,
+        Some(b"root-exec") if current()[0] == 0 => 11,
+        Some(b"root-exec") => 5,
         _ => 99,
     }
 }
@@ -457,7 +475,22 @@ static SECRET: AtomicU64 = AtomicU64::new(0);
 static READY: AtomicU32 = AtomicU32::new(0);
 static GO: AtomicU32 = AtomicU32::new(0);
 static GONE: AtomicU32 = AtomicU32::new(0);
-static SPAWNS: AtomicU32 = AtomicU32::new(0);
+static FORM: AtomicU32 = AtomicU32::new(0);
+/// The descriptors open when `set_ids` had returned, and whether there were more later.
+static HELD: AtomicU32 = AtomicU32::new(0);
+static GREW: AtomicU32 = AtomicU32::new(0);
+/// The most files thread B opens in a round.
+const OPENS: u32 = 32;
+
+/// What thread B does while thread A gives up user 0.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Form {
+    Fork,
+    Spawn,
+    Open,
+    Exec,
+    SpawnRoot,
+}
 /// How long thread A waits, in ticks of the counter.
 static DELAY: AtomicU64 = AtomicU64::new(0);
 
@@ -493,6 +526,11 @@ fn spin_for(ticks: u64) {
     }
 }
 
+/// The descriptors from 3 on that are open.
+fn open_descriptors() -> u32 {
+    (3..64).filter(|&fd| offset(fd) >= 0).count() as u32
+}
+
 /// Thread A: wipes the secrets and then gives up user 0.
 extern "C" fn drops(_: u64) -> ! {
     READY.store(1, Ordering::Release);
@@ -500,35 +538,67 @@ extern "C" fn drops(_: u64) -> ! {
         core::hint::spin_loop();
     }
     spin_for(DELAY.load(Ordering::Relaxed));
-    if SPAWNS.load(Ordering::Relaxed) == 0 {
+    let form = FORM.load(Ordering::Relaxed);
+    if form == Form::Fork as u32 {
         SECRET.store(0, Ordering::SeqCst);
         sys::close(3);
-    } else {
+    } else if form == Form::Spawn as u32 {
         sys::dup(1, 0);
     }
     become_user(1000);
+    if form == Form::Open as u32 {
+        let held = open_descriptors();
+        HELD.store(held, Ordering::Relaxed);
+        // Longer than the pause of the kernel and an open together.
+        sys::sleep_ms(3);
+        GREW.store(u32::from(open_descriptors() != held), Ordering::Relaxed);
+    }
     GONE.store(1, Ordering::Release);
     thread::exit()
 }
 
-/// One process of user 0 with a secret, whose thread A drops it while this one, B, makes
-/// children. 10, and 1 if a child was of user 0, and 2 if one was not; 20 and what a child found
-/// that must not. A waits `share` thousandths of the length of a fork or a spawn: of `spawn` ticks,
+/// Thread B of the `open` form: opens a file of user 0 until it is refused. 10, and 1 if files were
+/// open when `set_ids` returned, and 2 if it was refused; 24 if one was opened after that.
+fn opening() -> i64 {
+    let mut refused = false;
+    for _ in 0..OPENS {
+        match sys::open("/perm/root") {
+            fd if fd >= 0 => {}
+            sys::EACCES => {
+                refused = true;
+                break;
+            }
+            _ => return 28,
+        }
+    }
+    while GONE.load(Ordering::Acquire) == 0 {
+        sys::yield_now();
+    }
+    if GREW.load(Ordering::Relaxed) != 0 {
+        return 24;
+    }
+    10 + i64::from(HELD.load(Ordering::Relaxed) > 0) + 2 * i64::from(refused)
+}
+
+/// One process of user 0 whose thread A drops it while this one, B, goes on as `form` says. 10,
+/// and 1 if something was done as user 0, and 2 if something was as an ordinary user; 20 and what
+/// was found that must not be. A waits `share` thousandths of `length`, the length of what B does,
 /// or of a fork of this very process, which is far from that of its parent.
-fn drop_round(spawn: Option<u64>, share: u64) -> i64 {
-    let spawns = spawn.is_some();
-    SPAWNS.store(u32::from(spawns), Ordering::Relaxed);
-    expect!(150, sys::open("/hello.txt"), 3);
-    if spawns {
+fn drop_round(form: Form, length: Option<u64>, share: u64) -> i64 {
+    FORM.store(form as u32, Ordering::Relaxed);
+    if matches!(form, Form::Fork | Form::Spawn) {
+        expect!(150, sys::open("/hello.txt"), 3);
+    }
+    if form == Form::Spawn {
         expect!(151, sys::dup(3, 0), 0);
         expect!(152, sys::close(3), 0);
-    } else {
+    } else if form == Form::Fork {
         SECRET.store(WORD, Ordering::Relaxed);
     }
     let Ok(stack) = Mapping::new(STACK) else {
         return 153;
     };
-    let length = spawn.unwrap_or_else(|| {
+    let length = length.unwrap_or_else(|| {
         let from = sys::clock_ticks();
         let child = sys::fork();
         if child == 0 {
@@ -544,14 +614,26 @@ fn drop_round(spawn: Option<u64>, share: u64) -> i64 {
         sys::yield_now();
     }
     GO.store(1, Ordering::Release);
+    match form {
+        Form::Open => return opening(),
+        Form::Exec => {
+            // The program of user 0 exits with 11. A successful `exec` ends thread A.
+            let refused = sys::exec("/perm/x-root", b"x-root\0root-exec\0") == sys::EACCES;
+            return if refused { 12 } else { 29 };
+        }
+        _ => {}
+    }
     let mut seen = 0;
     loop {
         // One more child once it is done.
         let last = GONE.load(Ordering::Acquire) == 1;
-        let found = if spawns {
-            end_of(sys::spawn("/bin/user", b"/bin/user\0check\0"))
-        } else {
-            in_child(check_forked)
+        let found = match form {
+            Form::Spawn => end_of(sys::spawn("/bin/user", b"/bin/user\0check\0")),
+            Form::SpawnRoot => match sys::spawn("/perm/x-root", b"x-root\0root-spawned\0") {
+                sys::EACCES => 1,
+                child => end_of(child),
+            },
+            _ => in_child(check_forked),
         };
         match found {
             0 => seen |= 1,
@@ -564,24 +646,54 @@ fn drop_round(spawn: Option<u64>, share: u64) -> i64 {
     }
 }
 
-/// The median length of a few spawns, in ticks: until the call returns.
-fn spawn_length() -> u64 {
+/// The median of the lengths of a few calls, in ticks, as `once` measures them.
+fn median(mut once: impl FnMut() -> u64) -> u64 {
     let mut times = [0; 16];
     for time in &mut times {
-        let from = sys::clock_ticks();
-        let child = sys::spawn("/bin/user", b"/bin/user\0check\0");
-        *time = sys::clock_ticks() - from;
-        end_of(child);
+        *time = once();
     }
     times.sort_unstable();
     times[times.len() / 2]
 }
 
-fn dropping(spawns: bool, rounds: u64) -> i64 {
-    let form = if spawns { "spawn" } else { "fork" };
-    // The range of the delays for `spawn`, which is steered: the length in a round can be several
+/// The length of what thread B of `form` does: of a spawn until it returns, or of a few opens.
+fn length_of(form: Form) -> u64 {
+    let spawn = |path, args| {
+        median(|| {
+            let from = sys::clock_ticks();
+            let child = sys::spawn(path, args);
+            let ticks = sys::clock_ticks() - from;
+            end_of(child);
+            ticks
+        })
+    };
+    match form {
+        Form::Fork => 0, // each round measures its own
+        Form::Spawn => spawn("/bin/user", b"/bin/user\0check\0"),
+        Form::Exec | Form::SpawnRoot => spawn("/perm/x-root", b"x-root\0root-spawned\0"),
+        Form::Open => {
+            4 * median(|| {
+                let from = sys::clock_ticks();
+                let fd = sys::open("/perm/root");
+                let ticks = sys::clock_ticks() - from;
+                sys::close(fd as u64);
+                ticks
+            })
+        }
+    }
+}
+
+fn dropping(form: Form, rounds: u64) -> i64 {
+    let name = match form {
+        Form::Fork => "fork",
+        Form::Spawn => "spawn",
+        Form::Open => "open",
+        Form::Exec => "exec",
+        Form::SpawnRoot => "spawn-root",
+    };
+    // The range of the delays, which is steered but for `fork`: the length in a round can be several
     // times what it is when measured here.
-    let measured = if spawns { spawn_length() } else { 0 };
+    let measured = length_of(form);
     let mut length = measured;
     let mut random = Random(0x9e37_79b9_7f4a_7c15);
     let started = sys::clock_ticks();
@@ -589,10 +701,10 @@ fn dropping(spawns: bool, rounds: u64) -> i64 {
     for round in 0..rounds {
         // A bit past the end, so that some rounds are sure to drop after it.
         let share = random.below(1250);
-        let code = in_child(|| drop_round(spawns.then_some(length), share));
+        let code = in_child(|| drop_round(form, (form != Form::Fork).then_some(length), share));
         if !(10..=13).contains(&code) {
             eprintln!(
-                "user: drop {form}: round {round} of {rounds} after {} ms, delay {share}/1000: {code} (22 the word, 23 the descriptor)",
+                "user: drop {name}: round {round} of {rounds} after {} ms, delay {share}/1000: {code} (22 the word, 23 the descriptor, 24 opened late, 25 root's program as another)",
                 ms_since(started)
             );
             return 160;
@@ -609,7 +721,7 @@ fn dropping(spawns: bool, rounds: u64) -> i64 {
         };
     }
     println!(
-        "user: drop {form}: {rounds} rounds in {} ms; rounds with a child of user 0: {roots}, of user 1000: {users}, with both: {both}",
+        "user: drop {name}: {rounds} rounds in {} ms; rounds with something done as user 0: {roots}, as user 1000: {users}, with both: {both}",
         ms_since(started)
     );
     expect!(161, roots > 0 && users > 0, true);

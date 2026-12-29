@@ -84,7 +84,7 @@ than 16 groups, an ID of `u32::MAX`, or anything but 0 in the fourth word. Place
 **Accepted when**
 
 - [ ] every path above is tested from an ordinary user, and none gives other IDs;
-- [ ] in the random test of the process table an ordinary process never changes its IDs, and every process it makes has the same ones
+- [x] in the random test of the process table an ordinary process never changes its IDs, and every process it makes has the same ones
   (a child made before the change keeps user 0, see section 2);
 - [ ] bad arguments of `as` start nothing;
 - [ ] no escape byte of an ordinary program reaches the UART.
@@ -124,11 +124,11 @@ The change takes effect in step 4.
 
 **Accepted when**
 
-- [ ] host tests pass for all orders of `set_ids` with adding a child, a descriptor or a thread, and with `begin_exec`, `end` and `kill`;
-- [ ] in 10,000 rounds on four CPUs no child with the new IDs has a descriptor that was closed, or memory that was wiped, before the
+- [x] host tests pass for all orders of `set_ids` with adding a child, a descriptor or a thread, and with `begin_exec`, `end` and `kill`;
+- [x] in 10,000 rounds on four CPUs no child with the new IDs has a descriptor that was closed, or memory that was wiped, before the
   change;
-- [ ] after `set_ids` has returned, the number of protected files that are open never grows;
-- [ ] no program from a file of user 0 alone ever runs as the ordinary user;
+- [x] after `set_ids` has returned, the number of protected files that are open never grows;
+- [x] no program from a file of user 0 alone ever runs as the ordinary user;
 - [x] without the look at the counter, or without the longer hold in `fork`, a test fails. The gap in `fork` was never hit by chance in
   5,000 rounds, so the tests can make the kernel wait in it (`process::RACE_PAUSE_US`).
 
@@ -153,7 +153,7 @@ The change takes effect in step 4.
 **Accepted when** (`user-inherit`, `user-devices`)
 
 - [ ] every cell of the table has a check;
-- [ ] a file of user 0 opened before the change stays readable, in a forked child too, while opening it again gives `EACCES`;
+- [x] a file of user 0 opened before the change stays readable, in a forked child too, while opening it again gives `EACCES`;
 - [ ] an owner of the screen that gave up user 0 can flush and read input; after `exec`, exit or kill it can do neither, and
   another process can claim the screen;
 - [ ] a reader asleep in `read_input` while its process gives up user 0 gets no event.
@@ -197,7 +197,7 @@ copied. Accounts of memory per user are not needed for what P4 protects, so they
 - [ ] ordinary users use up entries, threads, ASIDs, heap, frames and pipes, one at a time. Each time `kill user` ends them all within
   5 seconds, `ps` does not panic, and `run` works afterwards;
 - [ ] with only entries or ASIDs used up the kernel can start a program without ending any;
-- [ ] the limits are exact with four CPUs competing.
+- [x] the limits are exact with four CPUs competing.
 
 ## 5. Files and ext2
 
@@ -235,12 +235,12 @@ As on Linux (`acl_permission_check` and `generic_permission` in `fs/namei.c`), w
 
 **Accepted when**
 
-- [ ] host tests compare all 512 modes, for owner, group, further group, others and user 0, for files and directories, with a second, plain
+- [x] host tests compare all 512 modes, for owner, group, further group, others and user 0, for files and directories, with a second, plain
   version of the rule;
-- [ ] the IDs 0, 65535, 65536 and `0xFFFFFFFE` read back exactly, user and group separately, on disks of revision 0 and 1;
-- [ ] creators 1 to 4 and `0xFFFFFFFF` are refused;
-- [ ] the tests with damaged and random metadata also change the creator, the owners and the mode, without a panic;
-- [ ] two builds of the test disk are identical, and an unexpected owner fails the build.
+- [x] the IDs 0, 65535, 65536 and `0xFFFFFFFE` read back exactly, user and group separately, on disks of revision 0 and 1;
+- [x] creators 1 to 4 and `0xFFFFFFFF` are refused;
+- [x] the tests with damaged and random metadata also change the creator, the owners and the mode, without a panic;
+- [x] two builds of the test disk are identical, and an unexpected owner fails the build.
 
 ## 6. Signals and devices
 
