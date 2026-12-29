@@ -4,6 +4,7 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use kcore::mm::AddressSpace;
 
@@ -24,6 +25,7 @@ pub(super) fn rows(r: &mut Results, cpu: usize, other: usize) {
     files(r, cpu);
     errors(r, cpu);
     chain(r, cpu);
+    busy(r, cpu);
     kill(r, cpu);
     others(r, cpu, other);
     framebuffer(r, cpu);
@@ -166,6 +168,38 @@ fn chain(r: &mut Results, cpu: usize) {
         format_args!(
             "{} rounds of 1000 execs in one process, same pid, no heap, frames or ASIDs lost: {outcome:?}; {ms} ms",
             ROUNDS + 1
+        ),
+    );
+}
+
+/// Busy kernel threads run until this is set.
+static STOP: AtomicBool = AtomicBool::new(false);
+
+fn spin(_: usize) {
+    while !STOP.load(Ordering::Relaxed) {
+        core::hint::spin_loop();
+    }
+}
+
+/// Loading sleeps for every disk read. In turn with the busy threads, each read would take 8 slices
+/// of 20 ms.
+fn busy(r: &mut Results, cpu: usize) {
+    const BUSY: usize = 8;
+    const EXECS: &[u8] = b"5";
+    const LIMIT_MS: u64 = 5000;
+    STOP.store(false, Ordering::Relaxed);
+    let threads = (0..BUSY)
+        .filter_map(|_| sched::spawn(cpu, sched::PRIO_NORMAL, "busy", spin, 0))
+        .count();
+    let start = kcore::timer::counter();
+    let status = run_disk(cpu, &[b"/bin/chain", EXECS, b"0"]);
+    let ms = (kcore::timer::counter() - start) * 1000 / kcore::timer::frequency().max(1);
+    STOP.store(true, Ordering::Relaxed);
+    r.check(
+        "exec-busy",
+        threads == BUSY && exited(&status, 0) && ms < LIMIT_MS,
+        format_args!(
+            "a program started from disk and 5 execs of it beside {BUSY} busy threads on cpu{cpu}: {ms} ms, at most {LIMIT_MS} expected: {status:?}"
         ),
     );
 }

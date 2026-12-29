@@ -1,10 +1,21 @@
 //! Scheduler policy, independent of how threads are switched.
 //!
-//! * Threads are pinned to a CPU (migration is later work). Each CPU has one run queue per
+//! * Threads are pinned to a CPU (migration is later work). Each CPU has two run queues per
 //!   priority level (0 = highest) and an idle thread that runs only when nothing else can.
 //! * Round robin within a priority level, preempted when the time slice (in timer ticks)
 //!   runs out; a newly runnable thread of higher priority preempts at the next decision
 //!   point.
+//! * A thread that was woken runs before the busy ones of its level: it waits in the level's
+//!   `woken` queue and may displace a busy thread, which then goes on first and with the rest of
+//!   its slice. While it runs it is `boosted`, until it blocks, yields or uses up its slice, and is
+//!   not displaced by the next woken one.
+//! * Woken threads cannot starve busy ones: each tick a boosted thread runs while a busy one of
+//!   its level waits costs the level one `credit`, each tick of a thread of the level that is not boosted gives
+//!   one back, up to [`CREDIT`]. Without credit the busy ones go first. So beside busy threads the
+//!   woken ones get at most about half of the ticks, and one that finds no credit waits for about
+//!   one tick, not for a slice of every busy thread.
+//! * Known limit: ticks are counted, not time. A thread that always sleeps just before a tick is
+//!   not charged.
 //! * `block_current` / `wake` cannot lose a wake-up: a `wake` that arrives while the target
 //!   is still running (before it blocks) is remembered and makes its next `block_current`
 //!   return immediately.
@@ -24,6 +35,8 @@ use alloc::vec::Vec;
 
 pub type Tid = usize;
 pub const PRIORITIES: usize = 4;
+/// Ticks that woken threads may run in a row on a CPU while busy ones of their level wait.
+pub const CREDIT: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
@@ -46,7 +59,12 @@ pub struct Thread {
     pub state: State,
     /// A wake-up that arrived while the thread was not blocked.
     pub wake_pending: bool,
+    /// Ticks left before a peer gets its turn. Refilled when the thread is woken or goes to the
+    /// back of its queue, not when it is switched in.
     pub slice_left: u32,
+    /// It was last picked from the `woken` queue and has not used up its slice since. Means
+    /// something for the current thread only.
+    pub boosted: bool,
     /// Ticks spent running.
     pub runtime: u64,
     /// Times it was switched in.
@@ -64,7 +82,13 @@ pub enum Error {
 
 #[cfg_attr(test, derive(Debug, Clone, PartialEq))]
 struct Cpu {
+    /// Per level, the threads that are ready and were not just woken.
     queues: [VecDeque<Tid>; PRIORITIES],
+    /// Per level, the threads that were woken and have not used up a slice since.
+    woken: [VecDeque<Tid>; PRIORITIES],
+    /// Per level, how many ticks woken threads may still run while others wait: 0..=CREDIT. Not one
+    /// for the CPU: a busy level would earn it, and the woken threads below would spend it.
+    credit: [u32; PRIORITIES],
     current: Option<Tid>,
     idle: Option<Tid>,
 }
@@ -86,6 +110,15 @@ pub struct Scheduler<C = ()> {
     next: Tid,
     cpus: Vec<Cpu>,
     slice: u32,
+}
+
+/// The queued thread that is next on a CPU.
+#[derive(Clone, Copy)]
+struct Queued {
+    level: usize,
+    /// It is in the `woken` queue of the level.
+    woken: bool,
+    tid: Tid,
 }
 
 /// The counter value the CPU's timer must fire at next, or `None` for no timer at all.
@@ -119,6 +152,8 @@ impl<C> Scheduler<C> {
             cpus: (0..cpus)
                 .map(|_| Cpu {
                     queues: core::array::from_fn(|_| VecDeque::new()),
+                    woken: core::array::from_fn(|_| VecDeque::new()),
+                    credit: [CREDIT; PRIORITIES],
                     current: None,
                     idle: None,
                 })
@@ -183,22 +218,23 @@ impl<C> Scheduler<C> {
     }
 
     /// Makes room for one more thread on `cpu` at `priority`, so that the following
-    /// [`Self::add`] allocates nothing, and neither does any later wake-up: the queue can hold
-    /// every thread that could be in it.
+    /// [`Self::add`] allocates nothing, and neither does any later wake-up or switch: both queues
+    /// of the level can hold every thread that could be in them.
     pub fn reserve(&mut self, cpu: usize, priority: u8) -> Result<(), Error> {
         self.threads.try_reserve(1).map_err(|_| Error::NoMemory)?;
         let peers = self
             .threads()
             .filter(|(_, t)| t.cpu == cpu && t.priority == priority)
             .count();
-        let queue = self
-            .cpu(cpu)?
-            .queues
-            .get_mut(usize::from(priority))
-            .ok_or(Error::BadPriority)?;
-        queue
-            .try_reserve((peers + 1).saturating_sub(queue.len()))
-            .map_err(|_| Error::NoMemory)
+        let level = usize::from(priority);
+        let c = self.cpu(cpu)?;
+        for queues in [&mut c.queues, &mut c.woken] {
+            let queue = queues.get_mut(level).ok_or(Error::BadPriority)?;
+            queue
+                .try_reserve((peers + 1).saturating_sub(queue.len()))
+                .map_err(|_| Error::NoMemory)?;
+        }
+        Ok(())
     }
 
     /// Adds a thread. `running` marks the context already executing on `cpu` (a boot or
@@ -266,6 +302,7 @@ impl<C> Scheduler<C> {
             },
             wake_pending: false,
             slice_left: slice,
+            boosted: false,
             runtime: 0,
             switches: u64::from(running),
         };
@@ -279,12 +316,21 @@ impl<C> Scheduler<C> {
         Ok(())
     }
 
-    fn best_queued(&self, cpu: usize) -> Option<(usize, Tid)> {
+    /// Of the highest level with a queued thread: the first woken one, or without credit the first
+    /// of the others, if there is one.
+    fn best_queued(&self, cpu: usize) -> Option<Queued> {
         let c = self.cpus.get(cpu)?;
-        c.queues
-            .iter()
-            .enumerate()
-            .find_map(|(p, q)| q.front().map(|&t| (p, t)))
+        let mut levels = c.queues.iter().zip(&c.woken).zip(&c.credit).enumerate();
+        levels.find_map(|(level, ((normal, woken), &credit))| {
+            let first = |queue: &VecDeque<Tid>, woken| {
+                queue.front().map(|&tid| Queued { level, woken, tid })
+            };
+            if credit > 0 {
+                first(woken, true).or_else(|| first(normal, false))
+            } else {
+                first(normal, false).or_else(|| first(woken, true))
+            }
+        })
     }
 
     /// Makes runnable the sleepers on `cpu` whose deadline is `<= now`. `now` and the deadlines
@@ -307,7 +353,7 @@ impl<C> Scheduler<C> {
     /// current one. Does not charge the running thread's time slice.
     pub fn wake_due(&mut self, cpu: usize, now: u64) -> bool {
         self.wake_sleepers(cpu, now);
-        self.should_preempt(cpu)
+        self.preempts_from_interrupt(cpu)
     }
 
     /// The earliest deadline among the sleepers on `cpu`: when the timer must fire next for
@@ -331,32 +377,73 @@ impl<C> Scheduler<C> {
         };
         let Ok(t) = self.get(cur) else { return false };
         t.runtime += 1;
-        let (prio, idle) = (usize::from(t.priority), t.idle);
+        let (prio, idle, boosted) = (usize::from(t.priority), t.idle, t.boosted);
         t.slice_left = t.slice_left.saturating_sub(1);
         let expired = t.slice_left == 0;
+        if expired {
+            // From now on a busy thread like any other, also if nothing else is ready.
+            t.boosted = false;
+        }
+        let Ok(c) = self.cpu(cpu) else { return false };
+        let busy_wait = c.queues.get(prio).is_some_and(|q| !q.is_empty());
+        let Some(credit) = c.credit.get_mut(prio) else {
+            return false;
+        };
+        if boosted {
+            if busy_wait {
+                *credit = credit.saturating_sub(1);
+            }
+        } else if !idle {
+            *credit = (*credit + 1).min(CREDIT);
+        }
+        let spent = *credit == 0;
         match self.best_queued(cpu) {
             None => false,
             Some(_) if idle => true,
-            Some((p, _)) => p < prio || (expired && p <= prio),
+            Some(q) if q.level == prio => {
+                // A boosted thread makes way for a busy one when the credit is gone, any other
+                // thread for a woken one, now that there is credit.
+                expired || if boosted { spent && !q.woken } else { q.woken }
+            }
+            Some(q) => q.level < prio,
         }
     }
 
-    /// Whether a queued thread should displace the current one right away (used after a
-    /// wake-up, without waiting for the slice to end).
-    pub fn should_preempt(&self, cpu: usize) -> bool {
-        let Some(cur) = self.current(cpu).and_then(|c| self.thread(c)) else {
-            return self.best_queued(cpu).is_some();
+    /// Whether a queued thread should displace the current one right away, asked in an interrupt
+    /// after a wake-up: one of a higher priority, or a woken one of the same priority if there is
+    /// credit and the current one was not itself woken.
+    pub fn preempts_from_interrupt(&self, cpu: usize) -> bool {
+        self.preempts(cpu, true)
+    }
+
+    /// [`Self::preempts_from_interrupt`] for a wake-up done by the current thread itself: only one
+    /// of a higher priority displaces it. Otherwise a writer would be switched away at every small
+    /// write to a pipe. A woken peer is next when the current thread blocks or yields, or at the
+    /// next tick.
+    pub fn preempts_waker(&self, cpu: usize) -> bool {
+        self.preempts(cpu, false)
+    }
+
+    fn preempts(&self, cpu: usize, by_peer: bool) -> bool {
+        let Some(best) = self.best_queued(cpu) else {
+            return false;
         };
-        match self.best_queued(cpu) {
-            None => false,
-            Some((p, _)) => {
-                cur.idle || cur.state != State::Running || p < usize::from(cur.priority)
-            }
-        }
+        let Some(cur) = self.current(cpu).and_then(|c| self.thread(c)) else {
+            return true;
+        };
+        let prio = usize::from(cur.priority);
+        let credit = self.cpus.get(cpu).and_then(|c| c.credit.get(prio));
+        let credit = credit.is_some_and(|&credit| credit > 0);
+        cur.idle
+            || cur.state != State::Running
+            || best.level < prio
+            || (by_peer && best.level == prio && best.woken && credit && !cur.boosted)
     }
 
     /// Picks the next thread for `cpu`. A current thread that is still `Running` goes to the
-    /// back of its queue. Returns `None` if the current thread should simply continue.
+    /// back of its level's normal queue with a new slice; if it was displaced before its slice was
+    /// used up, to the front of the queue it came from with the rest of it. Returns `None` if the
+    /// current thread should simply continue.
     pub fn schedule(&mut self, cpu: usize) -> Option<Switch> {
         self.schedule_context(cpu).map(|(switch, _)| switch)
     }
@@ -375,10 +462,10 @@ impl<C> Scheduler<C> {
             .filter(|t| t.state == State::Running);
         let next = match (best, running) {
             // Keep running a current thread of strictly higher priority.
-            (Some((p, _)), Some(cur)) if !cur.idle && usize::from(cur.priority) < p => {
+            (Some(q), Some(cur)) if !cur.idle && usize::from(cur.priority) < q.level => {
                 return None;
             }
-            (Some((_, tid)), _) => tid,
+            (Some(q), _) => q.tid,
             (None, Some(_)) => return None,
             (None, None) => self.cpus.get(cpu)?.idle?,
         };
@@ -389,29 +476,55 @@ impl<C> Scheduler<C> {
             self.index(next)?
         };
         let c = self.cpus.get_mut(cpu)?;
-        if let Some((p, _)) = best {
-            c.queues[p].pop_front();
+        let from_woken = best.is_some_and(|q| q.woken);
+        if let Some(q) = best {
+            let queues = if q.woken { &mut c.woken } else { &mut c.queues };
+            queues[q.level].pop_front();
         }
         if prev == Some(next) {
             // The current thread was woken between blocking and switching away (it sat in
             // its own queue): it simply keeps running. Without this it would stay marked
             // Runnable while current and be dropped from every queue at its next switch.
-            self.threads.get_mut(next_at)?.thread.state = State::Running;
+            let t = &mut self.threads.get_mut(next_at)?.thread;
+            t.state = State::Running;
+            t.boosted = from_woken;
             return None;
         }
         if prev_running && let Some(e) = prev_at.and_then(|at| self.threads.get_mut(at)) {
             let t = &mut e.thread;
             t.state = State::Runnable;
-            t.slice_left = slice;
-            if !t.idle {
-                c.queues[usize::from(t.priority)].push_back(e.tid);
+            let level = usize::from(t.priority);
+            // By a higher priority; or, within the level, a busy thread by a woken one, or a woken
+            // one that has used up the credit by a busy one. A thread that yields in such a moment
+            // counts as displaced too: the other runs, and the rest of the slice is all it keeps.
+            let displaced = best.is_some_and(|q| {
+                q.level < level
+                    || if t.boosted {
+                        !q.woken && c.credit[level] == 0
+                    } else {
+                        q.woken
+                    }
+            });
+            if t.idle {
+                // Never queued.
+            } else if displaced && t.slice_left > 0 {
+                let queues = if t.boosted {
+                    &mut c.woken
+                } else {
+                    &mut c.queues
+                };
+                queues[level].push_front(e.tid);
+            } else {
+                t.slice_left = slice;
+                t.boosted = false;
+                c.queues[level].push_back(e.tid);
             }
         }
         c.current = Some(next);
         let entry = self.threads.get_mut(next_at)?;
         let t = &mut entry.thread;
         t.state = State::Running;
-        t.slice_left = slice;
+        t.boosted = from_woken;
         t.switches += 1;
         let switch = Switch {
             prev,
@@ -458,11 +571,14 @@ impl<C> Scheduler<C> {
         Ok(())
     }
 
+    /// After a wake-up: ahead of the threads of its level that are only busy, with a full slice.
     fn make_runnable(&mut self, tid: Tid) -> Result<usize, Error> {
+        let slice = self.slice;
         let t = self.get(tid)?;
         t.state = State::Runnable;
+        t.slice_left = slice;
         let (cpu, prio) = (t.cpu, usize::from(t.priority));
-        self.cpu(cpu)?.queues[prio].push_back(tid);
+        self.cpu(cpu)?.woken[prio].push_back(tid);
         Ok(cpu)
     }
 
@@ -583,7 +699,10 @@ mod tests {
             })
         );
         assert_eq!(s.wake(0), Ok(Some(0)));
-        assert!(s.should_preempt(0), "idle yields to a woken thread");
+        assert!(
+            s.preempts_from_interrupt(0),
+            "idle yields to a woken thread"
+        );
         assert_eq!(
             s.schedule(0),
             Some(Switch {
@@ -622,7 +741,8 @@ mod tests {
         assert_eq!(s.schedule(0).unwrap().next, 0);
         assert_eq!(s.block_current(0), Ok(true));
         assert_eq!(s.wake(0), Ok(Some(0)), "blocked: queued again");
-        // Peer is ahead in the queue, so thread 0 switches away while queued...
+        // Without credit the peer goes first, so thread 0 switches away while queued...
+        s.cpus[0].credit[1] = 0;
         assert_eq!(
             s.schedule(0),
             Some(Switch {
@@ -642,11 +762,13 @@ mod tests {
         );
         assert_eq!(s.thread(0).unwrap().state, State::Running);
 
-        // Same race with nothing else queued: the woken thread just keeps running.
+        // Same race with credit: the woken thread is next and just keeps running.
+        s.cpus[0].credit[1] = 1;
         assert_eq!(s.block_current(0), Ok(true));
         assert_eq!(s.wake(0), Ok(Some(0)));
-        s.cpus[0].queues[1].retain(|&t| t != peer); // only thread 0 queued
+        assert_eq!(s.cpus[0].queues[1], [peer]);
         assert_eq!(s.schedule(0), None);
+        assert!(s.cpus[0].woken[1].is_empty() && s.thread(0).unwrap().boosted);
         assert_eq!(
             s.thread(0).unwrap().state,
             State::Running,
@@ -771,12 +893,34 @@ mod tests {
             s.schedule(0).unwrap();
             tids.push(t);
         }
-        let room = s.cpus[0].queues[0].capacity();
-        assert!(room >= tids.len());
-        for t in tids {
+        let room = |s: &Scheduler| {
+            let c = &s.cpus[0];
+            (c.queues[0].capacity(), c.woken[0].capacity())
+        };
+        let before = room(&s);
+        assert!(before.0 >= tids.len() && before.1 >= tids.len());
+        for &t in &tids {
             s.wake(t).unwrap();
         }
-        assert_eq!(s.cpus[0].queues[0].capacity(), room);
+        assert_eq!(s.cpus[0].woken[0].len(), tids.len());
+        assert_eq!(room(&s), before);
+        // Displaced to the front of both queues, and each in turn through the back of the other.
+        for now in 1..=1000 {
+            if s.tick(0, now) {
+                s.schedule(0);
+            }
+            if now % 7 == 0 {
+                let cur = s.current(0).unwrap();
+                s.block_current(0).unwrap();
+                s.schedule(0);
+                s.wake(cur).unwrap();
+            }
+            assert_eq!(room(&s), before);
+        }
+        assert!(
+            s.cpus[0].woken[0].len() < tids.len() / 2,
+            "most are busy now"
+        );
     }
 
     #[test]
@@ -823,6 +967,225 @@ mod tests {
         );
     }
 
+    /// Blocks the current thread and wakes it after the switch; the thread that runs then.
+    fn doze(s: &mut Scheduler) -> Tid {
+        let cur = s.current(0).unwrap();
+        assert_eq!(s.block_current(0), Ok(true));
+        let next = s.schedule(0).unwrap().next;
+        assert_eq!(s.wake(cur), Ok(Some(0)));
+        next
+    }
+
+    #[test]
+    fn a_woken_thread_goes_first_and_the_displaced_one_keeps_its_turn() {
+        let mut s = one_cpu(3);
+        let a = s.add(0, 1, false, false).unwrap();
+        let b = s.add(0, 1, false, false).unwrap();
+        // The boot thread is woken while `a` runs, in the first tick of its slice.
+        assert_eq!(doze(&mut s), a);
+        assert!(s.preempts_from_interrupt(0), "displaces a busy peer");
+        assert!(!s.preempts_waker(0), "but not the thread that woke it");
+        assert!(s.tick(0, 1), "which it displaces at the next tick");
+        assert_eq!(s.schedule(0).unwrap().next, 0);
+        assert!(s.thread(0).unwrap().boosted);
+        assert_eq!(s.cpus[0].queues[1], [a, b], "in front, not at the back");
+        assert_eq!(s.thread(a).unwrap().slice_left, 2);
+        assert_eq!(doze(&mut s), a, "goes on");
+        assert_eq!(s.thread(a).unwrap().slice_left, 2, "with what it had left");
+        assert!(!s.thread(a).unwrap().boosted);
+        // At the end of its slice it goes to the back like any other.
+        s.schedule(0).unwrap();
+        assert_eq!(doze(&mut s), a);
+        s.get(a).unwrap().slice_left = 1;
+        assert!(s.tick(0, 2));
+        assert_eq!(s.schedule(0).unwrap().next, 0);
+        assert_eq!(s.cpus[0].queues[1], [b, a]);
+        assert_eq!(s.thread(a).unwrap().slice_left, 3);
+    }
+
+    #[test]
+    fn woken_threads_run_in_the_order_they_were_woken() {
+        let mut s = one_cpu(2);
+        let [a, b, busy] = core::array::from_fn(|_| s.add(0, 1, false, false).unwrap());
+        assert_eq!(doze(&mut s), a);
+        assert_eq!(doze(&mut s), 0, "woken: before the others");
+        // `a` was woken while the boot thread runs, which was woken itself.
+        assert!(!s.preempts_from_interrupt(0));
+        assert_eq!(doze(&mut s), a);
+        assert_eq!(s.cpus[0].woken[1], [0]);
+        assert_eq!(s.cpus[0].queues[1], [b, busy]);
+        // One that yields was woken no longer, and goes behind the busy ones.
+        assert_eq!(s.schedule(0).unwrap().next, 0);
+        assert_eq!(s.cpus[0].queues[1], [b, busy, a]);
+        assert!(!s.thread(a).unwrap().boosted);
+        assert_eq!(s.schedule(0).unwrap().next, b);
+    }
+
+    #[test]
+    fn a_boosted_thread_makes_way_when_the_credit_is_gone_and_comes_back_after_a_tick() {
+        let mut s = one_cpu(5);
+        let a = s.add(0, 1, false, false).unwrap();
+        let b = s.add(0, 1, false, false).unwrap();
+        assert_eq!(doze(&mut s), a);
+        s.schedule(0).unwrap();
+        assert_eq!((s.current(0), s.cpus[0].credit[1]), (Some(0), CREDIT));
+        assert!(!s.tick(0, 1), "one tick of two");
+        assert!(s.tick(0, 2), "the credit is gone");
+        assert_eq!(s.schedule(0).unwrap().next, a);
+        assert_eq!(s.cpus[0].woken[1], [0], "still ahead of the busy ones");
+        assert_eq!(s.thread(0).unwrap().slice_left, 3);
+        assert!(!s.preempts_from_interrupt(0), "not before the next tick");
+        assert!(s.tick(0, 3), "which gives credit again");
+        assert_eq!(s.schedule(0).unwrap().next, 0);
+        assert_eq!(s.cpus[0].queues[1], [a, b]);
+        // Its slice is used up in the end: a busy thread like the others.
+        let mut now = 3;
+        while s.cpus[0].queues[1].back() != Some(&0) {
+            now += 1;
+            assert!(now < 12, "still boosted");
+            if s.tick(0, now) {
+                s.schedule(0);
+            }
+        }
+        assert_eq!(s.thread(0).unwrap().slice_left, 5);
+        assert!(s.cpus[0].woken[1].is_empty());
+    }
+
+    #[test]
+    fn a_boosted_thread_alone_is_not_charged_and_is_busy_after_its_slice() {
+        let mut s = one_cpu(2);
+        assert_eq!(s.block_current(0), Ok(true));
+        s.schedule(0).unwrap();
+        s.wake(0).unwrap();
+        s.schedule(0).unwrap();
+        assert!(!s.tick(0, 1));
+        assert!(s.thread(0).unwrap().boosted);
+        assert!(!s.tick(0, 2));
+        assert!(!s.thread(0).unwrap().boosted, "used up its slice");
+        assert_eq!(s.cpus[0].credit[1], CREDIT);
+        // So one that is woken now displaces it.
+        s.sleep_current(0, 3).unwrap();
+        s.schedule(0).unwrap();
+        let a = s.add(0, 1, false, false).unwrap();
+        s.schedule(0).unwrap();
+        assert_eq!(s.current(0), Some(a));
+        assert!(s.wake_due(0, 3));
+    }
+
+    #[test]
+    fn a_higher_priority_displaces_at_once_and_the_displaced_one_keeps_its_place() {
+        let mut s = one_cpu(3);
+        let a = s.add(0, 1, false, false).unwrap();
+        let high = s.add(0, 0, false, false).unwrap();
+        assert_eq!(s.schedule(0).unwrap().next, high);
+        assert_eq!(s.cpus[0].queues[1], [0, a], "in front");
+        assert_eq!(s.block_current(0), Ok(true));
+        assert_eq!(s.schedule(0).unwrap().next, 0);
+        s.wake(high).unwrap();
+        assert!(s.preempts_waker(0) && s.preempts_from_interrupt(0));
+        // Also a boosted one, which stays ahead of the busy ones; and without credit.
+        s.schedule(0).unwrap();
+        s.block_current(0).unwrap();
+        assert_eq!(s.schedule(0).unwrap().next, 0);
+        assert_eq!(doze(&mut s), a);
+        assert_eq!(s.schedule(0).unwrap().next, 0);
+        s.cpus[0].credit[1] = 0;
+        s.wake(high).unwrap();
+        assert!(s.preempts_waker(0) && s.preempts_from_interrupt(0));
+        assert_eq!(s.schedule(0).unwrap().next, high);
+        assert_eq!(s.cpus[0].woken[1], [0]);
+        // A woken thread of a lower priority displaces nobody.
+        let low = s.add(0, 2, false, false).unwrap();
+        s.cpus[0].credit[1] = CREDIT;
+        s.block_current(0).unwrap();
+        s.cpus[0].woken[1].clear();
+        s.cpus[0].queues[1].clear();
+        assert_eq!(s.schedule(0).unwrap().next, low);
+        s.block_current(0).unwrap();
+        s.schedule(0).unwrap();
+        s.wake(high).unwrap();
+        s.schedule(0).unwrap();
+        s.wake(low).unwrap();
+        assert!(!s.preempts_from_interrupt(0) && !s.tick(0, 1));
+    }
+
+    #[test]
+    fn a_busy_thread_of_a_higher_priority_earns_no_credit_for_the_levels_below() {
+        let mut s = one_cpu(9);
+        s.add(0, 0, false, false).unwrap();
+        s.schedule(0).unwrap();
+        s.cpus[0].credit[1] = 0;
+        for now in 1..5 {
+            s.tick(0, now);
+        }
+        assert_eq!(s.cpus[0].credit[1], 0);
+    }
+
+    #[test]
+    fn two_threads_that_wake_each_other_leave_the_busy_ones_half_of_the_ticks() {
+        for slice in 1..=3 {
+            // The pair is the boot thread and the first of the others.
+            let mut s = one_cpu(slice);
+            let other = s.add(0, 1, false, false).unwrap();
+            s.block_current(0).unwrap();
+            s.schedule(0).unwrap();
+            let busy: Vec<Tid> = (0..4).map(|_| s.add(0, 1, false, false).unwrap()).collect();
+            for now in 1..=8000 {
+                // Many hand-offs per tick, as long as one of the pair runs.
+                for _ in 0..5 {
+                    let cur = s.current(0).unwrap();
+                    if cur == 0 || cur == other {
+                        let peer = if cur == 0 { other } else { 0 };
+                        assert!(s.wake(peer).is_ok() && !s.preempts_waker(0));
+                        if s.block_current(0) == Ok(true) {
+                            s.schedule(0);
+                        }
+                    }
+                }
+                if s.tick(0, now) {
+                    s.schedule(0);
+                }
+            }
+            // Half of the ticks for four threads. With a slice of one tick each tick makes the one
+            // of the pair that runs a busy thread, the fifth.
+            let share = if slice == 1 { 8000 / 5 } else { 8000 / 2 / 4 };
+            for t in busy {
+                let ran = s.thread(t).unwrap().runtime;
+                assert!(ran.abs_diff(share) <= 5, "slice {slice}: {ran} of {share}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_sleeper_beside_busy_threads_never_waits_longer_than_a_tick() {
+        let mut s = one_cpu(2);
+        for _ in 0..8 {
+            s.add(0, 1, false, false).unwrap();
+        }
+        // The boot thread runs for a tick and sleeps for one, again and again.
+        let (mut due, mut worst, mut rounds) = (0, 0, 0);
+        let mut started = true;
+        for now in 1..=1000 {
+            if s.tick(0, now) {
+                s.schedule(0);
+            }
+            if s.current(0) != Some(0) {
+                continue;
+            }
+            if started {
+                due = now + 1;
+                s.sleep_current(0, due).unwrap();
+                s.schedule(0).unwrap();
+                rounds += 1;
+            } else {
+                worst = worst.max(now - due);
+            }
+            started = !started;
+        }
+        assert!(worst <= 1, "{worst}");
+        assert!(rounds >= 330, "{rounds}: at least a third of the ticks");
+    }
+
     #[test]
     fn per_cpu_queues_are_independent() {
         let mut s: Scheduler = Scheduler::new(2, 1);
@@ -867,10 +1230,7 @@ mod tests {
         let runtime = s.thread(cur).unwrap().runtime;
         assert!(!s.wake_due(0, 99), "nothing due yet");
         assert_eq!(s.thread(a).unwrap().state, State::Sleeping { until: 100 });
-        assert!(
-            !s.wake_due(0, 100),
-            "a due, but same priority and the slice goes on"
-        );
+        assert!(s.wake_due(0, 100), "a due: it goes before a busy peer");
         assert_eq!(s.thread(a).unwrap().state, State::Runnable);
         assert_eq!(s.thread(b).unwrap().state, State::Sleeping { until: 200 });
         assert_eq!(

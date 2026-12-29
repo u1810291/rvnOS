@@ -12,7 +12,7 @@
 //! (SCH-002).
 
 use super::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 #[derive(Clone, Copy, Debug)]
@@ -70,62 +70,82 @@ fn generate(rng: &mut Rng, cpus: usize, len: usize) -> Vec<Op> {
 }
 
 impl Scheduler {
-    /// [`Scheduler::schedule`] as it was before each thread was looked up only once: the two must
-    /// decide the same and leave the same state.
+    /// [`Scheduler::schedule`] written the plain way, one rule after the other and with a search for
+    /// each: the two must decide the same and leave the same state.
     fn reference_schedule(&mut self, cpu: usize) -> Option<Switch> {
         let prev = self.current(cpu);
-        let prev_running = prev
-            .and_then(|p| self.thread(p))
-            .is_some_and(|t| t.state == State::Running);
-        let next = match self.best_queued(cpu) {
-            Some((p, tid)) => {
-                // Keep running a current thread of strictly higher priority.
-                if let Some(cur) = prev.and_then(|p| self.thread(p))
-                    && prev_running
-                    && !cur.idle
-                    && usize::from(cur.priority) < p
-                {
-                    return None;
-                }
-                self.cpus[cpu].queues[p].pop_front();
-                tid
+        let cur = prev.and_then(|p| self.thread(p)).cloned();
+        let cur = cur.filter(|t| t.state == State::Running);
+        let credits = self.cpus[cpu].credit;
+        let level = (0..PRIORITIES).find(|&p| {
+            let c = &self.cpus[cpu];
+            !c.queues[p].is_empty() || !c.woken[p].is_empty()
+        });
+        let level_of = |t: &Thread| {
+            if t.idle {
+                PRIORITIES
+            } else {
+                t.priority.into()
             }
-            None if prev_running => return None,
-            None => self.cpus.get(cpu)?.idle?,
         };
-        if let Some(p) = prev
-            && prev_running
-            && p != next
-        {
-            let slice = self.slice;
-            let t = self.get(p).ok()?;
-            t.state = State::Runnable;
-            t.slice_left = slice;
-            if !t.idle {
-                let prio = usize::from(t.priority);
-                self.cpus[cpu].queues[prio].push_back(p);
+        let (next, woken) = match (level, &cur) {
+            (None, Some(_)) => return None,
+            (None, None) => (self.cpus[cpu].idle?, false),
+            (Some(level), Some(t)) if level_of(t) < level => return None,
+            (Some(level), _) => {
+                let c = &mut self.cpus[cpu];
+                let woken = !c.woken[level].is_empty()
+                    && (credits[level] > 0 || c.queues[level].is_empty());
+                let queues = if woken { &mut c.woken } else { &mut c.queues };
+                (queues[level].pop_front()?, woken)
+            }
+        };
+        if let (Some(p), Some(t)) = (prev, cur.filter(|t| !t.idle)) {
+            let own = usize::from(t.priority);
+            let higher = level.is_some_and(|level| level < own);
+            let c = &mut self.cpus[cpu];
+            // Rule by rule: where the thread goes that has to make way.
+            let keeps = if t.slice_left == 0 {
+                false
+            } else if t.boosted && (higher || (!woken && credits[own] == 0)) {
+                c.woken[own].push_front(p);
+                true
+            } else if !t.boosted && (higher || woken) {
+                c.queues[own].push_front(p);
+                true
+            } else {
+                false
+            };
+            if !keeps {
+                c.queues[own].push_back(p);
+                let slice = self.slice;
+                let t = self.get(p).ok()?;
+                (t.slice_left, t.boosted) = (slice, false);
             }
         }
+        if let (Some(p), true) = (prev, prev != Some(next))
+            && let Ok(t) = self.get(p)
+            && t.state == State::Running
+        {
+            t.state = State::Runnable;
+        }
+        let t = self.get(next).ok()?;
+        (t.state, t.boosted) = (State::Running, woken);
         if prev == Some(next) {
-            // The current thread was woken between blocking and switching away (it sat in
-            // its own queue): it simply keeps running. Without this it would stay marked
-            // Runnable while current and be dropped from every queue at its next switch.
-            let t = self.get(next).ok()?;
-            t.state = State::Running;
             return None;
         }
-        let slice = self.slice;
-        let t = self.get(next).ok()?;
-        t.state = State::Running;
-        t.slice_left = slice;
         t.switches += 1;
+        let idle = t.idle;
         self.cpus[cpu].current = Some(next);
-        Some(Switch {
-            prev,
-            next,
-            idle: self.thread(next).is_some_and(|t| t.idle),
-        })
+        Some(Switch { prev, next, idle })
     }
+}
+
+/// How long a queued thread has waited, in ticks of its CPU, and how long it may.
+struct Wait {
+    woken: bool,
+    ticks: u64,
+    limit: u64,
 }
 
 /// A scheduler plus what the kernel keeps around it.
@@ -135,12 +155,14 @@ struct Sim {
     now: Vec<u64>,
     /// CPU is between `block`/`sleep`/`exit` and its `schedule`.
     pending: Vec<bool>,
+    waits: HashMap<Tid, Wait>,
 }
 
 impl Sim {
     fn new(cpus: usize, slice: u32) -> Self {
         let mut s = Scheduler::new(cpus, slice);
         for c in 0..cpus {
+            s.reserve(c, 1).unwrap();
             s.add(c, 1, false, true).unwrap(); // the adopted boot/secondary context
             s.add(c, PRIORITIES as u8 - 1, true, false).unwrap(); // idle
         }
@@ -149,6 +171,7 @@ impl Sim {
             cpus,
             now: vec![0; cpus],
             pending: vec![false; cpus],
+            waits: HashMap::new(),
         }
     }
 
@@ -169,6 +192,9 @@ impl Sim {
         let next_before = self.s.next_tid();
         match op {
             Op::Add { cpu, prio } => {
+                self.s
+                    .reserve(cpu % self.cpus, prio)
+                    .map_err(|e| format!("reserve: {e:?}"))?;
                 let tid = self
                     .s
                     .add(cpu % self.cpus, prio, false, false)
@@ -181,7 +207,10 @@ impl Sim {
                 let cpu = cpu % self.cpus;
                 if !self.pending[cpu] {
                     self.now[cpu] += 1;
+                    self.count_waits(cpu);
+                    let before = self.s.cpus[cpu].credit;
                     let resched = self.s.tick(cpu, self.now[cpu]);
+                    self.check_tick(cpu, before, resched)?;
                     let now = self.now[cpu];
                     if let Some((tid, _)) = self.s.threads().find(|(_, t)| {
                         t.cpu == cpu && matches!(t.state, State::Sleeping { until } if until <= now)
@@ -238,6 +267,11 @@ impl Sim {
                         if self.s.thread(tid).map(|t| t.state) != Some(State::Runnable) {
                             return Err(format!("wake({tid}) did not make it runnable"));
                         }
+                        let t = self.s.thread(tid).unwrap();
+                        let woken = &self.s.cpus[cpu].woken[usize::from(t.priority)];
+                        if woken.back() != Some(&tid) || t.slice_left != self.s.slice {
+                            return Err(format!("wake({tid}) did not queue it as woken: {t:?}"));
+                        }
                     }
                     (Some((State::Blocked | State::Sleeping { .. }, _)), other) => {
                         return Err(format!("wake of a blocked thread returned {other:?}"));
@@ -279,7 +313,117 @@ impl Sim {
         if self.s.next_tid() < next_before {
             return Err("thread ids went backwards".into());
         }
-        self.check()
+        self.check()?;
+        self.check_waits()
+    }
+
+    /// What a tick must have done to the credit and answered, from the state it left.
+    fn check_tick(
+        &self,
+        cpu: usize,
+        credits: [u32; PRIORITIES],
+        resched: bool,
+    ) -> Result<(), String> {
+        let c = &self.s.cpus[cpu];
+        let t = self.s.thread(c.current.unwrap()).unwrap();
+        let level = usize::from(t.priority);
+        if t.idle {
+            let ready = c.queues.iter().chain(&c.woken).any(|q| !q.is_empty());
+            return if resched == ready && c.credit == credits {
+                Ok(())
+            } else {
+                Err(format!(
+                    "idle tick: {resched}, credit {credits:?} -> {:?}",
+                    c.credit
+                ))
+            };
+        }
+        let others = (0..PRIORITIES).filter(|&p| p != level);
+        if let Some(p) = others.into_iter().find(|&p| c.credit[p] != credits[p]) {
+            return Err(format!("a tick in level {level} changed the credit of {p}"));
+        }
+        let (before, credit) = (credits[level], c.credit[level]);
+        let queued = |q: &[VecDeque<Tid>; PRIORITIES], p: usize| !q[p].is_empty();
+        let higher = (0..level).any(|p| queued(&c.queues, p) || queued(&c.woken, p));
+        let (normal, woken) = (queued(&c.queues, level), queued(&c.woken, level));
+        let expired = t.slice_left == 0;
+        // An expired thread is boosted no longer, so its credit can have gone either way.
+        let step = i64::from(credit) - i64::from(before);
+        let charged = (step == -1 || (before == 0 && step == 0)) && normal;
+        let paid = step == 1 || (before == CREDIT && step == 0);
+        let right = if expired {
+            charged || paid || (step == 0 && !normal)
+        } else if t.boosted {
+            charged || (step == 0 && !normal)
+        } else {
+            paid
+        };
+        if !right {
+            return Err(format!("credit {before} -> {credit} after a tick of {t:?}"));
+        }
+        let expect = higher
+            || (expired && (normal || woken))
+            || (t.boosted && normal && credit == 0)
+            || (!t.boosted && woken && credit > 0);
+        if resched != expect {
+            return Err(format!(
+                "tick({cpu}) said {resched}, expected {expect}: {t:?}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Before a tick on `cpu`: one more for all that wait there.
+    fn count_waits(&mut self, cpu: usize) {
+        let level = |t: &Thread| {
+            if t.idle {
+                PRIORITIES
+            } else {
+                t.priority.into()
+            }
+        };
+        let running = level(self.s.thread(self.s.current(cpu).unwrap()).unwrap());
+        for (&tid, wait) in &mut self.waits {
+            let t = self.s.thread(tid).unwrap();
+            if t.cpu == cpu {
+                wait.ticks += 1;
+                if running < level(t) {
+                    // Not the turn of its level at all.
+                    wait.limit += 1;
+                }
+            }
+        }
+    }
+
+    /// No starvation. A thread waits for those ahead of it in its queue and for the current one,
+    /// each with one slice at most. For each of these ticks the other queue of the level gets one at
+    /// most, except for the credit there was. And two ticks can pass at the start: under a thread
+    /// of a lower level, and under a boosted thread that found no credit.
+    fn check_waits(&mut self) -> Result<(), String> {
+        let mut waits = HashMap::new();
+        for (c, cpu) in self.s.cpus.iter().enumerate() {
+            for (queues, woken) in [(&cpu.queues, false), (&cpu.woken, true)] {
+                for (at, &tid) in queues.iter().flat_map(|q| q.iter().enumerate()) {
+                    let old = self.waits.remove(&tid).filter(|w| w.woken == woken);
+                    let wait = old.unwrap_or(Wait {
+                        woken,
+                        ticks: 0,
+                        limit: 2 * u64::from(self.s.slice) * (at as u64 + 1)
+                            + u64::from(CREDIT)
+                            + 2,
+                    });
+                    if wait.ticks > wait.limit {
+                        return Err(format!(
+                            "thread {tid} waits on cpu {c} for {} ticks, at most {} expected",
+                            wait.ticks, wait.limit
+                        ));
+                    }
+                    waits.insert(tid, wait);
+                }
+            }
+        }
+        self.waits = waits;
+        Ok(())
     }
 
     fn schedule(&mut self, cpu: usize) -> Result<(), String> {
@@ -315,8 +459,19 @@ impl Sim {
     /// The invariants of the policy, from the code and comments of the crate.
     fn check(&self) -> Result<(), String> {
         let mut queued: HashSet<Tid> = HashSet::new();
+        let mut peers = vec![[0; PRIORITIES]; self.cpus];
+        for (_, t) in self.s.threads().filter(|(_, t)| !t.idle) {
+            peers[t.cpu][usize::from(t.priority)] += 1;
+        }
         for (c, cpu) in self.s.cpus.iter().enumerate() {
-            for (p, q) in cpu.queues.iter().enumerate() {
+            if cpu.credit.iter().any(|&credit| credit > CREDIT) {
+                return Err(format!("cpu {c} has {:?} credit", cpu.credit));
+            }
+            for (p, q) in cpu.queues.iter().chain(&cpu.woken).enumerate() {
+                let (p, normal) = (p % PRIORITIES, p < PRIORITIES);
+                if q.capacity() < peers[c][p] {
+                    return Err(format!("queue {c}/{p} has no room for all of its threads"));
+                }
                 for &tid in q {
                     let t = self
                         .s
@@ -331,6 +486,9 @@ impl Sim {
                             "queue {c}/{p} holds thread {tid} in state {:?} cpu {} prio {} idle {}",
                             t.state, t.cpu, t.priority, t.idle
                         ));
+                    }
+                    if t.slice_left == 0 || t.slice_left > self.s.slice || (normal && t.boosted) {
+                        return Err(format!("queue {c}/{p}, normal {normal}, holds {t:?}"));
                     }
                     if !queued.insert(tid) {
                         return Err(format!("thread {tid} is queued twice"));
@@ -500,6 +658,27 @@ fn the_checker_detects_a_duplicated_queue_entry() {
     let tid = sim.s.next_tid() - 1;
     sim.s.cpus[0].queues[1].push_back(tid);
     assert!(sim.check().unwrap_err().contains("queued twice"));
+}
+
+#[test]
+fn the_checker_detects_a_thread_in_both_queues_and_a_starving_one() {
+    let mut sim = Sim::new(1, 2);
+    sim.apply(Op::Add { cpu: 0, prio: 1 }).unwrap();
+    let tid = sim.s.next_tid() - 1;
+    sim.s.cpus[0].woken[1].push_back(tid);
+    assert!(sim.check().unwrap_err().contains("queued twice"));
+    sim.s.cpus[0].woken[1].clear();
+    sim.s.cpus[0].credit[1] = CREDIT + 1;
+    assert!(sim.check().unwrap_err().contains("credit"));
+    sim.s.cpus[0].credit[1] = CREDIT;
+    // Ticks that never lead to a switch.
+    let limit = 2 * 2 + u64::from(CREDIT) + 2;
+    for _ in 0..limit {
+        sim.count_waits(0);
+        sim.check_waits().unwrap();
+    }
+    sim.count_waits(0);
+    assert!(sim.check_waits().unwrap_err().contains("waits on cpu 0"));
 }
 
 #[test]

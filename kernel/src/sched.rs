@@ -4,7 +4,9 @@
 //!   context on secondaries, a created thread on the boot CPU (whose boot context becomes
 //!   the "boot" thread that runs the shell).
 //! * Preemption happens only at the end of interrupt dispatch, after EOI ([`preempt_point`]),
-//!   when the tick or a wake-up asked for it. Every spinlock masks IRQs while held, so a
+//!   when the tick or a wake-up asked for it. A thread woken from an interrupt or by another CPU
+//!   runs before the busy threads of its priority at once; one woken by a thread of its own CPU
+//!   when that blocks or yields, or at the next tick. Every spinlock masks IRQs while held, so a
 //!   thread is never preempted while holding a lock.
 //! * [`park`]/[`unpark`] block and wake without lost wake-ups (see `sched` crate); a wake-up
 //!   for another CPU is delivered with an IPI.
@@ -262,11 +264,23 @@ fn preempt_now_if_needed(cpu: usize) {
     }
 }
 
-/// Asks `cpu` to reschedule if a queued thread should run now.
+/// Asks `cpu` to reschedule if a queued thread should run now. With interrupts masked this is an
+/// interrupt handler, or a thread that will be asked at the next interrupt; otherwise it is the
+/// thread that did the wake-up, which goes on unless one of a higher priority is ready.
 fn poke(cpu: usize) {
     let me = kcore::cpu::id();
     if cpu == me {
-        if SCHED.with(|s| s.as_ref().is_some_and(|s| s.should_preempt(cpu))) {
+        let masked = kcore::irq::are_masked();
+        let displaced = SCHED.with(|s| {
+            s.as_ref().is_some_and(|s| {
+                if masked {
+                    s.preempts_from_interrupt(cpu)
+                } else {
+                    s.preempts_waker(cpu)
+                }
+            })
+        });
+        if displaced {
             NEED_RESCHED[cpu].store(true, Ordering::Release);
         }
     } else if let Some(desc) = crate::smp::cpus().get(cpu) {
@@ -276,7 +290,7 @@ fn poke(cpu: usize) {
 
 fn on_resched_ipi() {
     let cpu = kcore::cpu::id();
-    if SCHED.with(|s| s.as_ref().is_some_and(|s| s.should_preempt(cpu))) {
+    if SCHED.with(|s| s.as_ref().is_some_and(|s| s.preempts_from_interrupt(cpu))) {
         NEED_RESCHED[cpu].store(true, Ordering::Release);
     }
 }
@@ -332,6 +346,9 @@ pub fn preempt_point() {
 /// Picks the next thread and switches to it. Call with IRQs masked.
 fn reschedule() {
     let cpu = kcore::cpu::id();
+    // This decision answers any request made before it. Left standing, it would take the turn of
+    // the next thread at the next interrupt, as if that had yielded. Only this CPU sets its flag.
+    NEED_RESCHED[cpu].store(false, Ordering::Relaxed);
     let picked = SCHED.with(|s| {
         let (switch, next) = s.as_mut()?.schedule_context(cpu)?;
         Some((switch, next.cloned()))

@@ -1064,6 +1064,108 @@ fn pingpong(side: usize) {
     PP_DONE.fetch_add(1, Ordering::AcqRel);
 }
 
+/// [`pingpong`] until [`STOP`].
+fn pingpong_on(side: usize) {
+    while !STOP.load(Ordering::Acquire) {
+        if TURN.load(Ordering::Acquire) != side {
+            sched::park();
+            continue;
+        }
+        TURN.store(1 - side, Ordering::Release);
+        sched::unpark(PEERS[1 - side].load(Ordering::Acquire));
+    }
+    sched::unpark(PEERS[1 - side].load(Ordering::Acquire));
+}
+
+const NAPS: usize = 21;
+static NAP_LATE_US: [AtomicU64; NAPS] = [const { AtomicU64::new(0) }; NAPS];
+static NAPS_DONE: AtomicUsize = AtomicUsize::new(0);
+
+/// Sleeps `ms` again and again and records how late it ran each time.
+fn napper(ms: usize) {
+    let freq = kcore::timer::frequency();
+    for late in &NAP_LATE_US {
+        let due = sched::deadline_in(ms as u64);
+        sched::sleep_ms(ms as u64);
+        let over = kcore::timer::counter().saturating_sub(due);
+        late.store(kcore::timer::ticks_to_us(over, freq), Ordering::Relaxed);
+        NAPS_DONE.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Threads that were woken, beside busy ones of the same priority on `cpu`. Returns the threads
+/// it made.
+fn sched_wake_tests(r: &mut Results, cpu: usize) -> Vec<usize> {
+    let spin = |n: usize| -> Vec<usize> {
+        STOP.store(false, Ordering::Release);
+        (0..n)
+            .filter_map(|_| sched::spawn(cpu, PRIO_NORMAL, "spinner", spinner, 0))
+            .collect()
+    };
+
+    // In turn with the busy ones it would be 6 slices of 20 ms late. The median counts: the host
+    // may stop the machine for a while.
+    let mut tids = spin(6);
+    NAPS_DONE.store(0, Ordering::Release);
+    let nap = sched::spawn(cpu, PRIO_NORMAL, "napper", napper, 7);
+    let done = wait_until(20_000, || NAPS_DONE.load(Ordering::Acquire) == NAPS);
+    STOP.store(true, Ordering::Release);
+    let mut late: Vec<u64> = NAP_LATE_US
+        .iter()
+        .map(|l| l.load(Ordering::Relaxed))
+        .collect();
+    late.sort_unstable();
+    let (median, worst) = (late[NAPS / 2], late[NAPS - 1]);
+    r.check(
+        "sched-wake-first",
+        tids.len() == 6 && nap.is_some() && done && median < 40_000,
+        format_args!(
+            "{NAPS} sleeps of 7 ms beside 6 busy threads on cpu{cpu}: late by {median} us (median), {worst} us at worst"
+        ),
+    );
+    tids.extend(nap);
+    wait_until(2000, || gone(&tids));
+
+    // Two threads of which one is always just woken leave the busy ones about half of the ticks.
+    let busy = spin(3);
+    TURN.store(2, Ordering::Release);
+    let pair: Vec<usize> = (0..2)
+        .filter_map(|side| sched::spawn(cpu, PRIO_NORMAL, "pair", pingpong_on, side))
+        .collect();
+    let (mut spun, mut woken) = (Vec::new(), 0);
+    if let [a, b] = pair[..] {
+        PEERS[0].store(a, Ordering::Release);
+        PEERS[1].store(b, Ordering::Release);
+        TURN.store(0, Ordering::Release);
+        sched::unpark(a);
+        sched::sleep_ms(1000);
+        let ran = |&t: &usize| sched::thread(t).map_or(0, |i| i.runtime);
+        spun = busy.iter().map(ran).collect();
+        woken = pair.iter().map(ran).sum();
+    }
+    STOP.store(true, Ordering::Release);
+    for &t in &pair {
+        sched::unpark(t);
+    }
+    let total: u64 = spun.iter().sum();
+    let all = (total + woken).max(1);
+    r.check(
+        "sched-wake-fair",
+        spun.len() == 3
+            && all >= 50
+            && total * 100 >= all * 35
+            && spun.iter().all(|&s| s * 3 * 2 >= total)
+            && woken * 100 >= all * 10,
+        format_args!(
+            "3 busy threads beside two that wake each other on cpu{cpu} for 1 s: {spun:?} ticks, the two {woken}: {}% for the busy ones",
+            total * 100 / all
+        ),
+    );
+    tids.extend(busy);
+    tids.extend(pair);
+    tids
+}
+
 /// Waits (sleeping, so other threads on this CPU run) until `done()` or `timeout_ms`.
 pub(crate) fn wait_until(timeout_ms: u64, done: impl Fn() -> bool) -> bool {
     let freq = kcore::timer::frequency();
@@ -1450,8 +1552,10 @@ fn sched_tests(r: &mut Results, slow: bool) {
         ),
     );
 
+    let mut tids = sched_wake_tests(r, other);
+
     // Everything spawned above has exited and been reaped; stacks are back.
-    let mut tids: Vec<usize> = spinners;
+    tids.extend(spinners);
     tids.extend([worker, low, high, a, b].into_iter().flatten());
     let reaped = wait_until(2000, || gone(&tids));
     stacks_released();

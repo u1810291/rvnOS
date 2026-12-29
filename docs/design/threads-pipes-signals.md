@@ -155,8 +155,11 @@ What differs or was found:
 - **`SleepLock` is fair now**: threads get it in the order they came. Before, a thread that read a file in a loop
   could keep another from the disk for as long as it went on. With one CPU that was seen: an `open` did not finish in 8 s.
   Its queue can be refused memory; then the thread looks again every millisecond.
-- **`exec` beside busy threads is slow on few CPUs.** Loading sleeps for each disk read and then waits for its
-  turn, 20 ms for each thread that is ready on the CPU.
+- **`exec` beside busy threads** was slow on few CPUs: loading sleeps for each disk read and then waited for its turn,
+  20 ms for each thread that was ready on the CPU. Now a thread that was woken goes before the busy ones of its priority,
+  for at most about half of the ticks (`crates/sched`). Row `exec-busy`, numbers in
+  [`benchmarks.md`](../testing/benchmarks.md). What is left: ticks are counted, not time, so a thread that always sleeps
+  just before a tick is not charged.
 - **`write`** goes out in pieces of 256 bytes, so lines of two threads can mix.
 - **Deliberate mistakes** and the rows that failed: `exec` does not wait for the others: `thread-exec-*`,
   `thread-kill`, `thread-churn`, `thread-framebuffer`. The first thread to leave publishes the status:
