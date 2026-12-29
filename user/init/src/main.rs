@@ -574,9 +574,8 @@ impl Sweep {
 
 fn sys_sweep(pid: u64) -> i64 {
     use sys::{EBUSY, EFAULT, EINVAL, EIO, ENODEV, ENOSYS};
-    let sp: u64;
-    // SAFETY (user code): reads the stack pointer.
-    unsafe { core::arch::asm!("mov {}, sp", out(reg) sp, options(nomem, nostack)) };
+    let here = 0u64;
+    let sp = core::hint::black_box(core::ptr::from_ref(&here)) as u64;
     // The stack is 16 pages ending at a 64 KiB boundary (kernel/src/process.rs: STACK_TOP,
     // STACK_PAGES; keep in sync); above and below it nothing is mapped.
     let stack_top = (sp | 0xffff) + 1;

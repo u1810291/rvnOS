@@ -109,6 +109,10 @@ P3.1 adds the `fstest` rows `map-basic`, `map-errors`, `map-partial`, `map-fork`
 `aspace-cow-threads`, `aspace-map-threads` and `aspace-unmap-reuse` (`kernel/src/selftest/aspace.rs`): kernel
 threads on several CPUs run on one address space. The list of mapped ranges has host tests in
 `crates/mm/src/window.rs`, one against a model.
+The programs have no `unsafe` access to a mapping. The kernel reads and writes it for them, through a pipe
+(`ulib::mem::Mover`); accesses from EL0 are those of a thread whose stack is the mapping, also on both sides of a
+`fork`. With `threads=1` the rows leave these out. A process that must die by a fault unmaps the stack under its own
+thread, or overflows the first thread's (`ulib::thread::fault`).
 
 P3.2 adds the `fstest` rows `thread-basic`, `thread-memory`, `thread-tid`, `thread-causes`, `thread-wait`,
 `thread-limits`, `thread-errors`, `thread-fork`, `thread-exit-first`, `thread-exit-last`, `thread-end-exit`,
@@ -152,6 +156,11 @@ Twelve deliberate mistakes were put into the pipes one at a time (2026-12-29, fo
 `futex-gap` caught a kernel that reads the word before it enters the queue in 5 of 5 boots (four CPUs, HVF). Limits: with
 one CPU a close never came before the other side's call, so `pipe-close` needs two for its full sweep; and a program gets
 `ENOMEM` from `pipe` only through missing frames, as the refused heap allocations are tested from a kernel thread.
+
+The self-test row `sleep-lock-memory` (`kernel/src/selftest/lock.rs`) refuses a thread its place in the queue of a
+`SleepLock`, alone and behind a full queue: it does not get the lock while that is held, then gets it once although nobody
+wakes it, and so do the others. Two deliberate mistakes, one at a time (2026-12-29, four CPUs, HVF, one run each), both
+fail the row: the refused thread sleeps without a limit, or gives up.
 
 `scripts/test-qemu.sh` adds
 `files and programs from disk` on three transports, with one CPU, with `threads=1` and, on Apple

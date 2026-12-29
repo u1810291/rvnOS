@@ -902,12 +902,7 @@ fn end(how: &[u8]) -> i64 {
     println!("futexer: asleep");
     match how {
         b"exit" => return 5,
-        b"fault" => {
-            if let Ok(page) = Mapping::new(1) {
-                sys::unmap(page.address(), page.bytes());
-                page.get(0);
-            }
-        }
+        b"fault" => thread::fault(),
         b"exec" => {
             sys::exec("/bin/futexer", b"futexer\0after\0");
         }

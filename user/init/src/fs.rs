@@ -1,7 +1,7 @@
 //! The filesystem modes. What is on the disk: tools/make-ext2-images.sh.
 
-use ulib::mem::Mapping;
-use ulib::{println, sys};
+use ulib::mem::{Mapping, Mover};
+use ulib::{println, sys, thread};
 
 const PATTERN_LEN: usize = 100_000;
 const SPARSE_LAST: u64 = 70 << 20;
@@ -189,17 +189,31 @@ fn list_long_names() -> i64 {
     0
 }
 
+const PAGE: usize = 4096;
+
+/// Whether `len` bytes at address `at` are the pattern's from `from` on.
+fn holds_pattern(mover: &Mover, at: u64, len: usize, from: usize) -> bool {
+    let mut buf = [0u8; PAGE];
+    (0..len).step_by(PAGE).all(|i| {
+        let part = &mut buf[..(len - i).min(PAGE)];
+        mover.load(at + i as u64, part) == part.len() as i64 && is_pattern(part, from + i)
+    })
+}
+
 /// Reads larger than the kernel's 4 KiB copy step: the contents, and what a page the kernel may
 /// not write leaves. The offset is 200 on return, as before.
 fn large_reads(fd: u64) -> i64 {
     const LARGE: u64 = 64 * 1024;
     const STEP: u64 = 4096;
+    let Ok(mover) = Mover::new() else {
+        return 89;
+    };
     let Ok(memory) = Mapping::new(LARGE) else {
         return 90;
     };
     expect!(91, sys::lseek(fd, 200, sys::SEEK_SET), 200);
     expect!(92, sys::read_raw(fd, memory.address(), LARGE), LARGE as i64);
-    let right = (0..memory.words()).all(|i| is_pattern(&memory.get(i).to_le_bytes(), 200 + 8 * i));
+    let right = holds_pattern(&mover, memory.address(), LARGE as usize, 200);
     expect!(93, right, true);
     expect!(94, memory.unmap(), 0);
 
@@ -223,12 +237,12 @@ fn large_reads(fd: u64) -> i64 {
     expect!(101, sys::unmap(pages, 2 * STEP), 0);
     expect!(102, sys::unmap(pages + 3 * STEP, STEP), 0);
     expect!(103, sys::lseek(fd, 200, sys::SEEK_SET), 200);
-    largest_reads(fd)
+    largest_reads(fd, &mover)
 }
 
 /// Reads of as much as one call gives: up to the end of a smaller file, and from the middle of a
 /// large one the same bytes as in small steps. The offset of `fd` is 200 before and after.
-fn largest_reads(fd: u64) -> i64 {
+fn largest_reads(fd: u64, mover: &Mover) -> i64 {
     const MOST: u64 = 256 * 1024;
     const STEP: u64 = 4096;
     let (Ok(whole), Ok(steps)) = (Mapping::new(MOST + STEP), Mapping::new(MOST)) else {
@@ -237,8 +251,7 @@ fn largest_reads(fd: u64) -> i64 {
     let left = PATTERN_LEN as i64 - 200;
     expect!(105, sys::read_raw(fd, whole.address(), MOST), left);
     expect!(106, sys::read_raw(fd, whole.address(), MOST), 0);
-    let right =
-        (0..left as usize / 8).all(|i| is_pattern(&whole.get(i).to_le_bytes(), 200 + 8 * i));
+    let right = holds_pattern(mover, whole.address(), left as usize, 200);
     expect!(107, right, true);
     expect!(108, sys::lseek(fd, 200, sys::SEEK_SET), 200);
 
@@ -261,11 +274,14 @@ fn largest_reads(fd: u64) -> i64 {
             STEP as i64
         );
     }
-    expect!(
-        114,
-        (0..steps.words()).all(|i| whole.get(i) == steps.get(i)),
-        true
-    );
+    let mut buf = [[0u8; PAGE]; 2];
+    let same = (0..MOST).step_by(PAGE).all(|at| {
+        let [a, b] = &mut buf;
+        mover.load(whole.address() + at, a) == STEP as i64
+            && mover.load(steps.address() + at, b) == STEP as i64
+            && a == b
+    });
+    expect!(114, same, true);
     expect!(115, sys::close(large), 0);
     expect!(116, whole.unmap() | steps.unmap(), 0);
     0
@@ -407,11 +423,7 @@ pub fn leave_open(aux: u64) -> i64 {
     expect!(4, sys::read(3, &mut buf), 64);
     match aux {
         0 => 0,
-        1 => {
-            // SAFETY (user code): deliberately faulting; the kernel kills this process.
-            unsafe { core::arch::asm!("ldr {t}, [{a}]", a = in(reg) UNMAPPED, t = out(reg) _) };
-            5
-        }
+        1 => thread::fault(),
         _ => {
             println!("fs: waiting to be killed");
             loop {

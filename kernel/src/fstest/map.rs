@@ -17,6 +17,15 @@ const SLACK_FRAMES: usize = 64;
 /// Frames left free for `mapper oom`, whose 16 MiB mapping is 4096: it runs out part way.
 const OOM_FRAMES: usize = 2048;
 
+/// Tells `mapper` whether it may have threads, which it needs for some accesses from EL0.
+fn threads() -> &'static [u8] {
+    if process::thread_limit() == 1 {
+        b"single"
+    } else {
+        b"threads"
+    }
+}
+
 pub(super) fn rows(r: &mut Results, cpu: usize) {
     for (row, mode, what) in [
         (
@@ -46,7 +55,7 @@ pub(super) fn rows(r: &mut Results, cpu: usize) {
         ),
     ] {
         let before = process::list().len();
-        let status = run_disk(cpu, &[b"/bin/mapper", mode]);
+        let status = run_disk(cpu, &[b"/bin/mapper", mode, threads()]);
         let left = process::list().len();
         r.check(
             row,
@@ -63,7 +72,7 @@ pub(super) fn rows(r: &mut Results, cpu: usize) {
 
 fn faults(r: &mut Results, cpu: usize) {
     let before = process::list().len();
-    let status = run_disk(cpu, &[b"/bin/mapper", b"faults"]);
+    let status = run_disk(cpu, &[b"/bin/mapper", b"faults", threads()]);
     let left = process::list().len();
     r.check(
         "map-faults",
@@ -76,7 +85,7 @@ fn faults(r: &mut Results, cpu: usize) {
         ) && left == before
             && crate::fs::open_files() == 0,
         format_args!(
-            "loads and stores below, above, across and into unmapped pages kill, the kernel's copies give EFAULT; then the program's own: {status:?}; processes {before} -> {left}"
+            "stores below and above a mapping, loads and stores of pages unmapped under a running thread, and across into unmapped ones kill, the kernel's copies give EFAULT; then the program's own: {status:?}; processes {before} -> {left}"
         ),
     );
 }

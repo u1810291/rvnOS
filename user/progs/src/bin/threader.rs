@@ -23,7 +23,7 @@
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use ulib::mem::Mapping;
+use ulib::mem::{Mapping, Mover};
 use ulib::{fb, println, sys, thread};
 
 ulib::entry!(main);
@@ -464,26 +464,18 @@ fn tid() -> i64 {
         sys::thread_create(entry, stacks.top(2), 2, 0, at) > 0,
         true
     );
-    expect!(10, page.get(0) != 0, true);
+    let word = Mover::new().and_then(|mover| mover.load_word(at));
+    expect!(10, word.is_ok_and(|w| w != 0), true);
     expect!(11, page.unmap(), 0);
     set(&STOP, 1);
     sys::sleep_ms(50);
     0
 }
 
-/// Loads from a page that is not there.
-fn fault() -> ! {
-    if let Ok(page) = Mapping::new(1) {
-        sys::unmap(page.address(), page.bytes());
-        page.get(0);
-    }
-    sys::exit(99)
-}
-
 extern "C" fn ends_process(i: u64) -> ! {
     line_up();
     match i {
-        7 => fault(),
+        7 => thread::fault(),
         _ => sys::exit(10 + i as i64),
     }
 }
@@ -573,7 +565,8 @@ extern "C" fn maps(_: u64) -> ! {
     READY.fetch_add(1, Ordering::AcqRel);
     loop {
         if let Ok(m) = Mapping::new(64 << 10) {
-            m.set(0, 1);
+            // The kernel writes to it, without a descriptor for `exec` to pass on.
+            sys::fstat_raw(0, m.address());
             m.unmap();
         }
     }
@@ -650,7 +643,7 @@ extern "C" fn ends_by_exit(_: u64) -> ! {
 }
 
 extern "C" fn ends_by_fault(_: u64) -> ! {
-    fault()
+    thread::fault()
 }
 
 fn end(how: &[u8]) -> i64 {

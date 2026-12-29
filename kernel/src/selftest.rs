@@ -1,6 +1,7 @@
 //! Boot self-tests (`selftest` on the command line). Output lines `TEST <name>: PASS|FAIL`.
 
 mod aspace;
+mod lock;
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -116,6 +117,7 @@ pub fn run(fdt: &Fdt, info: Option<&BootInfo>, slow: bool) -> bool {
     try_arc_test(&mut r);
     smp_tests(&mut r);
     sched_tests(&mut r, slow);
+    lock::tests(&mut r);
     kstack_tests(&mut r);
     idle_wakeup_test(&mut r);
     watchdog_tests(&mut r);

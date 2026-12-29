@@ -1,6 +1,5 @@
-//! User-space runtime. The only `unsafe` here is the `svc` instruction, the accesses to mapped
-//! memory (the framebuffer, `fb`, and the pages of `map`, `mem`) and the reading of argv
-//! (`args`).
+//! User-space runtime. The only `unsafe` here is the `svc` instruction, the accesses to the mapped
+//! framebuffer (`fb`) and the reading of argv (`args`).
 //!
 //! Syscall ABI (kernel/src/syscall.rs): `svc #0`, number in x8, arguments in x0..x4, result
 //! in x0 (negative = error, Linux-style errno values). All other registers are preserved.
@@ -325,7 +324,7 @@ pub mod sys {
 
     /// `len` bytes, rounded up to pages, of new zeroed memory: its address, or a negative
     /// error (`EINVAL` for 0, `ENOMEM` past 32 MiB per process or without memory). See
-    /// [`crate::mem::Mapping`] for access to it.
+    /// [`crate::mem`] for access to it.
     pub fn map(len: u64) -> i64 {
         syscall(MAP, len, 0, 0)
     }
@@ -586,8 +585,9 @@ pub fn error_text(errno: i64) -> &'static str {
 }
 
 /// Threads of this process. They share its memory: data they pass to each other goes through
-/// statics with atomics, or through a [`mem::Mapping`].
+/// statics with atomics.
 pub mod thread {
+    use core::hint::black_box;
     use core::sync::atomic::{AtomicU32, Ordering};
 
     use super::mem::Mapping;
@@ -647,18 +647,49 @@ pub mod thread {
     pub fn id() -> u32 {
         sys::syscall(sys::GETTID, 0, 0, 0) as u32
     }
+
+    /// Has the kernel end the process for a data abort of the calling thread, for tests: a store
+    /// from EL0 to its stack, where nothing is mapped. (A system call with such an address would
+    /// only return `EFAULT`.)
+    ///
+    /// A thread on a [`Mapping`] unmaps the page it stands on. The first thread's stack is not
+    /// from `map`, so that is refused; it goes on past the end of its stack instead, below which
+    /// two pages are never mapped (crates/kcore/src/mm.rs, `MAP_END`).
+    pub fn fault() -> ! {
+        let word = AtomicU32::new(0);
+        let page = core::ptr::from_ref(&word) as u64 & !4095;
+        // Once is enough, unless another thread maps the page again before the store.
+        while sys::unmap(page, 4096) == 0 {
+            word.store(1, Ordering::Relaxed);
+            black_box(&word);
+        }
+        loop {
+            overflow(0);
+        }
+    }
+
+    /// Calls itself until the stack is used up. Each call writes its frame, which is smaller than
+    /// a page, so none steps over the unmapped ones.
+    #[inline(never)]
+    fn overflow(depth: u64) -> u64 {
+        let frame = black_box([depth; 32]);
+        if depth == u64::MAX {
+            return 0;
+        }
+        // Used after the call, so that it stays a call.
+        overflow(depth + 1) ^ black_box(&frame)[0]
+    }
 }
 
 /// Memory from `map`.
 pub mod mem {
     use super::sys;
 
-    /// One mapping, seen as 64-bit words. It is read and written only through volatile
-    /// accesses, never through references, so that unmapping it (also in part, with
-    /// [`sys::unmap`]) leaves nothing dangling: a later access kills the process, or finds what
-    /// a newer `map` put there.
+    /// One mapping: where it is, and no access to it, so that unmapping it (also in part, with
+    /// [`sys::unmap`]) leaves nothing dangling. A [`Mover`] reads and writes it; a thread whose
+    /// stack it is ([`crate::thread::spawn`]) uses it from EL0.
     pub struct Mapping {
-        base: *mut u64,
+        base: u64,
         words: usize,
     }
 
@@ -670,14 +701,14 @@ pub mod mem {
                 return Err(at);
             }
             Ok(Self {
-                base: at as u64 as *mut u64,
+                base: at as u64,
                 // In range: the kernel mapped that much.
                 words: len.next_multiple_of(4096) as usize / 8,
             })
         }
 
         pub fn address(&self) -> u64 {
-            self.base as u64
+            self.base
         }
 
         /// The mapped size.
@@ -685,28 +716,120 @@ pub mod mem {
             self.words as u64 * 8
         }
 
+        /// The same in 64-bit words.
         pub fn words(&self) -> usize {
             self.words
-        }
-
-        /// Word `i`; panics outside the mapping.
-        pub fn get(&self, i: usize) -> u64 {
-            assert!(i < self.words);
-            // SAFETY: inside the pages `map` gave this process. Should they have been unmapped
-            // since, the load faults and the kernel ends the process.
-            unsafe { self.base.add(i).read_volatile() }
-        }
-
-        /// Writes word `i`; panics outside the mapping.
-        pub fn set(&self, i: usize, value: u64) {
-            assert!(i < self.words);
-            // SAFETY: as in `get`, and no reference to the memory is ever made.
-            unsafe { self.base.add(i).write_volatile(value) };
         }
 
         /// Unmaps all of it: 0 or a negative error.
         pub fn unmap(self) -> i64 {
             sys::unmap(self.address(), self.bytes())
+        }
+    }
+
+    /// Copies between this program's variables and any address, by way of a pipe: the kernel does
+    /// the access, so an address that is not mapped gives `EFAULT` instead of ending the process.
+    ///
+    /// It belongs to one thread of one process: two that use it at once get each other's bytes.
+    /// After `fork` parent and child have the same pipe, so the child makes a `Mover` of its own.
+    /// It has two descriptors until it is dropped.
+    pub struct Mover {
+        reader: u64,
+        writer: u64,
+    }
+
+    impl Mover {
+        /// The most that is in the pipe at a time. A pipe holds as much (kernel/src/pipe.rs), so
+        /// no call here ever waits.
+        pub const STEP: usize = 16 << 10;
+
+        /// `Err` carries the errno of `pipe`.
+        pub fn new() -> Result<Self, i64> {
+            sys::pipe().map(|(reader, writer)| Self {
+                reader: reader.into(),
+                writer: writer.into(),
+            })
+        }
+
+        /// Writes `bytes` to address `at`: their number, or a negative error, with some of them
+        /// perhaps written.
+        pub fn store(&self, at: u64, bytes: &[u8]) -> i64 {
+            self.copy(bytes.as_ptr() as u64, at, bytes.len())
+        }
+
+        /// Fills `bytes` from address `at`: their number, or a negative error, with some of them
+        /// perhaps changed.
+        pub fn load(&self, at: u64, bytes: &mut [u8]) -> i64 {
+            self.copy(at, bytes.as_mut_ptr() as u64, bytes.len())
+        }
+
+        /// [`Mover::store`] for one 64-bit word.
+        pub fn store_word(&self, at: u64, value: u64) -> i64 {
+            self.store(at, &value.to_le_bytes())
+        }
+
+        /// [`Mover::load`] for one 64-bit word.
+        pub fn load_word(&self, at: u64) -> Result<u64, i64> {
+            let mut bytes = [0; 8];
+            match self.load(at, &mut bytes) {
+                8 => Ok(u64::from_le_bytes(bytes)),
+                error => Err(error),
+            }
+        }
+
+        fn copy(&self, from: u64, to: u64, len: usize) -> i64 {
+            for done in (0..len).step_by(Self::STEP) {
+                let step = (len - done).min(Self::STEP);
+                let done = done as u64;
+                let error = self.step(from.saturating_add(done), to.saturating_add(done), step);
+                if error != 0 {
+                    return error;
+                }
+            }
+            len as i64
+        }
+
+        /// Copies up to [`Mover::STEP`] bytes: 0 or a negative error. The pipe is empty before and
+        /// after, also after an error.
+        fn step(&self, from: u64, to: u64, len: usize) -> i64 {
+            let mut there = 0;
+            while there < len {
+                let at = from.saturating_add(there as u64);
+                match sys::write_to_raw(self.writer, at, (len - there) as u64) {
+                    n if n > 0 => there += n as usize,
+                    error => return self.give_up(there, error),
+                }
+            }
+            let mut done = 0;
+            while done < len {
+                let at = to.saturating_add(done as u64);
+                match sys::read_raw(self.reader, at, (len - done) as u64) {
+                    n if n > 0 => done += n as usize,
+                    0 => return sys::EPIPE, // the bytes are gone: not only this thread reads here
+                    error => return self.give_up(len - done, error),
+                }
+            }
+            0
+        }
+
+        /// Takes the `left` bytes that are still in the pipe out of it, and returns `error`.
+        fn give_up(&self, mut left: usize, error: i64) -> i64 {
+            let mut sink = [0; 256];
+            while left > 0 {
+                let part = left.min(sink.len());
+                match sys::read(self.reader, &mut sink[..part]) {
+                    n if n > 0 => left -= n as usize,
+                    _ => break, // closed by someone else: nothing works any more
+                }
+            }
+            error
+        }
+    }
+
+    impl Drop for Mover {
+        fn drop(&mut self) {
+            sys::close(self.reader);
+            sys::close(self.writer);
         }
     }
 }
