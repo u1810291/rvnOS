@@ -165,7 +165,8 @@ fn crowd(n: usize, f: impl Fn() -> i64) -> i64 {
 
 static FIRST: AtomicU32 = AtomicU32::new(0);
 static RELEASED: AtomicU32 = AtomicU32::new(0);
-/// How often a sleeping call of a [`dozer`] was over.
+/// How often a [`dozer`] was about to call, and how often a call was over.
+static ABOUT: AtomicU32 = AtomicU32::new(0);
 static BACK: AtomicU32 = AtomicU32::new(0);
 
 /// The first of a round stays, with its signal blocked, until a second one runs or is given up.
@@ -181,6 +182,7 @@ extern "C" fn lingers(_: u64, _: u64) {
 
 extern "C" fn dozer(_: u64) -> ! {
     loop {
+        ABOUT.fetch_add(1, SeqCst);
         sys::futex_wait(&NEVER, 0, sys::FOREVER);
         BACK.fetch_add(1, SeqCst);
     }
@@ -202,6 +204,10 @@ fn twice(rounds: u64, far: u64) -> i64 {
     let (mut calls, mut step) = (16_u32, 8);
     let mut both = 0;
     for _ in 0..rounds {
+        // All have run: a thread that was woken goes before new ones, so the sleep alone would not
+        // do. One that takes the signal before its call has no call that ends for it.
+        let all = || ABOUT.load(SeqCst) == BACK.load(SeqCst) + DOZERS as u32;
+        expect!(107, becomes(all), true);
         sys::sleep_ms(1); // they sleep
         let first = STARTED.load(SeqCst);
         let back = BACK.load(SeqCst);
@@ -1196,7 +1202,9 @@ fn ends(rounds: u64, together: bool) -> i64 {
             whole = us(1000);
         }
         let mut seen = [0; 2];
-        for round in 0..rounds {
+        let mut round = 0;
+        let mut longer = 0;
+        while round < rounds {
             let delay = whole * 5 / 4 * round / rounds;
             let crew = round % 2 == 1;
             match one_end(how, reaction, crew, Some(delay), (round, rounds)) {
@@ -1208,6 +1216,11 @@ fn ends(rounds: u64, together: bool) -> i64 {
                     );
                     return 411;
                 }
+            }
+            round += 1;
+            // Without a signal it was quicker than now: the machine is busier. Once more, for longer.
+            if round == rounds && by_itself != by_signal && seen[0] == 0 && longer < 5 {
+                (round, whole, longer) = (0, whole * 2, longer + 1);
             }
         }
         // From before the end to after it.

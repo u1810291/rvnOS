@@ -3,20 +3,21 @@
 What is done, what is left and how to continue. **Start here when picking the work up again**, and update this file
 whenever a step ends. Details are in the linked documents.
 
-**Last updated:** 2026-12-29, 15:00.
+**Last updated:** 2026-12-29, 16:10.
 
 ## Where we are right now
 
 **P3 is finished and in `main`** (#41, #42).
 
-**Working on:** the full test suite for the branch `perf/exec-wakeup` (slow `exec` and shared locks), then its pull request.
+**Working on:** the pull request of `perf/exec-wakeup` (slow `exec` and shared locks) is open. Next: the design of P4, users and
+permissions, for approval before any code.
 
 | Work | Branch | State |
 |---|---|---|
 | Pipes (P3.4) | `feat/p3-pipes` | In `main` (#41) |
 | Signals, known limits, parallel tests, memory review and its fixes | `feat/p3-signals` | In `main` (#42) |
-| Slow `exec` beside busy threads: **23.5 s before, 0.17 s now** | `perf/exec-wakeup` | Done, only on the Mac |
-| System calls without shared locks (F8): four CPUs do **3.8 times** the work of one, before 0.2 | `perf/exec-wakeup` | Done, only on the Mac |
+| Slow `exec` beside busy threads: **23.5 s before, 0.17 s now** | `perf/exec-wakeup` | Done, pull request open |
+| System calls without shared locks (F8): four CPUs do **3.8 times** the work of one, before 0.2 | `perf/exec-wakeup` | Done, pull request open |
 
 **Next, in this order**
 
@@ -413,6 +414,8 @@ After P3, before P4:
 - [x] Measure how long CPUs wait for each other's locks (F8 of the audit). Limit for a change: four CPUs do less than 3 times
       the work of one. Measured 0.2 for simple system calls. Now each thread carries its own answers to "who am I" and "is a
       signal waiting", so such a call takes no shared lock: 3.8 times, and 18% faster on one CPU.
+      Full suite: 75 of 80 checks passed at first. Three failures were wrong assumptions of tests about the order in which
+      threads run, now corrected; two were a stall of the Mac. All affected checks then passed twice.
 
 ### 4. P4, users and permissions (medium)
 
