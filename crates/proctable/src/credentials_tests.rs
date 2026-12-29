@@ -373,11 +373,17 @@ fn a_signal_to_a_user_reaches_its_running_processes_and_nobody_else() {
     let (child, child_key) = t.insert_forked(a, a_key, (), ()).unwrap();
     let (done, done_key) = t.insert_forked(a, a_key, (), ()).unwrap();
     finish(&mut t, done, done_key);
+    // One whose parent has ended, and which nobody waits for.
+    let (parent, parent_key) = start(&mut t, 1000);
+    let (orphan, orphan_key) = t.insert_forked(parent, parent_key, (), ()).unwrap();
+    finish(&mut t, parent, parent_key);
     let (other, _) = start(&mut t, 1001);
     let (root, _) = start(&mut t, 0);
     assert_eq!(t.signal_user(1002, Signal::Kill), 0);
-    assert_eq!(t.signal_user(1000, Signal::Kill), 2);
-    assert!(t.must_leave(a, a_key) && t.must_leave(child, child_key));
+    assert_eq!(t.signal_user(1000, Signal::Kill), 3);
+    for (pid, key) in [(a, a_key), (child, child_key), (orphan, orphan_key)] {
+        assert!(t.must_leave(pid, key));
+    }
     assert_eq!(
         t.insert_forked(a, a_key, (), ()),
         Err((InsertError::ParentEnding, (), ()))

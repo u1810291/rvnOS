@@ -6,6 +6,7 @@
 
 use core::fmt;
 
+use cred::Credentials;
 use signal::Signal;
 
 /// Ctrl-C and Ctrl-\ as a terminal sends them.
@@ -155,30 +156,90 @@ pub fn background(command: &str) -> (&str, bool) {
     }
 }
 
+/// A user or group number: decimal digits only (`parse` alone would take `+5`), and one that
+/// `set_ids` takes too, by the same rule ([`Credentials::new`]).
+fn id(word: &str) -> Option<u32> {
+    if !word.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let number = word.parse().ok()?;
+    Credentials::new(number, number, &[]).map(|_| number)
+}
+
+/// Why the arguments of `as` are refused. Nothing is started then: no number is ever guessed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AsError<'a> {
+    Usage,
+    /// Not `USER[:GROUP]` in numbers that are IDs.
+    BadId(&'a str),
+}
+
+impl fmt::Display for AsError<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Usage => f.write_str("usage: as USER[:GROUP] PATH [ARGS...] [| ...] [&]"),
+            Self::BadId(word) => write!(f, "{word}: not USER[:GROUP] in decimal numbers"),
+        }
+    }
+}
+
+/// The arguments of `as USER[:GROUP] COMMAND`: the IDs, with no further groups and the group the
+/// same number as the user unless given, and the command, which is not empty.
+pub fn run_as(args: &str) -> Result<(Credentials, &str), AsError<'_>> {
+    let args = args.trim_ascii();
+    let (who, command) = args
+        .split_once(|c: char| c.is_ascii_whitespace())
+        .ok_or(AsError::Usage)?;
+    let (user, group) = who.split_once(':').unwrap_or((who, who));
+    let ids = id(user)
+        .zip(id(group))
+        .and_then(|(user, group)| Credentials::new(user, group, &[]))
+        .ok_or(AsError::BadId(who))?;
+    Ok((ids, command.trim_ascii_start()))
+}
+
+/// What `kill` sends its signal to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    Process(u64),
+    /// Every process of this user.
+    User(u32),
+}
+
 /// Why the arguments of `kill` are refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KillError<'a> {
     Usage,
     /// Not a number.
     BadNumber(&'a str),
+    /// Not a user's number.
+    BadUser(&'a str),
     NoSuchSignal(u64),
 }
 
 impl fmt::Display for KillError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Usage => f.write_str("usage: kill PID [SIGNAL]"),
+            Self::Usage => f.write_str("usage: kill PID [SIGNAL], or kill user USER [SIGNAL]"),
             Self::BadNumber(word) => write!(f, "{word}: not a number"),
+            Self::BadUser(word) => write!(f, "{word}: not a user number"),
             Self::NoSuchSignal(n) => write!(f, "no signal {n}: there are 2, 9, 15 and 17"),
         }
     }
 }
 
-/// The arguments of `kill PID [SIGNAL]`: the signal by its number, 15 if there is none.
-pub fn kill(args: &str) -> Result<(u64, Signal), KillError<'_>> {
+/// The arguments of `kill PID [SIGNAL]` and `kill user USER [SIGNAL]`: the signal by its number,
+/// 15 if there is none.
+pub fn kill(args: &str) -> Result<(Target, Signal), KillError<'_>> {
     let number = |word| str::parse(word).map_err(|_| KillError::BadNumber(word));
     let mut words = args.split_ascii_whitespace();
-    let pid = number(words.next().ok_or(KillError::Usage)?)?;
+    let target = match words.next().ok_or(KillError::Usage)? {
+        "user" => {
+            let word = words.next().ok_or(KillError::Usage)?;
+            Target::User(id(word).ok_or(KillError::BadUser(word))?)
+        }
+        word => Target::Process(number(word)?),
+    };
     let signal = match words.next() {
         None => Signal::Terminate,
         Some(word) => {
@@ -187,7 +248,7 @@ pub fn kill(args: &str) -> Result<(u64, Signal), KillError<'_>> {
         }
     };
     match words.next() {
-        None => Ok((pid, signal)),
+        None => Ok((target, signal)),
         Some(_) => Err(KillError::Usage),
     }
 }
@@ -290,14 +351,21 @@ mod tests {
 
     #[test]
     fn kill_takes_a_pid_and_the_number_of_a_signal() {
-        assert_eq!(kill(" 12 "), Ok((12, Signal::Terminate)));
+        assert_eq!(kill(" 12 "), Ok((Target::Process(12), Signal::Terminate)));
         for signal in [
             Signal::Interrupt,
             Signal::Kill,
             Signal::Terminate,
             Signal::ChildExit,
         ] {
-            assert_eq!(kill(&format!("7  {}", signal.number())), Ok((7, signal)));
+            assert_eq!(
+                kill(&format!("7  {}", signal.number())),
+                Ok((Target::Process(7), signal))
+            );
+            assert_eq!(
+                kill(&format!("user 1000 {}", signal.number())),
+                Ok((Target::User(1000), signal))
+            );
         }
         for args in ["", "  ", "1 2 3"] {
             assert_eq!(kill(args), Err(KillError::Usage), "{args:?}");
@@ -319,5 +387,60 @@ mod tests {
             KillError::NoSuchSignal(3).to_string(),
             "no signal 3: there are 2, 9, 15 and 17"
         );
+    }
+
+    #[test]
+    fn kill_user_takes_a_strict_number() {
+        assert_eq!(kill("user 0"), Ok((Target::User(0), Signal::Terminate)));
+        assert_eq!(
+            kill("user 4294967294 9"),
+            Ok((Target::User(u32::MAX - 1), Signal::Kill))
+        );
+        for args in ["user", "user 1 9 2"] {
+            assert_eq!(kill(args), Err(KillError::Usage), "{args:?}");
+        }
+        for word in ["+5", "-1", "x", "0x5", "5:5", "4294967295", "4294967296"] {
+            assert_eq!(kill(&format!("user {word}")), Err(KillError::BadUser(word)));
+        }
+        assert_eq!(kill("user 5 x"), Err(KillError::BadNumber("x")));
+        assert_eq!(kill("user 5 3"), Err(KillError::NoSuchSignal(3)));
+    }
+
+    #[test]
+    fn as_takes_decimal_ids_and_a_command() {
+        let ids = |user, group| Credentials::new(user, group, &[]).unwrap();
+        assert_eq!(
+            run_as("1001 /bin/a b | /bin/c &"),
+            Ok((ids(1001, 1001), "/bin/a b | /bin/c &"))
+        );
+        assert_eq!(run_as(" 0  /a "), Ok((ids(0, 0), "/a")));
+        assert_eq!(run_as("1001:2000 /a"), Ok((ids(1001, 2000), "/a")));
+        assert_eq!(run_as("4294967294:0 /a"), Ok((ids(u32::MAX - 1, 0), "/a")));
+        for args in ["", "  ", "5", "/bin/a"] {
+            assert_eq!(run_as(args), Err(AsError::Usage), "{args:?}");
+        }
+        for who in [
+            ":5",
+            "5:",
+            ":",
+            "5:6:7",
+            "+5",
+            "-5",
+            "5:+6",
+            "0x10",
+            "abc",
+            "5a",
+            "4294967295",
+            "4294967296",
+            "5:4294967295",
+            "18446744073709551616",
+            "/bin/a",
+        ] {
+            assert_eq!(
+                run_as(&format!("{who} /a")),
+                Err(AsError::BadId(who)),
+                "{who:?}"
+            );
+        }
     }
 }

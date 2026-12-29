@@ -210,7 +210,7 @@ fs_rows() { # reads $log
     signal-basic signal-registers signal-frame signal-sleep signal-child signal-family signal-job \
     signal-threads signal-nested signal-stack signal-end signal-leak \
     user-ids user-inherit user-signal user-files user-exec user-limit user-drop user-leak \
-    user-console \
+    user-console user-recovery \
     fs-unbind; do
     grep -q "TEST $test: PASS" "$log" || return 1
   done
@@ -478,7 +478,7 @@ fs_shell() {
   exec 3>&-
   rm -f "$fifo"
   check "shell ls and cat on the root filesystem" \
-    '[[ $status -eq 0 ]] && grep -Eq "^d +[0-9]+ dir" "$log" && grep -Eq "^- +17 hello.txt" "$log" && grep -Eq "^- +100000 pattern.bin" "$log" && grep -Eq "^l +9 link" "$log" && grep -q "^Hello from ext2!" "$log" && cmp -s "$shell_image" "$DIR/ext2.img"'
+    '[[ $status -eq 0 ]] && grep -Eq "^d [0-7]{4} +[0-9]+ +[0-9]+ +[0-9]+ dir" "$log" && grep -Eq "^- [0-7]{4} +[0-9]+ +[0-9]+ +17 hello.txt" "$log" && grep -Eq "^- [0-7]{4} +[0-9]+ +[0-9]+ +100000 pattern.bin" "$log" && grep -Eq "^l [0-7]{4} +[0-9]+ +[0-9]+ +9 link" "$log" && grep -q "^Hello from ext2!" "$log" && cmp -s "$shell_image" "$DIR/ext2.img"'
 }
 job fs_shell
 
@@ -562,6 +562,88 @@ shell_signals() { # qemu.sh args...
      ! sed -n "/run: no path/,\$p" "$log" | grep -qE " (signaler|cat) "'
 }
 [[ $root_image == 1 ]] && job shell_signals
+
+# `run` starts programs as user 1000, `as` as whoever is named and nothing for a bad number,
+# `kill user` ends all of a user's at once, and `ls` shows owners.
+shell_users() { # qemu.sh args...
+  log="$OUT/shell-users.log"; status=0
+  local fifo command bad=0 n
+  fifo="$(mktemp -u "${TMPDIR:-/tmp}/qemu-console.XXXXXX")"
+  mkfifo "$fifo"
+  exec 3<>"$fifo" # the shell's input, held open
+  cp "$fs_image" "$DIR/ext2.img"
+  # No --timeout: qemu.sh would run QEMU in the background, without this input.
+  scripts/qemu.sh --smp 4 --devices "$@" --disk "$DIR/ext2.img" --append "root=0" <"$fifo" >"$log" 2>&1 &
+  qpid=$!
+  if log_has "shell: type" 1 && log_has "waiting for input" 1; then
+    printf 'run /bin/user whoami\r' >&3
+    log_has "user: ids 1000 1000 groups 0" 1 || true
+    printf 'as 1001 /bin/user whoami\r' >&3
+    log_has "user: ids 1001 1001 groups 0" 1 || true
+    printf 'as 1001:2000 /bin/user whoami\r' >&3
+    log_has "user: ids 1001 2000 groups 0" 1 || true
+    printf 'as 0 /bin/user whoami\r' >&3
+    log_has "user: ids 0 0 groups 0" 1 || true
+    printf 'as 1002:3000 /bin/user whoami | /bin/user whoami pass\r' >&3
+    log_has "user: ids 1002 3000 groups 0" 2 || true
+
+    printf 'run /perm/x-root root-spawned\ras 1000 /perm/x-root root-spawned\r' >&3
+    log_has "run: /perm/x-root: " 2 || true
+    printf 'as 0 /perm/x-root root-spawned\r' >&3
+    log_has "exited: Exited(0)" 7 || true
+    printf 'ls /perm\r' >&3
+    log_has " x-root" 3 || true
+
+    printf 'mark-a\r' >&3
+    for command in 'as' 'as 5' 'as /bin/user whoami' 'as :5 /bin/user whoami' 'as 5: /bin/user whoami' \
+      'as 5:6:7 /bin/user whoami' 'as +5 /bin/user whoami' 'as -1 /bin/user whoami' 'as 0x10 /bin/user whoami' \
+      'as root /bin/user whoami' 'as 5 :6 /bin/user whoami' 'as 4294967295 /bin/user whoami' \
+      'as 4294967296 /bin/user whoami' 'as 0:4294967295 /bin/user whoami' 'as 5 &'; do
+      printf '%s\r' "$command" >&3
+      bad=$((bad + 1))
+    done
+    printf 'mark-b\r' >&3
+    log_has "unknown command: mark-b" 1 || true
+
+    # A program that forks as fast as it can.
+    printf 'as 1001 /bin/user recovery entries &\r' >&3
+    for n in $(seq 1 50); do
+      sleep 0.2
+      printf 'mark-c%s\rps\rmark-d%s\r' "$n" "$n" >&3
+      log_has "unknown command: mark-d$n" 1 || break
+      [[ $(sed -n "/command: mark-c$n\b/,/command: mark-d$n\b/p" "$log" | grep -cE "^ *[0-9]+ +1001 user ") -ge 64 ]] && break
+    done
+    printf 'kill user 1001 9\r' >&3
+    log_has "exited: Killed" 1 || true
+    printf 'run /bin/user whoami\r' >&3
+    log_has "user: ids 1000 1000 groups 0" 2 || true
+    printf 'mark-e\rps\rmark-f\r' >&3
+    printf 'kill user 1234\rkill user +5\rkill user x\rkill user 4294967295\rkill user\rmark-g\r' >&3
+    log_has "unknown command: mark-g" 1 || true
+    printf 'poweroff\r' >&3
+  fi
+  for _ in $(seq 1 100); do kill -0 "$qpid" 2>/dev/null || break; sleep 0.1; done
+  kill -KILL "$qpid" 2>/dev/null || true
+  wait "$qpid" || status=$?
+  exec 3>&-
+  rm -f "$fifo"
+  check "run, as, kill user and ls in the shell" \
+    '[[ $status -eq 0 ]] && ! grep -q "KERNEL PANIC" "$log" &&
+     [[ $(grep -c "user: ids 1000 1000 groups 0" "$log") == 2 && $(grep -c "user: ids 1001 1001 groups 0" "$log") == 1 &&
+        $(grep -c "user: ids 1001 2000 groups 0" "$log") == 1 && $(grep -c "user: ids 0 0 groups 0" "$log") == 1 &&
+        $(grep -c "user: ids 1002 3000 groups 0" "$log") == 2 ]] &&
+     [[ $(grep -c "run: /perm/x-root: permission denied" "$log") == 2 && $(grep -c "exited: Exited(0)" "$log") -ge 8 ]] &&
+     grep -Eq "^- 0700 +0 +0 +[0-9]+ x-root" "$log" && grep -Eq "^- 0400 +1000 +0 +[0-9]+ owner" "$log" &&
+     grep -Eq "^- 0400 70000 80000 +[0-9]+ big" "$log" &&
+     ! sed -n "/command: mark-a/,/command: mark-b/p" "$log" | grep -q "started pid" &&
+     [[ $(sed -n "/command: mark-a/,/command: mark-b/p" "$log" | grep -cE "^(as|run): ") == "$bad" ]] &&
+     [[ $(grep -cE "^ *[0-9]+ +1001 user " "$log") -ge 64 ]] && grep -q "kill: signalled 64 processes of user 1001" "$log" &&
+     sed -n "/command: mark-e/,/command: mark-f/p" "$log" | grep -q " init " &&
+     ! sed -n "/command: mark-e/,/command: mark-f/p" "$log" | grep -qE "^ *[0-9]+ +1001 " &&
+     grep -q "kill: no process of user 1234" "$log" && [[ $(grep -c "not a user number" "$log") == 3 ]] &&
+     grep -q "kill: usage: kill PID" "$log"'
+}
+[[ $root_image == 1 ]] && job shell_users
 
 # SPI interrupt path end to end: PL031 alarm (SPI) -> GIC distributor -> handler; the same
 # slow run does the 1,000,000-round lost-wake-up test (K5 acceptance).

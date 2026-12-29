@@ -83,10 +83,10 @@ than 16 groups, an ID of `u32::MAX`, or anything but 0 in the fourth word. Place
 
 **Accepted when**
 
-- [ ] every path above is tested from an ordinary user, and none gives other IDs;
+- [x] every path above is tested from an ordinary user, and none gives other IDs;
 - [x] in the random test of the process table an ordinary process never changes its IDs, and every process it makes has the same ones
   (a child made before the change keeps user 0, see section 2);
-- [ ] bad arguments of `as` start nothing;
+- [x] bad arguments of `as` start nothing;
 - [x] no escape byte of an ordinary program reaches the UART.
 
 ## 2. One step for all threads
@@ -184,19 +184,23 @@ copied. Accounts of memory per user are not needed for what P4 protects, so they
 - **ASIDs:** there are 255. Programs may hold 240 entries, and each thread that loads a program for `exec` or `spawn` holds one more
   address space. So the entries of the kernel can become useless. Programs are refused the last 8.
 - **Heap and frames:** the entries do not help there; the shell's `run` is refused as well (`heap_reserve`).
+- **The heap's reserve counts whole free blocks of 2 KiB**, not free bytes. An address space, a thread and map nodes are allocated
+  without a way to be refused, and each fits a block (checked when the kernel is built). Measured before that: users who only
+  made pipes and forked left 531 KiB free, more than the reserve, but no piece larger than 512 bytes, and the kernel panicked.
 
 **So recovery means ending processes, not starting one.** Ending one allocates nothing.
 
 - Ctrl-\ ends a whole job in the foreground in one step. `kill user USER [SIGNAL]` does the same for all processes of a user, under
   one hold of `PROCS`, as `signal_job` does. A process that is ending gets no child, so none escapes.
-- `ps` made its list with an allocation that cannot be refused, under the lock (`process::list`). It gets one that can.
+- `ps` made its list with an allocation that cannot be refused, under the lock (`process::list`). Now `ps` and `threads` look up one
+  entry after the other and allocate nothing.
 - What the kernel starts for a user counts for the limit but is not refused by it.
 
 **Accepted when** (`user-limit`, `user-recovery`)
 
-- [ ] ordinary users use up entries, threads, ASIDs, heap, frames and pipes, one at a time. Each time `kill user` ends them all within
+- [x] ordinary users use up entries, threads, ASIDs, heap, frames and pipes, one at a time. Each time `kill user` ends them all within
   5 seconds, `ps` does not panic, and `run` works afterwards;
-- [ ] with only entries or ASIDs used up the kernel can start a program without ending any;
+- [x] with only entries or ASIDs used up the kernel can start a program without ending any;
 - [x] the limits are exact with four CPUs competing.
 
 ## 5. Files and ext2
@@ -292,7 +296,8 @@ Otherwise `EPERM`.
 | The creator of an ext2 disk is checked | Not looked at by `fs/ext2` |
 
 **Mistakes that were there before P4, fixed with it:** ASIDs can run out for the kernel; `ps` can panic when the heap is full; the
-owners on the test disk depend on the machine. The first two were found by reading and not seen; each gets a failing test first.
+owners on the test disk depend on the machine; programs can make the kernel panic through gaps in the heap (section 4). The first two
+were found by reading, and each got a failing test first. The last was found by the test `user-recovery`.
 
 ## Shell
 

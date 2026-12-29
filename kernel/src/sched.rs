@@ -617,6 +617,34 @@ pub struct ThreadInfo {
     pub switches: u64,
 }
 
+/// The thread with the smallest ID above `after`, or of all if `None` (the boot thread has ID 0).
+/// No allocation, and the two locks are taken one after the other: whoever walks all of them misses
+/// those that end meanwhile.
+pub fn next_after(after: Option<Tid>) -> Option<ThreadInfo> {
+    let mut next = SCHED.with(|s| {
+        let (tid, t) = s
+            .as_ref()?
+            .threads()
+            .filter(|&(other, _)| after.is_none_or(|tid| other > tid))
+            .min_by_key(|&(other, _)| other)?;
+        Some(ThreadInfo {
+            tid,
+            name: Name::UNKNOWN,
+            cpu: t.cpu,
+            priority: t.priority,
+            state: t.state,
+            runtime: t.runtime,
+            switches: t.switches,
+        })
+    })?;
+    if let Some(name) = NAMES.with(|n| n.get(&next.tid).copied()) {
+        next.name = name;
+    }
+    Some(next)
+}
+
+/// Every thread, for the tests only: it allocates under the scheduler's lock, without a way to be
+/// refused. [`next_after`] is for everything else.
 pub fn threads() -> Vec<ThreadInfo> {
     let names = NAMES.with(|n| n.clone());
     SCHED.with(|s| {

@@ -3,18 +3,22 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::ops::Range;
 use core::sync::atomic::Ordering;
 
 use cred::Credentials;
-use proctable::{KERNEL_ENTRIES, MAX_ENTRIES};
+use kcore::mm::AddressSpace;
+use proctable::{KERNEL_ENTRIES, MAX_ENTRIES, ROOT_ENTRIES, USER_PROCESSES};
 use signal::Signal;
 
+use super::exec::resources;
 use super::pipe::{known, no_pipe_left, others};
-use super::thread::no_thread_lost;
+use super::thread::{SYSTEM_THREADS, no_thread_lost};
 use super::{exited, run_disk, spawn_disk};
 use crate::console;
 use crate::inputs;
-use crate::process::{self, Status};
+use crate::process::{self, Pid, Status};
+use crate::sched;
 use crate::selftest::{Results, wait_until};
 
 const LIMIT_MS: u64 = 60_000;
@@ -156,6 +160,7 @@ pub(super) fn rows(r: &mut Results, cpu: usize, long: bool) {
             "64 processes of one user, also forked from 4 at once, 256 threads over several, 4 users fill the table to its reserve, where user 0 forks 16 times and the kernel starts a program (threads {threads}): {limits:?}"
         ),
     );
+    recovery(r, cpu, threads);
     if !threads {
         r.skip("user-drop", "threads=1");
         r.skip("user-leak", "threads=1");
@@ -403,4 +408,227 @@ fn table(cpu: usize) -> Result<(), String> {
     Err(format!(
         "table: full {full}, {entries} entries, want {reserved}; the kernel's program {started:?}; {status:?}, all gone {gone}"
     ))
+}
+
+/// What `user-recovery` uses up, one after the other, and with how many users from [`FIRST`] on.
+const CASES: [(&str, u32); 6] = [
+    ("entries", 4),
+    ("threads", 2),
+    ("asids", 3),
+    ("heap", 2),
+    ("frames", 6),
+    ("pipes", 4),
+];
+const FIRST: u32 = 1001;
+/// The most `kill user` may take to end all of them.
+const GONE_MS: u64 = 5000;
+/// Frames left when they count as used up.
+const FRAMES_LEFT: usize = 64;
+
+/// What one case found. Numbers only: nothing is formatted while the heap may be full.
+#[derive(Debug, Default, Clone, Copy)]
+struct Used {
+    processes: usize,
+    threads: usize,
+    /// Address spaces the test itself holds.
+    held: usize,
+    /// ASIDs the kernel can still take then.
+    kernel_asids: usize,
+    heap_free: u64,
+    frames_free: usize,
+    pipes: usize,
+    ended_ms: u64,
+}
+
+fn processes() -> impl Iterator<Item = process::Listed> {
+    core::iter::successors(process::next_after(0), |p| process::next_after(p.pid))
+}
+
+fn running_of(users: &Range<u32>) -> usize {
+    processes()
+        .filter(|p| p.status == Status::Running && users.contains(&p.user))
+        .count()
+}
+
+fn system_threads() -> usize {
+    core::iter::successors(sched::next_after(None), |t| sched::next_after(Some(t.tid))).count()
+}
+
+/// Whether `what` is used up, by the kernel's own counters.
+fn used_up(what: &str, users: &Range<u32>) -> bool {
+    match what {
+        "entries" => processes().count() >= MAX_ENTRIES - KERNEL_ENTRIES - ROOT_ENTRIES,
+        "threads" => system_threads() >= SYSTEM_THREADS,
+        // These do not reach the limit of ASIDs by themselves: the test holds the rest.
+        "asids" => running_of(users) == users.len() * USER_PROCESSES,
+        // Whole blocks count, not bytes: pipes leave gaps in which nothing of the kernel fits.
+        "heap" => crate::memory::heap_is_low(),
+        "frames" => kcore::mm::frame_stats().0 < FRAMES_LEFT,
+        _ => crate::pipe::new().is_none(),
+    }
+}
+
+/// Starts `/bin/ARGS` with the IDs of `user`, as the shell's `as` does.
+fn spawn_as(cpu: usize, user: u32, argv: &[&[u8]]) -> Result<Pid, process::SpawnError> {
+    let mut args = proc::ArgBlock::new();
+    for arg in argv {
+        args.push(arg)?;
+    }
+    let who = Credentials::new(user, user, &[]).ok_or(process::SpawnError::BadArguments)?;
+    let path = argv.first().copied().unwrap_or_default();
+    process::spawn_in_job(0, who, path, &args, cpu, process::console_files()?)
+}
+
+/// A pipeline of the shell as user 1000: both programs must exit with 0.
+fn pipeline() -> bool {
+    let mut pids = [None; 2];
+    let mut count = 0;
+    let who = Credentials::new(1000, 1000, &[]);
+    let whole = who.is_some_and(|who| {
+        crate::shell::start_pipeline(
+            process::new_job(),
+            who,
+            "/bin/cat /hello.txt | /bin/wc",
+            |_, started| {
+                if let Some(slot) = pids.get_mut(count) {
+                    *slot = started.ok();
+                }
+                count += 1;
+            },
+        )
+    });
+    let ran = pids.map(|pid| pid.and_then(|pid| process::wait_reap(pid, LIMIT_MS)));
+    whole && ran == [Some(Status::Exited(0)); 2]
+}
+
+/// Users use `what` up; `ps` works, `kill user` ends them all in time and everything works again.
+fn use_up(cpu: usize, what: &'static str, count: u32) -> Result<Used, String> {
+    let users = FIRST..FIRST + count;
+    let entries = processes().count();
+    let mut leaders = [None; 8];
+    for (leader, user) in leaders.iter_mut().zip(users.clone()) {
+        let argv: &[&[u8]] = &[b"/bin/user", b"recovery", what.as_bytes()];
+        *leader = spawn_as(cpu, user, argv).ok();
+    }
+    let started = leaders.iter().flatten().count() == users.len();
+    // Before anything is used up: from here to the end nothing may be allocated without a way to
+    // be refused.
+    let mut held = Vec::with_capacity(256);
+    let up = started && wait_until(LIMIT_MS, || used_up(what, &users));
+    let mut used = Used::default();
+    let mut refused = true;
+    if what == "asids" {
+        held.extend(core::iter::from_fn(AddressSpace::new_for_program));
+        // Again, for those that forks held which the limit then refused.
+        sched::sleep_ms(100);
+        held.extend(core::iter::from_fn(AddressSpace::new_for_program));
+        used.held = held.len();
+        held.extend(core::iter::from_fn(AddressSpace::new));
+        used.kernel_asids = held.len() - used.held;
+        held.truncate(used.held);
+        let probe = spawn_as(
+            cpu,
+            FIRST + count,
+            &[b"/bin/user", b"recovery", b"fork-refused"],
+        );
+        refused =
+            probe.is_ok_and(|pid| process::wait_reap(pid, LIMIT_MS) == Some(Status::Exited(0)));
+    }
+    if what == "heap" {
+        sched::sleep_ms(500); // they go on to take what the reserve still holds
+    }
+    used.processes = processes().count();
+    used.threads = system_threads();
+    used.heap_free = kcore::mm::heap_stats().0;
+    used.frames_free = kcore::mm::frame_stats().0;
+    used.pipes = crate::pipe::pipes();
+    crate::shell::ps();
+    // With entries or ASIDs used up the kernel's own are there; else it may be refused.
+    let kernel = spawn_as(cpu, 1000, &[b"/bin/args", b"exit", b"0"])
+        .map(|pid| process::wait_reap(pid, LIMIT_MS));
+    let kernel_ran = match what {
+        "entries" | "asids" => kernel == Ok(Some(Status::Exited(0))),
+        "heap" => matches!(kernel, Err(process::SpawnError::NoMemory)),
+        _ => true,
+    };
+    let from = kcore::timer::counter();
+    for user in users.clone() {
+        process::signal_user(user, Signal::Kill);
+    }
+    let gone = wait_until(GONE_MS, || running_of(&users) == 0);
+    used.ended_ms = (kcore::timer::counter() - from) * 1000 / kcore::timer::frequency().max(1);
+    drop(held); // stands for the threads inside `spawn` and `exec`, which have ended
+    for pid in leaders.into_iter().flatten() {
+        process::wait_reap(pid, LIMIT_MS);
+    }
+    let works = gone && pipeline();
+    let back = wait_until(5000, || processes().count() == entries);
+    if up && refused && kernel_ran && works && back {
+        return Ok(used);
+    }
+    Err(format!(
+        "{what}: started {started}, used up {up}, fork refused {refused}, the kernel's program {kernel:?}, all gone {gone}, pipeline {works}, entries back {back}: {used:?}"
+    ))
+}
+
+/// `ps` and `threads` allocate nothing: they must work with a full heap.
+fn listing_allocates(cpu: usize) -> Result<(), String> {
+    // With no process there would be nothing to make a list of.
+    let program = spawn_disk(cpu, &[b"/bin/signaler", b"asleep"]).map_err(|e| format!("{e}"))?;
+    let running = wait_until(LIMIT_MS, || process::bytes_written(program) > 0);
+    kcore::mm::inject_arm(u64::MAX);
+    crate::shell::ps();
+    let (ps, _) = kcore::mm::inject_disarm();
+    kcore::mm::inject_arm(u64::MAX);
+    crate::shell::threads();
+    let (threads, _) = kcore::mm::inject_disarm();
+    process::kill(program);
+    process::wait_reap(program, LIMIT_MS);
+    if running && ps == 0 && threads == 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "running {running}, allocations: ps {ps}, threads {threads}"
+        ))
+    }
+}
+
+/// Row `user-recovery`.
+fn recovery(r: &mut Results, cpu: usize, threads: bool) {
+    let listing = listing_allocates(cpu);
+    let cases = || {
+        CASES
+            .into_iter()
+            .filter(|&(what, _)| threads || what != "threads")
+    };
+    let mut found = [Used::default(); CASES.len()];
+    let mut round = || -> Result<_, String> {
+        for (used, (what, count)) in found.iter_mut().zip(cases()) {
+            *used = use_up(cpu, what, count)?;
+        }
+        let kept = resources()?;
+        let counts = (system_threads(), processes().count());
+        let open = (crate::pipe::pipes(), crate::fs::open_files());
+        Ok((kept, counts, open))
+    };
+    // The first round also grows what the kernel keeps: the table and the queues.
+    let lost = round().and_then(|before| {
+        let after = round()?;
+        if before == after {
+            Ok(())
+        } else {
+            Err(format!(
+                "lost: ((heap, frames, ASIDs), (threads, entries), (pipes, files)) {before:?} -> {after:?}"
+            ))
+        }
+    });
+    let names = cases().map(|(what, _)| what);
+    let numbers: Vec<_> = names.zip(found).collect();
+    r.check(
+        "user-recovery",
+        listing.is_ok() && lost.is_ok(),
+        format_args!(
+            "ordinary users use up each of these, ps and the kernel's program work, kill user ends them all within {GONE_MS} ms, a pipeline of user 1000 runs, nothing is lost: {lost:?}; ps and threads without allocation: {listing:?}; {numbers:?}"
+        ),
+    );
 }

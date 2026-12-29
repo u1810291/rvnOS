@@ -10,7 +10,7 @@ whenever a step ends. Details are in the linked documents.
 **P3 is finished and in `main`** (#41, #42), and so are the faster `exec` and the system calls without shared locks (#43).
 
 **Working on:** P4, users and permissions, on `feat/p4-users`. The
-[design](../design/users-and-permissions.md) is approved. Steps 1 to 3 of 5 and the first half of step 4 (screen, input, console output) are done.
+[design](../design/users-and-permissions.md) is approved. Steps 1 to 4 of 5 are done; step 5 (full suite, measurements, review) is next.
 
 | Work | Branch | State |
 |---|---|---|
@@ -18,7 +18,7 @@ whenever a step ends. Details are in the linked documents.
 | Signals, known limits, parallel tests, memory review and its fixes | `feat/p3-signals` | In `main` (#42) |
 | Slow `exec` beside busy threads: **23.5 s before, 0.17 s now** | `perf/exec-wakeup` | In `main` (#43) |
 | System calls without shared locks (F8): four CPUs do **3.8 times** the work of one, before 0.2 | `perf/exec-wakeup` | In `main` (#43) |
-| P4, users and permissions | `feat/p4-users` | Design approved; step 4 of 5 in work |
+| P4, users and permissions | `feat/p4-users` | Design approved; step 5 of 5 in work |
 
 **Next, in this order**
 
@@ -428,7 +428,7 @@ Design: [`users-and-permissions.md`](../design/users-and-permissions.md).
 - [x] Step 1: benchmarks only, so that both versions can run them (`open_nested`, `spawn_path`)
 - [x] Step 2: IDs for each process, two calls, who may signal whom, limits per user, tests of the races
 - [x] Step 3: owners from ext2; checks in `open`, `spawn`, `exec` and on every directory of a path; owners on the test disk
-- [ ] Step 4: screen and input, output of ordinary programs, shell (`as`, `kill user`), recovery when something is used up
+- [x] Step 4: screen and input, output of ordinary programs, shell (`as`, `kill user`), recovery when something is used up
 - [ ] Step 5: deliberate mistakes, full suite, measurements, independent review
 
 ### 5. P5, networking (large)

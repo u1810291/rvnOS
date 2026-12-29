@@ -32,6 +32,9 @@ mod perm;
 #[path = "../devices.rs"]
 mod devices;
 
+#[path = "../recovery.rs"]
+mod recovery;
+
 ulib::entry!(main);
 
 /// Addresses with nothing mapped, and of the kernel.
@@ -106,6 +109,8 @@ fn main() -> i64 {
             }
         }
         Some(b"table") => table(),
+        Some(b"recovery") => recovery::run(args.next()),
+        Some(b"whoami") => whoami(args.next() == Some(b"pass")),
         Some(b"devices") => devices::devices(),
         Some(b"screen") => devices::screen(),
         Some(b"screen-lost") => devices::probe(sys::EPERM),
@@ -131,6 +136,24 @@ fn current() -> sys::Ids {
     let mut ids = [u32::MAX; 20];
     sys::get_ids(&mut ids);
     ids
+}
+
+/// For the shell's test: the IDs of this process in one line, after all of the input if `pass`, so
+/// that the lines of a pipeline all reach the console.
+fn whoami(pass: bool) -> i64 {
+    let mut bytes = [0; 128];
+    if pass {
+        loop {
+            let n = sys::read(0, &mut bytes);
+            if n <= 0 {
+                break;
+            }
+            sys::write(&bytes[..n as usize]);
+        }
+    }
+    let ids = current();
+    println!("user: ids {} {} groups {}", ids[0], ids[1], ids[2]);
+    0
 }
 
 fn bad_arguments() -> i64 {

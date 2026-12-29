@@ -127,7 +127,9 @@ fn run_within(cpu: usize, args: &[&[u8]], limit_ms: u64) -> Result<(), String> {
 /// How each program of `command` ended, `None` for one that did not start, and what it wrote.
 fn pipeline(command: &str) -> Result<Vec<Option<(Status, u64)>>, String> {
     let mut started = Vec::new();
-    if !crate::shell::start_pipeline(0, command, |_, pid| started.push(pid.ok())) {
+    if !crate::shell::start_pipeline(0, cred::Credentials::ROOT, command, |_, pid| {
+        started.push(pid.ok())
+    }) {
         return Err(String::from("refused"));
     }
     // All are reaped, whatever happens to the first.

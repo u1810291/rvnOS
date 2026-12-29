@@ -613,11 +613,16 @@ fn attrs_for(seg: &elf::Segment) -> Attributes {
     }
 }
 
+/// Makes the address space a program is loaded into: [`AddressSpace::new`] if the kernel asks,
+/// [`AddressSpace::new_for_program`] if a program does.
+type NewSpace = fn() -> Option<Arc<AddressSpace>>;
+
 /// Loads the program in `source` and `args` into a new address space. On an error everything
 /// taken for it is freed.
 fn load<S: elf::Source>(
     source: &mut S,
     args: &ArgBlock,
+    new_space: NewSpace,
 ) -> Result<(Arc<AddressSpace>, Entry), SpawnError>
 where
     SpawnError: From<S::Error>,
@@ -639,7 +644,7 @@ where
         .map_err(|_| SpawnError::OutsideUserSpace)?;
     // Asked again: the load buffer and plan have been taken since the caller asked.
     heap_reserve()?;
-    let aspace = AddressSpace::new().ok_or(SpawnError::NoAddressSpace)?;
+    let aspace = new_space().ok_or(SpawnError::NoAddressSpace)?;
     for seg in &image.segments {
         let (lo, hi) = seg.pages();
         aspace.map_zeroed(
@@ -800,7 +805,7 @@ pub fn spawn(
     args.push_decimal(mode)?;
     args.push_decimal(aux)?;
     let mut source = bytes;
-    let (aspace, entry) = load(&mut source, &args)?;
+    let (aspace, entry) = load(&mut source, &args, AddressSpace::new)?;
     let loaded = (aspace, Start::Program(entry));
     start(
         Maker::Kernel(0, Credentials::ROOT),
@@ -845,7 +850,11 @@ fn spawn_child(
     files: Descriptors<Object>,
 ) -> Result<Pid, SpawnError> {
     admit(maker.parent())?;
-    let (aspace, entry) = load_file(path, who, args)?;
+    let new_space: NewSpace = match maker.parent() {
+        None => AddressSpace::new,
+        Some(_) => AddressSpace::new_for_program,
+    };
+    let (aspace, entry) = load_file(path, who, args, new_space)?;
     race_pause(false);
     let loaded = (aspace, Start::Program(entry));
     start(maker, Name::of_path(path), loaded, files, cpu)
@@ -885,6 +894,7 @@ fn load_file(
     path: &[u8],
     who: &Credentials,
     args: &ArgBlock,
+    new_space: NewSpace,
 ) -> Result<(Arc<AddressSpace>, Entry), SpawnError> {
     // Only a regular file opens for this.
     let file = crate::fs::open(path, who, Access::Execute)?;
@@ -894,7 +904,7 @@ fn load_file(
         open: &mut open,
         size,
     };
-    load(&mut source, args)
+    load(&mut source, args, new_space)
 }
 
 /// The online CPUs in turn: where a process goes when nobody names a CPU.
@@ -1344,7 +1354,8 @@ fn sys_exec(frame: &mut TrapFrame) -> Result<(), i64> {
         let (path, args) = program_args(frame.x[0], frame.x[1], frame.x[2], frame.x[3])?;
         with_irqs(|| {
             heap_reserve().map_err(SpawnError::errno)?;
-            let (aspace, start) = load_file(&path, who, &args).map_err(SpawnError::errno)?;
+            let (aspace, start) = load_file(&path, who, &args, AddressSpace::new_for_program)
+                .map_err(SpawnError::errno)?;
             race_pause(false);
             // Without the process's lock: another thread may need it to finish what it does.
             become_only_thread(me, seen)?;
@@ -1861,6 +1872,43 @@ pub fn signal_job(job: Job, signal: Signal) -> usize {
     reached
 }
 
+/// [`signal_job`] for all processes of `user`, in one hold of the table and without allocating, so
+/// that it works when users have used everything up.
+pub fn signal_user(user: u32, signal: Signal) -> usize {
+    let reached = PROCS.with(|p| p.signal_user(user, signal));
+    wake_flagged();
+    reached
+}
+
+/// One process as `ps` shows it.
+#[derive(Debug, Clone, Copy)]
+pub struct Listed {
+    pub pid: Pid,
+    pub user: u32,
+    pub name: Name,
+    pub status: Status,
+    pub written: u64,
+}
+
+/// The process with the smallest pid above `pid`. One short hold of the table and no allocation:
+/// whoever walks all of them sees none twice, and misses those that end meanwhile.
+pub fn next_after(pid: Pid) -> Option<Listed> {
+    PROCS.with(|table| {
+        let (pid, status, p) = table
+            .iter()
+            .filter(|&(other, ..)| other > pid)
+            .min_by_key(|&(other, ..)| other)?;
+        let (ids, _) = table.credentials(pid)?;
+        Some(Listed {
+            pid,
+            user: ids.user(),
+            name: p.name,
+            status: status.unwrap_or(Status::Running),
+            written: p.bytes_written,
+        })
+    })
+}
+
 pub fn status(pid: Pid) -> Option<Status> {
     PROCS.with(|p| p.status(pid).map(|s| s.unwrap_or(Status::Running)))
 }
@@ -1923,7 +1971,8 @@ pub fn wait_reap(pid: Pid, timeout_ms: u64) -> Option<Status> {
     status
 }
 
-/// `(pid, name, status, bytes written)` of every process.
+/// `(pid, name, status, bytes written)` of every process, for the tests only: it allocates under
+/// the table's lock, without a way to be refused. [`next_after`] is for everything else.
 pub fn list() -> Vec<(Pid, Name, Status, u64)> {
     PROCS.with(|p| {
         p.iter()

@@ -775,8 +775,18 @@ pub fn kernel_ttbr0() -> u64 {
 /// ASIDs 1..=255 (8-bit ASIDs, TCR_EL1.AS = 0); 0 is the kernel's.
 static ASIDS: IrqCell<[u64; 4]> = IrqCell::new([1, 0, 0, 0]);
 
-fn alloc_asid() -> Option<u16> {
+/// ASIDs that programs may not take. Their entries do not limit them: a thread that loads a program
+/// holds one more address space, so without this the kernel's table entries could be useless
+/// (docs/design/users-and-permissions.md, section 4).
+pub const ASIDS_KEPT_FOR_THE_KERNEL: usize = 8;
+
+/// A free ASID, unless `kept` or fewer are free. Counted and taken in one hold of the lock.
+fn alloc_asid(kept: usize) -> Option<u16> {
     ASIDS.with(|bits| {
+        let taken: u32 = bits.iter().map(|word| word.count_ones()).sum();
+        if 256 - taken as usize <= kept {
+            return None;
+        }
         let i = (1..256).find(|&i| bits[i / 64] & (1 << (i % 64)) == 0)?;
         bits[i / 64] |= 1 << (i % 64);
         Some(i as u16)
@@ -919,14 +929,21 @@ pub(crate) const fn fits_a_block<T>() -> bool {
 }
 
 impl AddressSpace {
+    /// For the kernel itself and for tests: may take any free ASID.
     pub fn new() -> Option<Arc<Self>> {
-        Self::try_new().ok()
+        Self::try_new(0).ok()
     }
 
-    fn try_new() -> Result<Arc<Self>, UserMapError> {
+    /// For what a program asks for (`spawn`, `exec`, `fork`): refused while
+    /// [`ASIDS_KEPT_FOR_THE_KERNEL`] or fewer ASIDs are free.
+    pub fn new_for_program() -> Option<Arc<Self>> {
+        Self::try_new(ASIDS_KEPT_FOR_THE_KERNEL).ok()
+    }
+
+    fn try_new(kept: usize) -> Result<Arc<Self>, UserMapError> {
         // The kernel's tables exist (MMU enabled).
         ROOT.with(|r| *r).ok_or(UserMapError::OutOfMemory)?;
-        let asid = alloc_asid().ok_or(UserMapError::NoAsid)?;
+        let asid = alloc_asid(kept).ok_or(UserMapError::NoAsid)?;
         let Some(root) = alloc_pages_raw(1, 1) else {
             free_asid(asid);
             return Err(UserMapError::OutOfMemory);
@@ -1213,7 +1230,7 @@ impl AddressSpace {
     /// this address space from before. After an error the child is gone; pages of `self` may be
     /// left read-only although writable by intent, which the write-fault path repairs.
     pub fn fork(&self) -> Result<Arc<AddressSpace>, UserMapError> {
-        let child = Self::try_new()?;
+        let child = Self::try_new(ASIDS_KEPT_FOR_THE_KERNEL)?;
         let (count, window) = self.frames.with(|f| (f.pages.len(), f.window.try_clone()));
         let window = window.map_err(|_| UserMapError::OutOfMemory)?;
         // The child's whole list at once: what a big program takes of the heap is refused here,
