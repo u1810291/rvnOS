@@ -183,3 +183,7 @@ driver compatibility.
 The bisect of 2026-12-27 found the context switch about 24% slower than before reliability task F1 (25.3 to
 31.5 µs) with F1, F2 and F3 the visible steps. Nothing in D1 touches that path. Fixing it is a
 separate task.
+
+Measured again on 2026-12-29, after the audit's F3 made switches faster and with processes that can have several
+threads: 15% slower than before F1 on real cores (268 to 308 ns), 33% under TCG (16.7 to 22.2 µs). Left as it is; see
+[progress](progress.md).

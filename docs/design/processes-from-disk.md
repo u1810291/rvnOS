@@ -168,10 +168,11 @@ As implemented (`crates/kcore/src/mm.rs`, `kernel/src/process.rs`):
   (`crates/mm/src/fault.rs`). TBI is off for TTBR0, so `FAR_EL1` needs no masking.
 - The sole-holder test is `TryArc::get_mut`. No second holder can appear while the writer runs:
   only `fork` of the same address space clones from its list.
-- A store can cross into a second shared page. QEMU TCG and an Apple core under HVF report in
-  `FAR_EL1` an address in the page that faulted. That the architecture requires it is not
-  verified, so a fault on a page already writable also resolves the next page if that one needs
-  it; no test reaches this.
+- A store can cross into a second shared page. `FAR_EL1` then holds an address in the page that
+  faulted: Arm's description of the register (release 2026-03, in a note) says it is the lowest
+  address that gave rise to the reported fault, and QEMU TCG and an Apple core under HVF do so. As
+  a precaution a fault on a page already writable also resolves the next page if that one needs it;
+  no test reaches this.
 - Another CPU running on the same address space could go on reading the old frame if the TLB
   invalidation between the invalid and the new entry of a copy were missing. The self-test row
   `aspace-cow-threads` fails without it.

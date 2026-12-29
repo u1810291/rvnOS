@@ -100,9 +100,8 @@ fn user_word(address: u64) -> bool {
 
 /// Reads the 32-bit word at user address `address` with one load, so that another thread's store of
 /// a word is seen whole or not at all; the copies above do not promise that. The Arm ARM (DDI 0487,
-/// B2.2.1) makes an aligned load or store of one general-purpose register single-copy atomic; the
-/// section was read in quotations of it only, and that it covers `LDTR`/`STTR` is not verified. An
-/// unaligned address is a `Fault`.
+/// B2.2.1) makes every aligned load or store of one general-purpose register single-copy atomic, and
+/// `LDTR`/`STTR` are such instructions (read in issue C.a). An unaligned address is a `Fault`.
 pub fn load_u32(address: u64) -> Result<u32, Fault> {
     if !user_word(address) {
         return Err(Fault);

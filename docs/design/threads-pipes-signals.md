@@ -88,9 +88,9 @@ Done (`crates/kcore/src/mm.rs`, `crates/mm/src/window.rs`, `kernel/src/process.r
 - `map(0)` is `EINVAL`; over the limit, without a gap or without memory it is `ENOMEM`.
 - An address space takes at most 4 shared mappings.
 - The user copies do not promise to move a word at once, so another thread can see a word half written.
-- A translation fault is resolved by trying again only if `FAR_EL1` is in the page that faulted. For an access
-  that crosses into an unmapped page this was seen under TCG and HVF; that the architecture requires it is not
-  verified.
+- A translation fault is resolved by trying again only if `FAR_EL1` is in the page that faulted. Arm's description
+  of the register (release 2026-03, in a note) says that it holds the lowest address that gave rise to the reported
+  fault. For an access that crosses into an unmapped page this was seen under TCG and HVF too.
 - The release token of the framebuffer is the pid. P3.2 has to keep that right if an old address space can
   outlive `exec`.
 - With the invalidation of `unmap` moved after the frames are freed, only `aspace-unmap-reuse` fails: the frame
@@ -258,14 +258,14 @@ dropping the last reference closes that end and wakes the other side. Ends are d
 
 ## P3.5: signals
 
-Status: detailed design of 2026-12-29, **waiting for approval**; no code yet. The outline was approved on 2026-12-27.
+Status: detailed design **approved on 2026-12-29** with the recommendations below; no code yet.
 
 A signal asks a process to do something: stop (Ctrl-C), or look at a child that has ended. A program can react with a function
 of its own, a handler. Without one the default happens.
 
-### Questions to decide
+### Decided questions
 
-| # | Question | Recommendation | Alternative |
+| # | Question | Decided | Not chosen |
 |---|---|---|---|
 | 1 | A program may catch Ctrl-C and go on. How does one get the shell back? | Ctrl-\ ends it for certain (signal 9) | Only Ctrl-C; such a program blocks the shell until it ends |
 | 2 | Whom does Ctrl-C reach? | The programs of the command and all their descendants, much like Linux's process groups | Only the programs the shell started; their children go on |

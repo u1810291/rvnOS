@@ -1262,13 +1262,13 @@ impl AddressSpace {
     ///
     /// After `Yes` the entry of `va`'s page is writable and this CPU's TLB holds nothing older.
     ///
-    /// An access that crosses into the next page needs both. QEMU TCG and an Apple core under
-    /// HVF report in `FAR_EL1` an address in the page that faulted (the access's first byte
-    /// there), but that this is required is not verified from the Arm ARM: should a CPU name
-    /// the first page
-    /// while the second refused, the same fault comes again with the first page already
-    /// writable, and then the next page is resolved too (needless, and harmless, after a stale
-    /// TLB entry). So the instruction completes after at most two faults here: the first leaves
+    /// An access that crosses into the next page needs both. `FAR_EL1` holds the lowest address
+    /// that gave rise to the reported fault, so one in the page that faulted; which of two
+    /// faulting pages is reported first is left open (Arm's register description of `FAR_EL1`,
+    /// release 2026-03; it says so in a note). QEMU TCG and an Apple core under HVF do that.
+    /// Should a CPU name the first page all the same while the second refused, the same fault
+    /// comes again with the first page already writable, and then the next page is resolved too
+    /// (needless, and harmless, after a stale TLB entry). So the instruction completes after at most two faults here: the first leaves
     /// `va`'s page writable, the second its neighbour, and an access is at most 16 bytes, so it
     /// touches no third one. Only a `fork` can make a page read-only again, after which the
     /// fault comes again and is resolved again: each time costs a whole `fork`.

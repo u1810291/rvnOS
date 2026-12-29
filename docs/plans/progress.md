@@ -3,8 +3,37 @@
 What is done, what is left and how to continue. **Start here when picking the work up again**, and update this file
 whenever a step ends. Details are in the linked documents.
 
-**Last updated:** 2026-12-29. **Now:** the design of P3.5, signals, waits for approval
-([design](../design/threads-pipes-signals.md)), on `feat/p3-signals`, local. P3.4, pipes, is done: #41 into `main`.
+**Last updated:** 2026-12-29. **Now:** known limits and parallel tests, on `chore/known-limits`, local. Then the code of
+P3.5, signals: its [design](../design/threads-pipes-signals.md) is approved. P3.4, pipes, is done: #41 into `main`.
+
+## In progress: known limits and parallel tests
+
+Branch `chore/known-limits`, on top of `feat/p3-pipes` (#41).
+
+| # | Step | State |
+|---|---|---|
+| 1 | Look up two facts in the Arm manual that the code relies on | Done: both hold |
+| 2 | Compare the context switch with the version before reliability task F1 | Done: 15% slower on real cores |
+| 3 | Test a sleeping lock whose queue is refused memory | |
+| 4 | `ulib::mem::Mapping` without `unsafe` | |
+| 5 | `scripts/test-qemu.sh` runs two QEMU tests at once | |
+| 6 | Review, tests, commit | |
+
+**The context switch since before F1** (`50afedc` against `9f10dbc`, two processes, one CPU, there and back):
+
+| Where | Before F1 | Now | Change |
+|---|---|---|---|
+| The Mac's own cores (HVF), 12 boots each | 268 ns | 308 ns | +15% |
+| Emulated (TCG), 6 boots each | 16.7 us | 22.2 us | +33% |
+
+- In between came the event trace, crash reports, idle without ticks, stack guards, the watchdog, and processes with threads.
+  Which of them costs how much was not measured this time.
+- Linux takes 816 ns for the same on the same Mac, so this is left as it is.
+- A sleep of 10 ms now takes 12.3 ms instead of 10.0. That is not the kernel: an idle CPU now really sleeps, and the Mac
+  wakes an idle guest late. Linux as a guest shows the same 12 ms.
+
+After it, in this order: P3.5 signals; `exec` beside busy threads, with a measurement of how long CPUs wait for each other's
+locks (finding F8 of the audit); the rest of P3; the designs of P4 and P5, for approval.
 
 ## Finished: faster large reads
 
@@ -212,14 +241,14 @@ SMMU and on HVF with four CPUs; `ls` and `cat` in the shell. The full `scripts/t
 | D1, D2 | Drivers that can be removed and bound again, device classes | Done, in `main` |
 | P1 | Reading files from an ext2 disk | Done, in `main` (#31) |
 | P2 | Programs from disk: `spawn`, `wait`, `exec`, `fork` | Done, in `main` (#32) |
-| **P3** | **Threads, futexes, pipes, signals** | **4 of 6 steps done, in `main` (#33)** |
+| **P3** | **Threads, futexes, pipes, signals** | **5 of 6 steps done** (P3.4 in #41) |
 | P4 | Users and permissions | Not designed |
 | P5 | Networking | Not designed |
 | D3, P6 | Pixel 6 Pro drivers | Blocked: needs the phone |
 
 ## P3 step by step
 
-P3.0 to P3.3 are in `main` (#33). The rest is frozen and gets a new branch.
+P3.0 to P3.3 are in `main` (#33), P3.4 is in #41.
 Design: [`threads-pipes-signals.md`](../design/threads-pipes-signals.md).
 
 | Step | What | State | Commit |
@@ -229,7 +258,7 @@ Design: [`threads-pipes-signals.md`](../design/threads-pipes-signals.md).
 | P3.2 | Up to 64 threads per program; boot option `threads=N` | Done | `c175467` |
 | P3.3 | Futexes; lock, condition variable and `join` for programs | Done | `19e268d` |
 | P3.4 | Pipes | Done | `9d22cb7` |
-| P3.5 | Signals | **Design written, waiting for approval** | |
+| P3.5 | Signals | **Design approved 2026-12-29, code next** | |
 
 Also on the branch: `1c70494` fixes an idle CPU that could sleep through a call from another CPU.
 
@@ -283,7 +312,7 @@ about 8 s.
 ### 2. P3.5, signals
 
 - [x] Write the detailed design ([P3.5](../design/threads-pipes-signals.md))
-- [ ] Get it approved, with its three questions
+- [x] Get it approved, with its three questions
 - [ ] `kill`, `signal_action`, `signal_mask`, `signal_return`; signals 2, 9, 15 and 17
 - [ ] Sleeping calls return `EINTR`
 - [ ] Shell: `run` waits, Ctrl-C interrupts, `run ... &` does not wait
@@ -293,8 +322,6 @@ about 8 s.
 
 - [ ] Full `scripts/test-qemu.sh` with its default 5 repeats
 - [ ] Independent review: no process can reach another's memory
-- [ ] Merge `origin/main` into the branch, then rebuild the graph
-- [ ] Pull request
 
 ### 4. P4, users and permissions (medium)
 
@@ -325,22 +352,22 @@ D3.1, reading the device tree and bindings, needs no phone.
 
 1. May the rule in `CLAUDE.md` on where `unsafe` is allowed also name `ulib::mem::Mapping`, the wrapper for memory from
    `map`? It has been in use since P3.1.
+   Answer: Please use only safe, unsafe is not allowed.
 2. May two QEMU tests run at once on the Mac? The suite takes 23 to 27 minutes and keeps few cores busy.
    Running tests in parallel would shorten it, on the Mac or on a rented server. The script cannot do that yet.
+   Answer: yes they can run in parallel
 
 ## Known limits and debts
 
 - Files are read-only. There is no disk cache.
 - Threads stay on the CPU they start on. `exec` beside busy threads can take seconds with one CPU.
 - What a sleeping lock does when its queue is refused memory is not tested.
-- That one load or store of `LDTR`/`STTR` is seen whole, and that `FAR_EL1` names the faulting page of an access across two
-  pages, is not verified from the Arm manual.
-- The context switch was about 24% slower than before reliability task F1. Not measured again since it was made faster.
+- The context switch is about 15% slower than before reliability task F1 on real cores, and 33% under emulation.
 
 ## How to continue
 
 1. Read this file, then the design of the next step.
-2. Start a new branch from `main` once `perf/context-switch` is merged, and check that `git status` is clean.
+2. Start a new branch from `main`, and check that `git status` is clean.
 3. One step at a time: design, code, review, tests, commit. **Ask the owner before each push.** After a push, rebuild the graph
    (`graphify update .`) and push it as its own commit.
 4. Checks before a commit: `cargo test`, `cargo fmt --all --check`, `cargo kclippy`, `scripts/test-qemu.sh`. Run
