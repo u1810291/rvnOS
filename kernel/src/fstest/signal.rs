@@ -12,6 +12,7 @@ use signal::Signal;
 use super::pipe::{known, no_pipe_left, others};
 use super::spawn_disk;
 use super::thread::no_thread_lost;
+use super::user::Paused;
 use crate::process::{self, FORK_CPU, Job, Pid, Status, THREAD_CPU};
 use crate::selftest::{Results, wait_until};
 
@@ -20,6 +21,10 @@ const LIMIT_MS: u64 = 60_000;
 const FRAMES: u64 = 1000;
 /// Signals to each call that sleeps.
 const ROUNDS: &[u8] = b"400";
+/// Signals that come just after what a pipe's `read` or `write` waits for, and the pause in which
+/// both come: longer than the 100 us that `signaler` waits before.
+const READY_ROUNDS: &[u8] = b"50";
+const READY_PAUSE_US: u64 = 1000;
 /// Jobs ended while they fork and spawn, twice.
 const JOBS: u64 = 100;
 /// Short processes of `signal-leak`, twice.
@@ -58,6 +63,17 @@ pub(super) fn rows(r: &mut Results, cpu: usize) {
         slept.is_ok(),
         format_args!(
             "a signal at every moment before and in wait, sleep_ms, futex_wait, read and write of a pipe, and in read_input: the handler runs once and the call gives EINTR or its result; what is there already comes first, ignored and blocked ones interrupt nothing; child on cpu{apart}, then on cpu{cpu} too: {slept:?}"
+        ),
+    );
+    let ready = {
+        let _pause = Paused::new(READY_PAUSE_US);
+        on_each(cpu, apart, &[b"ready-first", READY_ROUNDS])
+    };
+    r.check(
+        "signal-ready",
+        ready.is_ok(),
+        format_args!(
+            "a byte, or room, and then a signal, both while a read or write of a pipe is about to sleep: the call gives its result, not EINTR, and the handler runs; child on cpu{apart}, then on cpu{cpu} too: {ready:?}"
         ),
     );
     let children = on_each(cpu, apart, &[b"child", b"200"]);

@@ -370,7 +370,8 @@ changes its own registers.
 
 - `wait`, `sleep_ms`, `read_input`, `futex_wait`, and `read` and `write` on a pipe give `EINTR`. No call is restarted.
 - What a call can do at once comes first. `wait` that finds a finished child gives it, a futex that was woken gives 0, and a
-  pipe's `write` gives the bytes of whole pieces already written.
+  pipe's `write` gives the bytes of whole pieces already written. A pipe's `read` or `write` that finds a signal just before it
+  sleeps looks at the pipe once more: a byte, or room, may have come after its first look and before the signal.
 - A long `write` to a pipe also stops between two pieces, so that Ctrl-C works on a program that never sleeps.
 - `sleep_ms` gives 0 or `EINTR`; until now it always gave 0. `read_input` gives `EINTR` instead of 0 events.
 - Disk reads and waits for locks in the kernel are not interrupted. They are short.
@@ -430,6 +431,7 @@ may hold it; the documentation says so.
 | `signal-registers` | A program checks all its registers, flags and q0 to q31 in a loop while another CPU sends signals: nothing changes |
 | `signal-frame` | Thousands of hostile frames, each in a child: the child faults or goes on, the kernel is unharmed, no privilege is gained |
 | `signal-sleep` | Each sleeping call at every moment: `EINTR` with the handler run, or the call's result. Never a sleep that stays |
+| `signal-ready` | A byte, or room, and then a signal, both while a pipe's `read` or `write` is about to sleep: the result, not `EINTR` |
 | `signal-threads` | Masks change, threads end and start while signals arrive: each is taken once, by a thread that does not block it. The two moments between a claim and its handler: the same signal again, and `exec` in another thread |
 | `signal-nested`, `signal-stack` | Handlers inside handlers; a stack that is full, unmapped or shared with a forked child |
 | `signal-child` | Many children end at once; `wait` in the handler finds all |

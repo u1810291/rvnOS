@@ -49,10 +49,10 @@ const CHUNK: usize = 256;
 const RACE_ROUNDS: usize = 200;
 
 /// [`process::RACE_PAUSE_US`] is set while this lives.
-struct Paused;
+pub(super) struct Paused;
 
 impl Paused {
-    fn new(us: u64) -> Self {
+    pub(super) fn new(us: u64) -> Self {
         process::RACE_PAUSE_US.store(us, Ordering::Relaxed);
         Self
     }

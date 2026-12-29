@@ -49,6 +49,13 @@ fn main() -> i64 {
         Some(b"registers") => registers(number() as u32),
         Some(b"frames") => frames(number(), number()),
         Some(b"sleep") => sleeping(number(), number()),
+        Some(b"ready-first") => {
+            let rounds = number();
+            match data_first(rounds) {
+                0 => room_first(rounds),
+                failed => failed,
+            }
+        }
         Some(b"child") => children(number()),
         Some(b"family") => all_of(&[
             family,
@@ -1120,6 +1127,37 @@ fn data_first(rounds: u64) -> i64 {
     sys::close(reader.into());
     sys::close(writer.into());
     expect!(223, end, 0);
+    0
+}
+
+/// The same for a `write`: room for its byte, then the signal.
+fn room_first(rounds: u64) -> i64 {
+    let Ok((reader, writer)) = sys::pipe() else {
+        return 224;
+    };
+    let full = sys::write_to(writer.into(), &[0; CAPACITY]);
+    expect!(225, full, CAPACITY as i64);
+    let child = |ready| {
+        sig::handle(INTERRUPT, count);
+        for round in 0..rounds {
+            number_to(ready, 1);
+            pause(sweep(round, rounds).0, rounds / 2);
+            // It fills the pipe again.
+            expect!(172, sys::write_to(writer.into(), &[7]), 1);
+            expect!(173, becomes(&HANDLED[INTERRUPT as usize], 1), true);
+            handled(INTERRUPT);
+        }
+        0
+    };
+    let end = with_child(rounds, child, |child, round| {
+        pause(sweep(round, rounds).1, rounds / 2);
+        expect!(226, sys::read(reader.into(), &mut [0]), 1);
+        expect!(227, sig::send(child, INTERRUPT), 0);
+        0
+    });
+    sys::close(reader.into());
+    sys::close(writer.into());
+    expect!(228, end, 0);
     0
 }
 

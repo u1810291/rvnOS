@@ -207,7 +207,7 @@ fs_rows() { # reads $log
     futex-condvar futex-join futex-fork futex-end-exit futex-end-fault futex-end-exec \
     futex-end-kill futex-last futex-churn futex-gap pipe-basic pipe-dup pipe-spawn pipe-fork \
     pipe-chain pipe-chain-broken pipe-stream pipe-memory pipe-close pipe-end pipe-leak \
-    signal-basic signal-registers signal-frame signal-sleep signal-child signal-family signal-job \
+    signal-basic signal-registers signal-frame signal-sleep signal-ready signal-child signal-family signal-job \
     signal-threads signal-nested signal-stack signal-end signal-leak \
     user-ids user-inherit user-signal user-files user-exec user-limit user-drop user-leak \
     user-console user-recovery \

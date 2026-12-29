@@ -141,17 +141,15 @@ impl Ring {
 impl Pipe {
     /// Sleeps once until the other side has changed something, or not at all if it already has:
     /// `enter` looks again and puts the thread on the list in one step. `EINTR` if the thread must
-    /// leave its process or has a signal to handle. It is on no list afterwards.
-    fn sleep(
-        &self,
-        me: Tid,
-        enter: impl FnOnce(&mut ::pipe::Pipe<Tid>) -> Sleep,
-    ) -> Result<(), i64> {
+    /// leave its process, or has a signal to handle and still nothing else to do. It is on no list
+    /// afterwards.
+    fn sleep(&self, me: Tid, enter: impl Fn(&mut ::pipe::Pipe<Tid>) -> Sleep) -> Result<(), i64> {
         let queued = match self.ring.with(|ring| enter(&mut ring.state)) {
             Sleep::Ready => return Ok(()),
             Sleep::Queued => true,
             Sleep::NoMemory => false,
         };
+        process::race_pause(false);
         // Asked after entering the list. Whoever makes it so later leaves a wake-up behind, which
         // the park does not sleep over.
         let interrupted = process::interrupted();
@@ -160,8 +158,18 @@ impl Pipe {
             true => sched::park(),
             false => sched::park_timeout(1), // nobody will wake it
         }
-        self.ring.with(|ring| ring.state.forget(me));
-        if interrupted { Err(sys::EINTR) } else { Ok(()) }
+        // The other side may have changed something before the signal came: that comes first. The
+        // signal is this thread's by now, and is handled after the call.
+        let look = interrupted && !process::leaving();
+        let ready = self.ring.with(|ring| {
+            let ready = look && enter(&mut ring.state) == Sleep::Ready;
+            ring.state.forget(me);
+            ready
+        });
+        if interrupted && !ready {
+            return Err(sys::EINTR);
+        }
+        Ok(())
     }
 
     /// Delivers what there is, up to `len` bytes, to `buf` of the calling program: how many, 0 at

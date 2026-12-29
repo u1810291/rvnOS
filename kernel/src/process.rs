@@ -295,8 +295,9 @@ pub const SAME_CPU: usize = usize::MAX - 1;
 static THREAD_LIMIT: AtomicUsize = AtomicUsize::new(MAX_THREADS);
 static FIRST_USER: AtomicBool = AtomicBool::new(true);
 /// Microseconds `open`, `spawn`, `fork`, `exec` and `fb_map` spin between what they take of the
-/// process and the step that makes it count, for the tests (0: none): another thread then gets into
-/// that gap, which is too short to hit by chance.
+/// process and the step that makes it count, and a pipe's `read` and `write` between their look at
+/// the pipe and the one for a signal, for the tests (0: none): another thread then gets into that
+/// gap, which is too short to hit by chance.
 pub static RACE_PAUSE_US: AtomicU64 = AtomicU64::new(0);
 
 /// Spins for [`RACE_PAUSE_US`] with IRQs enabled, so that the CPU can switch to the other thread.
