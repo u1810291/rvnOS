@@ -72,7 +72,7 @@ pub(super) fn rows(r: &mut Results, cpu: usize) {
         "signal-family",
         family.is_ok(),
         format_args!(
-            "handlers, mask and waiting signals over fork, exec, spawn and thread_create; a child made in a handler returns from it; parent, sibling and orphan cannot be signalled; children on cpu{apart}, then on cpu{cpu} too: {family:?}"
+            "handlers, mask and waiting signals over fork, exec, spawn and thread_create; a child made in a handler returns from it; another user's parent, sibling and orphan cannot be signalled; children on cpu{apart}, then on cpu{cpu} too: {family:?}"
         ),
     );
     let round = Cell::new(0);

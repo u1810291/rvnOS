@@ -764,7 +764,7 @@ fn sys_sweep(pid: u64) -> i64 {
     // argument set, the special numbers (powers of two and their predecessors, the probe
     // number that must stay refused, the top of the range) with all of them.
     let small = [0, 1, u64::MAX, dots];
-    for nr in 34..=255u64 {
+    for nr in 36..=255u64 {
         for &a0 in &small {
             for &a1 in &small {
                 for &a2 in &small {
@@ -825,6 +825,9 @@ fn sys_sweep(pid: u64) -> i64 {
                     s.call(sys::CLOSE, [a0, a1, a2], |r| r == sys::EBADF);
                 }
                 s.call(sys::PIPE, [a0, a1, a2], |r| r == EFAULT);
+                // No address here can be written, and none holds a record of IDs.
+                s.call(sys::GET_IDS, [a0, a1, a2], |r| r == EFAULT);
+                s.call(sys::SET_IDS, [a0, a1, a2], |r| matches!(r, EFAULT | EINVAL));
                 let want = match (a0, a1) {
                     (0 | 1, 0 | 1) => a1 as i64,
                     _ => sys::EBADF,

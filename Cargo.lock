@@ -25,6 +25,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "cred"
+version = "0.1.0"
+
+[[package]]
 name = "devgraph"
 version = "0.1.0"
 dependencies = [
@@ -88,6 +92,7 @@ dependencies = [
  "benchcore",
  "blockdev",
  "cmdline",
+ "cred",
  "devgraph",
  "displaydev",
  "elf",
@@ -172,6 +177,7 @@ version = "0.1.0"
 name = "proctable"
 version = "0.1.0"
 dependencies = [
+ "cred",
  "signal",
 ]
 

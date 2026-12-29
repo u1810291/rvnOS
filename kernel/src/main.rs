@@ -173,7 +173,7 @@ fn boot(info: &'static BootInfo) -> ! {
         kprintln!("SELFTEST: {}", if ok { "PASS" } else { "FAIL" });
     }
     if cmdline.has("fstest") {
-        let ok = fstest::run();
+        let ok = fstest::run(cmdline.has("fstest.long"));
         kprintln!("FSTEST: {}", if ok { "PASS" } else { "FAIL" });
     }
     if cmdline.has("bench") {

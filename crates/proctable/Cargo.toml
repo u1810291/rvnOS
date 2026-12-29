@@ -6,6 +6,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+cred.workspace = true
 signal.workspace = true
 
 [lints]

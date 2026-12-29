@@ -209,6 +209,7 @@ fs_rows() { # reads $log
     pipe-chain pipe-chain-broken pipe-stream pipe-memory pipe-close pipe-end pipe-leak \
     signal-basic signal-registers signal-frame signal-sleep signal-child signal-family signal-job \
     signal-threads signal-nested signal-stack signal-end signal-leak \
+    user-ids user-inherit user-signal user-limit user-drop user-leak \
     fs-unbind; do
     grep -q "TEST $test: PASS" "$log" || return 1
   done

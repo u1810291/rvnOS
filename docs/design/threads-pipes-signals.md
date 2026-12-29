@@ -391,6 +391,8 @@ may end before the handler runs once, so it must ask until there are none. Ignor
 
 ### Who may signal whom
 
+P4 replaced this rule: see [`users-and-permissions.md`](users-and-permissions.md), section 6.
+
 A process may signal itself and its descendants (decision 3 above). When a process ends, its children belong to nobody, and then
 only the shell can signal them.
 

@@ -50,6 +50,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 
+use cred::Credentials;
 use kcore::exception::{Esr, TrapFrame, UserFault};
 use kcore::mm::{
     AddressSpace, MAP_BASE, MAP_END, STACK_PAGES, STACK_TOP, USER_BASE, USER_TOP, UserMapError,
@@ -60,7 +61,9 @@ use kcore::try_arc::TryArc;
 use mm::paging::Attributes;
 use proc::{ArgBlock, ArgError, Name};
 pub use proctable::Job;
-use proctable::{AddError, BySignal, Exec, Futex, InsertError, Key, Left, Table, Wait, Watch};
+use proctable::{
+    AddError, BeginExec, BySignal, Changes, Exec, Futex, InsertError, Key, Left, Table, Wait, Watch,
+};
 use signal::Signal;
 use vfs::{Descriptors, OpenFile, PATH_MAX};
 
@@ -69,7 +72,11 @@ use crate::memory;
 use crate::sched::{self, Tid};
 use crate::wait::SleepLock;
 
+mod ids;
 mod signals;
+
+pub use ids::RESTARTS;
+pub(crate) use ids::{Refused, with_ids};
 
 /// The first user program (user/init), built and embedded by kernel/build.rs.
 pub static INIT_ELF: &[u8] = include_bytes!(env!("USER_INIT_ELF"));
@@ -205,9 +212,10 @@ pub mod sys {
     /// was, and returns `new`. `EBADF` if `old` is not open or `new` is above 63.
     pub const DUP: u64 = 29;
     /// kill(pid, signal): sends signal 2, 9, 15 or 17 to a process; 0 only asks whether it may.
-    /// `EINVAL` for another number, `ESRCH` if there is no such process, `EPERM` if it is neither
-    /// the caller nor a descendant. A finished child that was not waited for gives 0. The kernel
-    /// sends 17 to the parent of a process that has ended, once `wait` finds it.
+    /// `EINVAL` for another number, `ESRCH` if there is no such process, `EPERM` if it is not the
+    /// caller and belongs to another user, unless the caller is user 0. A finished child that was
+    /// not waited for gives 0. The kernel sends 17 to the parent of a process that has ended, once
+    /// `wait` finds it.
     pub const KILL: u64 = 30;
     /// signal_action(signal, handler, restorer): what the process does with signal 2, 15 or 17:
     /// `handler` is 0 for the default, 1 to ignore it, or the address of a function that is called
@@ -223,6 +231,14 @@ pub mod sys {
     /// registers, the condition flags and the blocked signals. Ends the process if it cannot be
     /// read.
     pub const SIGNAL_RETURN: u64 = 33;
+    /// get_ids(buf): writes the IDs of the process, 80 bytes (`cred::Credentials::to_record`).
+    /// `EFAULT`.
+    pub const GET_IDS: u64 = 34;
+    /// set_ids(buf): replaces all IDs of the process, for all its threads, by the record of
+    /// [`GET_IDS`] at `buf`, in one step. `EFAULT`; `EINVAL` for more than 16 further groups, an ID
+    /// of `u32::MAX` or a fourth word other than 0; `EPERM` unless the caller is user 0; `EINTR` if
+    /// the thread must leave. Descriptors stay open.
+    pub const SET_IDS: u64 = 35;
     /// pan_probe(addr): self-test only (refused unless the self-test enabled it). Makes the
     /// kernel read `addr` with an ordinary load; returns 1 if that faulted (PAN working), 0
     /// if it succeeded.
@@ -268,6 +284,31 @@ pub const SAME_CPU: usize = usize::MAX - 1;
 /// Threads one process may have (`threads=N`).
 static THREAD_LIMIT: AtomicUsize = AtomicUsize::new(MAX_THREADS);
 static FIRST_USER: AtomicBool = AtomicBool::new(true);
+/// Microseconds `open`, `spawn`, `fork` and `exec` spin between what they take of the process and
+/// the step that makes it count, for the tests (0: none): another thread then gets into that gap,
+/// which is too short to hit by chance.
+pub static RACE_PAUSE_US: AtomicU64 = AtomicU64::new(0);
+
+/// Spins for [`RACE_PAUSE_US`] with IRQs enabled, so that the CPU can switch to the other thread.
+/// `masked` says that the caller has them masked. No spinlock may be held.
+pub(crate) fn race_pause(masked: bool) {
+    let us = RACE_PAUSE_US.load(Ordering::Relaxed);
+    if us == 0 {
+        return;
+    }
+    let spin = || {
+        let counts = kcore::timer::frequency() / 1_000_000 * us;
+        let from = kcore::timer::counter();
+        while kcore::timer::counter().wrapping_sub(from) < counts {
+            core::hint::spin_loop();
+        }
+    };
+    if masked {
+        with_irqs(spin);
+    } else {
+        spin();
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
@@ -456,6 +497,8 @@ pub enum SpawnError {
     TooManyProcesses,
     /// The process that wants a child is ending.
     ParentEnding,
+    /// The IDs of the parent changed during the call.
+    Changed,
 }
 
 impl SpawnError {
@@ -470,8 +513,9 @@ impl SpawnError {
             Self::File(e) => crate::files::errno(e),
             Self::BadArguments => sys::E2BIG,
             Self::MalformedArguments => sys::EINVAL,
-            // Never seen: the thread ends on the way back to EL0.
-            Self::ParentEnding => sys::EINTR,
+            // Never seen: the thread ends on the way back to EL0, `spawn` starts again when the IDs
+            // changed ([`Refused`]), and nothing else is refused for that.
+            Self::ParentEnding | Self::Changed => sys::EINTR,
         }
     }
 }
@@ -491,6 +535,7 @@ impl core::fmt::Display for SpawnError {
             Self::NoMemory => f.write_str("out of memory"),
             Self::TooManyProcesses => f.write_str("too many processes"),
             Self::ParentEnding => f.write_str("the parent is ending"),
+            Self::Changed => f.write_str("the IDs of the parent changed"),
         }
     }
 }
@@ -626,9 +671,7 @@ where
 /// Whether one more child of `parent` (`None`: of the kernel) may be started. Asked before
 /// anything is read or loaded; the table's limit is checked again at insert.
 fn admit(parent: Option<Pid>) -> Result<(), SpawnError> {
-    if PROCS.with(|p| p.is_full(parent)) {
-        return Err(SpawnError::TooManyProcesses);
-    }
+    PROCS.with(|p| p.may_insert(parent))?;
     heap_reserve()
 }
 
@@ -640,11 +683,42 @@ fn heap_reserve() -> Result<(), SpawnError> {
     Ok(())
 }
 
-/// Gives a loaded program a process, a child of `parent` or, in `job`, of the kernel (`None`), and a
-/// thread on `cpu`. A child of a process is in the job of its parent.
+impl From<InsertError> for SpawnError {
+    fn from(e: InsertError) -> Self {
+        match e {
+            InsertError::Full | InsertError::UserLimit => Self::TooManyProcesses,
+            InsertError::NoMemory => Self::NoMemory,
+            InsertError::ParentEnding => Self::ParentEnding,
+            InsertError::Changed => Self::Changed,
+        }
+    }
+}
+
+/// Who a new process is a child of.
+#[derive(Clone, Copy)]
+enum Maker {
+    /// The kernel, in this job.
+    Kernel(Job),
+    /// A process that spawns, whose IDs were these when the call began.
+    Spawn(Pid, Changes),
+    /// A process one of whose threads forks.
+    Fork(Pid),
+}
+
+impl Maker {
+    /// The parent, `None` for the kernel.
+    fn parent(self) -> Option<Pid> {
+        match self {
+            Self::Kernel(_) => None,
+            Self::Spawn(parent, _) | Self::Fork(parent) => Some(parent),
+        }
+    }
+}
+
+/// Gives a loaded program a process, a child of `maker`, and a thread on `cpu`. A child of a process
+/// is in the job of its parent.
 fn start(
-    parent: Option<Pid>,
-    job: Job,
+    maker: Maker,
     name: Name,
     (aspace, start): (Arc<AddressSpace>, Start),
     files: Descriptors<Object>,
@@ -664,16 +738,13 @@ fn start(
         lock,
     };
     let (pid, key) = PROCS
-        .with(|p| match (parent, forker) {
-            (Some(parent), Some(key)) => p.insert_forked(parent, key, process, start),
-            (Some(_), None) => p.insert(parent, process, start),
-            (None, _) => p.insert_in_job(job, process, start),
+        .with(|p| match maker {
+            Maker::Kernel(job) => p.insert_from_kernel(job, Credentials::ROOT, process, start),
+            Maker::Spawn(parent, seen) => p.insert(parent, seen, process, start),
+            // Only a `Start::Forked` has a key; no thread has the key 0.
+            Maker::Fork(parent) => p.insert_forked(parent, forker.unwrap_or(0), process, start),
         })
-        .map_err(|(e, ..)| match e {
-            InsertError::Full => SpawnError::TooManyProcesses,
-            InsertError::NoMemory => SpawnError::NoMemory,
-            InsertError::ParentEnding => SpawnError::ParentEnding,
-        })?;
+        .map_err(|(e, ..)| SpawnError::from(e))?;
     let spawned = if forker.is_some() {
         sched::spawn_forked(
             cpu,
@@ -721,7 +792,7 @@ pub fn spawn(
     let mut source = bytes;
     let (aspace, entry) = load(&mut source, &args)?;
     let loaded = (aspace, Start::Program(entry));
-    start(None, 0, name, loaded, console_files()?, cpu)
+    start(Maker::Kernel(0), name, loaded, console_files()?, cpu)
 }
 
 /// Starts the program at `path` as a new process of the kernel on `cpu`. Reads the disk, so it
@@ -745,21 +816,21 @@ pub fn spawn_in_job(
     cpu: usize,
     files: Descriptors<Object>,
 ) -> Result<Pid, SpawnError> {
-    spawn_child(None, job, path, args, cpu, files)
+    spawn_child(Maker::Kernel(job), path, args, cpu, files)
 }
 
 fn spawn_child(
-    parent: Option<Pid>,
-    job: Job,
+    maker: Maker,
     path: &[u8],
     args: &ArgBlock,
     cpu: usize,
     files: Descriptors<Object>,
 ) -> Result<Pid, SpawnError> {
-    admit(parent)?;
+    admit(maker.parent())?;
     let (aspace, entry) = load_file(path, args)?;
+    race_pause(false);
     let loaded = (aspace, Start::Program(entry));
-    start(parent, job, Name::of_path(path), loaded, files, cpu)
+    start(maker, Name::of_path(path), loaded, files, cpu)
 }
 
 /// An open program file as [`load`] reads it.
@@ -942,6 +1013,20 @@ pub(crate) fn add_object(object: &Object) -> Result<u32, vfs::Error> {
     with_files(|files| files.insert(object.clone()))
 }
 
+/// [`add_object`] if the IDs of the process are still those that `seen` was given with, in one step
+/// of the table: after a `set_ids` nothing that was opened with the old ones appears.
+pub(crate) fn add_object_unchanged(object: &Object, seen: Changes) -> Result<u32, Refused> {
+    let pid = current_pid().ok_or(sys::EINVAL)?;
+    PROCS.with(|p| {
+        if !p.unchanged(pid, seen) {
+            return Err(Refused::Changed);
+        }
+        let files = &mut p.get_mut(pid).ok_or(sys::EBADF)?.files;
+        let added = files.insert(object.clone());
+        Ok(added.map_err(crate::files::errno)?)
+    })
+}
+
 /// Takes `fd` out of the current process's table if `wanted` says so. The caller drops the object,
 /// outside the lock.
 pub(crate) fn remove_object(
@@ -1101,6 +1186,8 @@ fn syscall(frame: &mut TrapFrame) {
         sys::FUTEX_WAIT => sys_futex_wait(a0, a1, a2).unwrap_or_else(|errno| errno),
         sys::FUTEX_WAKE => sys_futex_wake(a0, a1).unwrap_or_else(|errno| errno),
         sys::GETTID => sched::current().map_or(sys::EINVAL, |tid| tid as i64),
+        sys::GET_IDS => ids::get(a0).unwrap_or_else(|errno| errno),
+        sys::SET_IDS => ids::set(a0).unwrap_or_else(|errno| errno),
         sys::KILL => signals::kill(a0, a1),
         sys::SIGNAL_ACTION => signals::action(a0, a1, a2),
         sys::SIGNAL_MASK => signals::mask(a0, a1),
@@ -1171,12 +1258,17 @@ pub(crate) fn with_irqs<R>(f: impl FnOnce() -> R) -> R {
 
 /// The `spawn` call.
 fn sys_spawn(path: u64, len: u64, args: u64, args_len: u64) -> Result<i64, i64> {
-    let (name, args) = program_args(path, len, args, args_len)?;
     let parent = current_pid().ok_or(sys::EINVAL)?;
-    let files = with_files(|files| files.try_clone_first(STANDARD)).map_err(crate::files::errno)?;
-    with_irqs(|| spawn_child(Some(parent), 0, &name, &args, next_cpu(), files))
-        .map(|pid| pid as i64)
-        .map_err(SpawnError::errno)
+    // All of it again after a change of IDs: the program is looked up and the descriptors are taken
+    // with the new ones.
+    with_ids(|_, seen| {
+        let (name, args) = program_args(path, len, args, args_len)?;
+        let files =
+            with_files(|files| files.try_clone_first(STANDARD)).map_err(crate::files::errno)?;
+        let maker = Maker::Spawn(parent, seen);
+        let pid = with_irqs(|| spawn_child(maker, &name, &args, next_cpu(), files))?;
+        Ok(pid as i64)
+    })
 }
 
 /// The `fork` call. The child has one thread, a copy of the caller. It is made completely before it
@@ -1196,10 +1288,12 @@ fn sys_fork(frame: &TrapFrame) -> Result<i64, i64> {
     // The tables of a large program take long to copy.
     with_irqs(|| {
         admit(Some(parent)).map_err(SpawnError::errno)?;
-        let child = {
-            let _unchanging = lock.lock();
-            aspace.fork().map_err(|e| SpawnError::from(e).errno())?
-        };
+        // Held until the child is in the table: its memory, descriptors and IDs are then all from
+        // before a `set_ids` of another thread, or all from after it. Lock order: this one, then
+        // `PROCS`.
+        let _unchanging = lock.lock();
+        let child = aspace.fork().map_err(|e| SpawnError::from(e).errno())?;
+        race_pause(false);
         let (name, files, leaving) = PROCS.with(|p| {
             let proc_ = p.get(parent).ok_or(sys::EINVAL)?;
             let files = proc_.files.try_clone().map_err(crate::files::errno)?;
@@ -1213,7 +1307,7 @@ fn sys_fork(frame: &TrapFrame) -> Result<i64, i64> {
             cpu => cpu,
         };
         let start_at = (child, Start::Forked(registers, me.key));
-        start(Some(parent), 0, name, start_at, files, cpu)
+        start(Maker::Fork(parent), name, start_at, files, cpu)
             .map(|pid| pid as i64)
             .map_err(SpawnError::errno)
     })
@@ -1224,19 +1318,27 @@ fn sys_fork(frame: &TrapFrame) -> Result<i64, i64> {
 /// the caller as its only thread. No new process entry is made, so a full table does not matter;
 /// the old and the new address space both exist for a moment.
 fn sys_exec(frame: &mut TrapFrame) -> Result<(), i64> {
-    let (path, args) = program_args(frame.x[0], frame.x[1], frame.x[2], frame.x[3])?;
     let me = me().ok_or(sys::EINVAL)?;
-    let start = with_irqs(|| {
-        heap_reserve().map_err(SpawnError::errno)?;
-        let (aspace, start) = load_file(&path, &args).map_err(SpawnError::errno)?;
-        // Without the process's lock: another thread may need it to finish what it does.
-        become_only_thread(me)?;
+    // Up to `begin_exec` nothing of the caller changes, so all of that starts again after a change
+    // of IDs.
+    let (path, aspace, start) = with_ids(|_, seen| {
+        let (path, args) = program_args(frame.x[0], frame.x[1], frame.x[2], frame.x[3])?;
+        with_irqs(|| {
+            heap_reserve().map_err(SpawnError::errno)?;
+            let (aspace, start) = load_file(&path, &args).map_err(SpawnError::errno)?;
+            race_pause(false);
+            // Without the process's lock: another thread may need it to finish what it does.
+            become_only_thread(me, seen)?;
+            Ok((path, aspace, start))
+        })
+    })?;
+    with_irqs(|| {
         let old = kcore::thread::replace_address_space(aspace).map_err(|_| sys::EINVAL)?;
         // Nothing below can fail. The old tables are out of use, and nobody else holds them:
         // dropping them removes their translations, releases a framebuffer they mapped before
         // the new program can ask for it, and frees their frames.
         drop(old);
-        Ok::<_, i64>(start)
+        Ok::<_, i64>(())
     })?;
     let name = Name::of_path(&path);
     PROCS.with(|p| {
@@ -1253,9 +1355,11 @@ fn sys_exec(frame: &mut TrapFrame) -> Result<(), i64> {
 /// Makes the other threads of the process leave and waits until they have. `EINTR` if the caller
 /// has to leave instead, which it does on the way back to EL0: the process is ending, or
 /// another thread was first.
-fn become_only_thread(me: Me) -> Result<(), i64> {
-    if !PROCS.with(|p| p.begin_exec(me.pid, me.key)) {
-        return Err(sys::EINTR);
+fn become_only_thread(me: Me, seen: Changes) -> Result<(), Refused> {
+    match PROCS.with(|p| p.begin_exec(me.pid, me.key, seen)) {
+        BeginExec::Begun => {}
+        BeginExec::Leaving => return Err(sys::EINTR.into()),
+        BeginExec::Changed => return Err(Refused::Changed),
     }
     wake_flagged();
     loop {
@@ -1265,7 +1369,7 @@ fn become_only_thread(me: Me) -> Result<(), i64> {
                 wake_flagged(); // a signal may end the new program before it begins
                 return Ok(());
             }
-            Exec::Ended => return Err(sys::EINTR),
+            Exec::Ended => return Err(sys::EINTR.into()),
             Exec::Wait => sched::park(),
         }
     }
@@ -1303,7 +1407,7 @@ fn sys_thread_create(
             .add(me.pid, me.key, start, tid_address, thread_limit())
             .map_err(|(e, _)| match e {
                 AddError::Leaving => sys::EINTR, // it ends on the way back to EL0
-                AddError::Limit => sys::EAGAIN,
+                AddError::Limit | AddError::UserLimit => sys::EAGAIN,
                 AddError::NoMemory => sys::ENOMEM,
             })?;
         Ok::<_, i64>((key, p.get(me.pid).map_or(Name::UNKNOWN, |p| p.name)))

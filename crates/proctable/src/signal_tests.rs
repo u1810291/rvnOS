@@ -2,6 +2,7 @@
 //! docs/design/threads-pipes-signals.md, P3.5.
 
 use super::*;
+use crate::tests::{begin_exec, insert};
 use asked_tests::{Checked, Flag};
 use signal::{Action, Change, Set, Signal};
 
@@ -29,7 +30,7 @@ fn only(signal: Signal) -> Set {
 
 /// A child of `parent` with `n` threads that run, whose ids are `first`, `first + 1`, ...
 fn process(t: &mut T, parent: Option<Pid>, first: usize, n: usize) -> (Pid, Vec<Key>) {
-    let (pid, key) = t.insert(parent, (), ()).unwrap();
+    let (pid, key) = insert(t, parent, (), ()).unwrap();
     let mut keys = vec![key];
     for _ in 1..n {
         keys.push(t.add(pid, key, (), 0, 64).unwrap());
@@ -202,20 +203,27 @@ fn another_thread_is_woken_when_the_chosen_one_goes_or_blocks_the_signal() {
 }
 
 #[test]
-fn only_the_process_itself_and_its_descendants_may_be_sent_one() {
+fn only_the_same_user_and_user_0_may_send_one() {
     let mut t = T::new();
-    let (a, _) = process(&mut t, None, 0, 1);
-    let (b, b_keys) = process(&mut t, Some(a), 1, 1);
-    let (c, c_keys) = process(&mut t, Some(b), 2, 1);
-    let (other, _) = process(&mut t, None, 3, 1);
+    let (root, _) = process(&mut t, None, 0, 1);
+    let user = |t: &mut T, user, thread| {
+        let ids = Credentials::new(user, user, &[]).unwrap();
+        let (pid, key) = t.insert_from_kernel(0, ids, (), ()).unwrap();
+        t.begin(key, thread, Flag::default()).unwrap();
+        (pid, key)
+    };
+    let (a, _) = user(&mut t, 1000, 1);
+    let (b, b_keys) = process(&mut t, Some(a), 2, 1);
+    let (other, other_key) = user(&mut t, 1001, 3);
     for (from, to, result) in [
         (a, a, Ok(())),
         (a, b, Ok(())),
-        (a, c, Ok(())),
-        (b, a, Err(SendError::NotAllowed)),
-        (c, b, Err(SendError::NotAllowed)),
-        (other, c, Err(SendError::NotAllowed)),
+        (b, a, Ok(())),
+        (root, a, Ok(())),
+        (root, other, Ok(())),
+        (a, root, Err(SendError::NotAllowed)),
         (a, other, Err(SendError::NotAllowed)),
+        (other, b, Err(SendError::NotAllowed)),
         (a, 99, Err(SendError::NoProcess)),
         (a, 0, Err(SendError::NoProcess)),
         (a, u64::MAX, Err(SendError::NoProcess)),
@@ -223,15 +231,15 @@ fn only_the_process_itself_and_its_descendants_may_be_sent_one() {
         assert_eq!(t.send(from, to, None), result, "{from} {to}");
     }
     // Only asked.
-    assert_eq!(t.next_signal(c, c_keys[0]), Next::Nothing);
-    // A finished child is there until it is waited for; its own children are nobody's.
+    assert_eq!(t.next_signal(other, other_key), Next::Nothing);
+    // A finished one is there until it is waited for, and keeps its user.
     assert_eq!(t.leave(b, b_keys[0], 5), Left::Last(5));
     assert_eq!(t.send(a, b, Some(Terminate)), Ok(()), "not published yet");
     assert!(t.finish(b));
     assert_eq!(t.send(a, b, Some(Kill)), Ok(()));
     assert_eq!(t.status(b), Some(Some(5)));
-    assert_eq!(t.send(a, c, Some(Kill)), Err(SendError::NotAllowed));
-    assert_eq!(t.send(c, c, Some(Kill)), Ok(()));
+    assert_eq!(t.send(other, b, Some(Kill)), Err(SendError::NotAllowed));
+    assert_eq!(t.send(other, other, Some(Kill)), Ok(()));
 }
 
 #[test]
@@ -261,7 +269,7 @@ fn what_a_new_process_and_a_new_thread_take_over() {
         Some(Action::Ignore)
     );
 
-    let (spawned, key) = t.insert(Some(pid), (), ()).unwrap();
+    let (spawned, key) = insert(&mut t, Some(pid), (), ()).unwrap();
     t.begin(key, 8, Flag::default());
     assert_eq!(
         t.change_mask(spawned, key, Change::Block(Set::EMPTY)),
@@ -285,7 +293,7 @@ fn exec_forgets_handlers_and_keeps_the_mask_and_what_waits() {
     t.set_action(pid, ChildExit, HANDLER).unwrap();
     t.set_action(pid, Terminate, Action::Ignore).unwrap();
     t.change_mask(pid, keys[0], Change::Block(Set::ALL));
-    assert!(t.begin_exec(pid, keys[0]));
+    assert!(begin_exec(&mut t, pid, keys[0]));
     woken(&mut t);
     // The other one could take them, but it must leave.
     t.send(pid, pid, Some(Interrupt)).unwrap();
@@ -305,7 +313,7 @@ fn exec_forgets_handlers_and_keeps_the_mask_and_what_waits() {
     let (pid, keys) = process(&mut t, None, 2, 1);
     t.set_action(pid, Terminate, HANDLER).unwrap();
     t.send(pid, pid, Some(Terminate)).unwrap();
-    assert!(t.begin_exec(pid, keys[0]));
+    assert!(begin_exec(&mut t, pid, keys[0]));
     assert_eq!(t.poll_exec(pid, keys[0]), Exec::Alone);
     assert_eq!(t.next_signal(pid, keys[0]), Next::Leave);
 }
@@ -389,7 +397,7 @@ fn a_claimed_signal_goes_back_if_its_thread_leaves() {
     assert!(t.interrupted(pid, keys[next]));
     // Driven out by `exec`: the new program gets it, and has no handler.
     let other = keys[3 - next];
-    assert!(t.begin_exec(pid, other));
+    assert!(begin_exec(&mut t, pid, other));
     assert_eq!(t.next_signal(pid, keys[next]), Next::Leave);
     assert_eq!(t.leave(pid, keys[next], 0), Left::Exec);
     assert_eq!(t.entry(pid).unwrap().members.waiting(), only(Interrupt));
@@ -460,7 +468,9 @@ fn a_chosen_futex_waiter_is_not_interrupted() {
 
 /// A process of `job` with one thread, and a child, a grandchild and an orphan of its own.
 fn family(t: &mut T, job: Job, first: usize) -> [(Pid, Key); 4] {
-    let (pid, key) = t.insert_in_job(job, (), ()).unwrap();
+    let (pid, key) = t
+        .insert_from_kernel(job, Credentials::ROOT, (), ())
+        .unwrap();
     assert_eq!(t.begin(key, first, Flag::default()), Some((pid, ())));
     let (child, child_keys) = process(t, Some(pid), first + 1, 1);
     let (grandchild, keys) = process(t, Some(child), first + 2, 1);
@@ -497,7 +507,7 @@ fn a_job_is_signalled_with_all_its_descendants_and_nobody_else() {
         assert_eq!(t.signal_job(3, signal), 0);
         // exec keeps the job.
         let (pid, key) = first[0];
-        assert!(t.begin_exec(pid, key));
+        assert!(begin_exec(&mut t, pid, key));
         assert_eq!(t.poll_exec(pid, key), Exec::Alone);
         woken(&mut t);
         assert_eq!(t.signal_job(1, signal), 8);
@@ -507,7 +517,7 @@ fn a_job_is_signalled_with_all_its_descendants_and_nobody_else() {
             // The call it was in goes on for a while, and may be `fork` or `spawn`.
             let refused = Err((InsertError::ParentEnding, (), ()));
             assert_eq!(t.insert_forked(pid, key, (), ()), refused);
-            assert_eq!(t.insert(Some(pid), (), ()), refused);
+            assert_eq!(insert(&mut t, Some(pid), (), ()), refused);
         }
         let mut flagged = woken(&mut t);
         flagged.sort_unstable();
@@ -551,10 +561,14 @@ fn a_process_that_is_ending_gets_no_child_whatever_ends_it() {
     for &key in &keys {
         t.leave(pid, key, 0);
     }
-    assert_eq!(t.insert(Some(pid), (), ()), refused);
+    assert_eq!(insert(&mut t, Some(pid), (), ()), refused);
     assert!(t.finish(pid));
-    assert_eq!(t.insert(Some(pid), (), ()), refused);
-    assert_eq!(t.insert(Some(pid + 1), (), ()), refused, "no such parent");
+    assert_eq!(insert(&mut t, Some(pid), (), ()), refused);
+    assert_eq!(
+        insert(&mut t, Some(pid + 1), (), ()),
+        refused,
+        "no such parent"
+    );
     assert_eq!(t.len(), before, "nothing was added");
 }
 
@@ -624,6 +638,7 @@ struct Process {
     /// Its parent has waited for it.
     removed: bool,
     job: Job,
+    user: u32,
     kernels: bool,
 }
 
@@ -726,6 +741,7 @@ impl World {
         let mut actions = [Action::Default; 3];
         let mut mask = Set::EMPTY;
         let mut job = 0;
+        let mut user = 0;
         let made = match forker {
             Some(tid) => {
                 let (pid, key) = (self.threads[tid].pid, self.threads[tid].key);
@@ -733,7 +749,7 @@ impl World {
                 actions = self.process(pid).actions;
                 self.t.insert_forked(pid, key, (), ())
             }
-            None if parent.is_some() => self.t.insert(parent, (), ()),
+            None if parent.is_some() => insert(&mut self.t, parent, (), ()),
             None => {
                 // Of no job, the first one of a job, or one more, as the shell starts them.
                 match self.random(4) {
@@ -745,11 +761,14 @@ impl World {
                         job = self.last_job;
                     }
                 }
-                self.t.insert_in_job(job, (), ())
+                user = [0, 0, 1000, 1001][self.random(4)];
+                let ids = Credentials::new(user, user, &[]).unwrap();
+                self.t.insert_from_kernel(job, ids, (), ())
             }
         };
         if let Some(parent) = parent {
             job = self.process(parent).job;
+            user = self.process(parent).user;
             if ending {
                 self.seen.refused_children += 1;
                 assert_eq!(made, Err((InsertError::ParentEnding, (), ())));
@@ -767,6 +786,7 @@ impl World {
             published: false,
             removed: false,
             job,
+            user,
             kernels: parent.is_none(),
         });
         self.new_thread(pid, key, mask);
@@ -822,13 +842,10 @@ impl World {
         p.ending.is_some() || p.exec.is_some_and(|k| k != t.key)
     }
 
-    fn is_family(&self, mut pid: Pid, ancestor: Pid) -> bool {
-        while pid != ancestor {
-            let p = self.processes.iter().find(|p| p.pid == pid).unwrap();
-            let Some(parent) = p.parent else { return false };
-            pid = parent;
-        }
-        true
+    /// The rule: the process itself, its own user, or user 0.
+    fn may_send(&self, from: Pid, pid: Pid) -> bool {
+        let user = |pid| self.processes.iter().find(|p| p.pid == pid).unwrap().user;
+        from == pid || user(from) == 0 || user(from) == user(pid)
     }
 
     fn send(&mut self, from: Pid, pid: Pid, signal: Option<Signal>) {
@@ -838,7 +855,7 @@ impl World {
             assert_eq!(result, Err(SendError::NoProcess));
             return;
         }
-        if !self.is_family(pid, from) {
+        if !self.may_send(from, pid) {
             self.seen.refused += 1;
             assert_eq!(result, Err(SendError::NotAllowed));
             return;
@@ -1329,7 +1346,7 @@ impl World {
             38 => self.threads[tid].at = At::Forks(false),
             _ if self.random(3) != 0 => {}
             _ => {
-                if self.t.begin_exec(pid, key) {
+                if begin_exec(&mut self.t, pid, key) {
                     self.process(pid).exec = Some(key);
                     self.look_exec(tid);
                 }

@@ -317,7 +317,8 @@ fn family() -> i64 {
     // A finished child is there until it is waited for. The pipe ends as the child does.
     let child = sys::fork();
     if child == 0 {
-        // Its parent is no descendant.
+        // Its parent belongs to another user once it has given up user 0.
+        expect!(106, become_user(1000), 0);
         for signal in [0, INTERRUPT, KILL] {
             expect!(110, sys::kill(me, signal), sys::EPERM);
         }
@@ -333,7 +334,8 @@ fn family() -> i64 {
     expect!(105, sys::kill(child as u64, 0), sys::ESRCH);
     sys::close(reader.into());
 
-    // A grandchild may be signalled until its parent has ended; then it is nobody's.
+    // A grandchild of another user may be signalled by user 0, also once its parent has ended and
+    // it is nobody's, and never by an ordinary user.
     for orphan in [false, true] {
         let (Ok((reader, writer)), Ok((hold, release))) = (sys::pipe(), sys::pipe()) else {
             return 111;
@@ -342,12 +344,13 @@ fn family() -> i64 {
         if child == 0 {
             let grandchild = sys::fork();
             if grandchild == 0 {
+                expect!(120, become_user(2000), 0);
+                number_to(writer, sys::getpid());
                 // Until all have closed the other end.
                 sys::close(release.into());
                 number_from(hold);
                 sys::exit(0);
             }
-            number_to(writer, grandchild as u64);
             if orphan {
                 sys::exit(0);
             }
@@ -356,14 +359,25 @@ fn family() -> i64 {
         let grandchild = number_from(reader);
         if orphan {
             expect!(112, end_of(child), 0);
+        }
+        let refused = in_child(|| {
+            expect!(121, become_user(1000), 0);
             expect!(113, sys::kill(grandchild, 0), sys::EPERM);
             expect!(114, sys::kill(grandchild, KILL), sys::EPERM);
-        } else {
-            expect!(115, sys::kill(grandchild, 0), 0);
-            expect!(116, sys::kill(grandchild, TERMINATE), 0);
+            61
+        });
+        expect!(122, refused, 61);
+        expect!(115, sys::kill(grandchild, 0), 0);
+        expect!(116, sys::kill(grandchild, TERMINATE), 0);
+        if !orphan {
             expect!(117, end_of(child), 0);
-            expect!(118, sys::kill(grandchild, 0), sys::ESRCH);
         }
+        // An orphan is removed as it ends.
+        let from = sys::clock_ticks();
+        while sys::kill(grandchild, 0) != sys::ESRCH && ms_since(from) < LIMIT_MS {
+            sys::sleep_ms(1);
+        }
+        expect!(118, sys::kill(grandchild, 0), sys::ESRCH);
         for fd in [reader, writer, hold, release] {
             expect!(119, sys::close(fd.into()), 0);
         }
@@ -1513,10 +1527,11 @@ fn children(rounds: u64) -> i64 {
     0
 }
 
-/// Two children of one parent are strangers to each other.
+/// A child that has given up user 0 cannot signal its sibling, which has not.
 fn siblings() -> i64 {
     let first = ends_after(60_000, 0);
     let second = in_child(|| {
+        expect!(62, become_user(1000), 0);
         for signal in [0, INTERRUPT, KILL, CHILD_EXIT] {
             expect!(61, sys::kill(first as u64, signal), sys::EPERM);
         }

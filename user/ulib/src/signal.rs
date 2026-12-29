@@ -88,9 +88,9 @@ pub fn set_mask(set: u64) -> u64 {
     sys::signal_mask(2, set) as u64
 }
 
-/// Sends `signal` to this process or a descendant: 0, or `ESRCH` (no such process) or `EPERM` (it is
-/// neither). One that a process sends itself has run its handler by the time this returns, if no
-/// other thread takes it.
+/// Sends `signal` to a process: 0, or `ESRCH` (no such process) or `EPERM` (it is another user's
+/// and not this one, and this one is not of user 0). One that a process sends itself has run its
+/// handler by the time this returns, if no other thread takes it.
 pub fn send(pid: u64, signal: u64) -> i64 {
     sys::kill(pid, signal)
 }

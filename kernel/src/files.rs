@@ -101,11 +101,13 @@ fn try_open(path: u64, len: u64, flags: u64) -> Result<i64, i64> {
     }
     let mut name = buffer(len as usize)?;
     kcore::user::copy_from_user(&mut name, path).map_err(|_| sys::EFAULT)?;
-    let file = crate::fs::open(&name).map_err(errno)?;
-    // If the table is full, the file closes here, outside its lock.
-    process::add_object(&Object::File(file))
-        .map(i64::from)
-        .map_err(errno)
+    process::with_ids(|_, seen| {
+        let file = crate::fs::open(&name).map_err(errno)?;
+        process::race_pause(true);
+        // If the table is full or the IDs have changed, the file closes here, outside its lock.
+        let fd = process::add_object_unchanged(&Object::File(file), seen)?;
+        Ok(i64::from(fd))
+    })
 }
 
 pub fn read(fd: u64, buf: u64, len: u64) -> i64 {

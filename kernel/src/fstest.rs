@@ -10,6 +10,7 @@ mod map;
 mod pipe;
 mod signal;
 mod thread;
+mod user;
 
 use alloc::format;
 use alloc::string::String;
@@ -42,7 +43,8 @@ fn run_user(name: &'static str, cpu: usize, mode: u64, aux: u64) -> Option<Statu
     spawn(name, cpu, mode, aux).and_then(|p| process::wait_reap(p, 30_000))
 }
 
-pub fn run() -> bool {
+/// `long` runs the rows that have a longer form in it (`fstest.long`).
+pub fn run(long: bool) -> bool {
     let mut r = Results::default();
     if !sched::is_running() {
         r.check("fs", false, format_args!("scheduler not running"));
@@ -91,6 +93,7 @@ pub fn run() -> bool {
     futex::rows(&mut r, other);
     pipe::rows(&mut r, other);
     signal::rows(&mut r, other);
+    user::rows(&mut r, other, long);
     unbind(&mut r, other); // last: the mount is dead afterwards
     kprintln!("fstest: {}/{} passed", r.passed, r.total);
     r.passed == r.total

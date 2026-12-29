@@ -10,7 +10,7 @@ Builds on [`filesystem.md`](filesystem.md), [`processes-from-disk.md`](processes
 Every process belongs to a user. The kernel uses that to decide which files it may open, which programs it may start,
 which processes it may signal, who may use the screen and the input devices, and how many processes one user may have.
 
-A process that has given up user 0 can never get it back, and neither can its descendants.
+A process that has given up user 0 can never get it back, and neither can any process it makes afterwards.
 
 ## Decisions
 
@@ -32,7 +32,7 @@ A process that has given up user 0 can never get it back, and neither can its de
 `crates/cred`, new, pure code without `unsafe`:
 
 - `Credentials`: user (u32), group (u32) and up to 16 further groups, stored inline, no heap. `u32::MAX` is no ID.
-- `may_access(&Credentials, owner, group, mode, kind, Access)`, with `Access` being read, or execute/search.
+- `may_access(&Credentials, owner, group, mode, Access)`, with `Access` being read, execute (a file) or search (a directory).
 - `may_signal(from, to)`.
 
 They belong to the process and lie in its entry in `crates/proctable`, with a counter of changes, under the lock of the
@@ -84,7 +84,8 @@ than 16 groups, an ID of `u32::MAX`, or anything but 0 in the fourth word. Place
 **Accepted when**
 
 - [ ] every path above is tested from an ordinary user, and none gives other IDs;
-- [ ] the random test of the process table never finds an ordinary process with a descendant of user 0;
+- [ ] in the random test of the process table an ordinary process never changes its IDs, and every process it makes has the same ones
+  (a child made before the change keeps user 0, see section 2);
 - [ ] bad arguments of `as` start nothing;
 - [ ] no escape byte of an ordinary program reaches the UART.
 
@@ -128,7 +129,8 @@ The change takes effect in step 4.
   change;
 - [ ] after `set_ids` has returned, the number of protected files that are open never grows;
 - [ ] no program from a file of user 0 alone ever runs as the ordinary user;
-- [ ] without the look at the counter, or without the longer hold in `fork`, a test fails.
+- [x] without the look at the counter, or without the longer hold in `fork`, a test fails. The gap in `fork` was never hit by chance in
+  5,000 rounds, so the tests can make the kernel wait in it (`process::RACE_PAUSE_US`).
 
 ## 3. What stays and what is handed on
 

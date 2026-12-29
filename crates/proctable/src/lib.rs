@@ -25,6 +25,11 @@
 //! still reached. A process that is ending gets no more children, so signal 9 to a job leaves none
 //! of it ([`Table::signal_job`]).
 //!
+//! Each process has IDs, a user and groups (docs/design/users-and-permissions.md). They lie in its
+//! entry, under the table's lock, and nowhere else. A child gets its parent's, and only user 0
+//! changes its own ([`Table::set_credentials`]). Whoever looks at them and acts later does so on
+//! the condition that they are still the same ([`Changes`]).
+//!
 //! An entry is running, or finished with a status, or dead: finished with nobody left who may
 //! ask for it. A dead entry is invisible to every lookup and only waits for [`Table::collect`],
 //! so that [`Table::finish`] needs no memory however many entries it ends.
@@ -38,6 +43,7 @@ pub mod members;
 
 use alloc::vec::Vec;
 
+use cred::{Credentials, may_signal};
 use members::Members;
 pub use members::{AddError, Exec, Futex, Key, Left, Next};
 use signal::{Action, Change, Set, Signal};
@@ -52,15 +58,53 @@ pub const MAX_ENTRIES: usize = 256;
 /// is refused while this many or fewer are free, so no program can keep the kernel from
 /// starting one.
 pub const KERNEL_ENTRIES: usize = 16;
+// The numbers below are choices, not measurements.
+/// The entries before those, for children of user 0 and of the kernel: so that user 0 can start
+/// what ends the processes of a user who has filled the table.
+pub const ROOT_ENTRIES: usize = 16;
+/// Entries of one ordinary user at most, so that one user leaves room for others.
+pub const USER_PROCESSES: usize = 64;
+/// Threads of all processes of one ordinary user at most, so that one user leaves half of the
+/// system's threads to others.
+pub const USER_THREADS: usize = 256;
 
-/// Why [`Table::insert`] refused.
+/// Why a new process was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InsertError {
-    /// As many entries as the parent may fill the table to exist ([`Table::is_full`]).
+    /// As many entries as the parent may fill the table to exist ([`Table::may_insert`]).
     Full,
+    /// The parent's user has as many processes or threads as it may have.
+    UserLimit,
+    /// The parent's IDs are not those the caller looked at.
+    Changed,
     NoMemory,
     /// The parent is ending, or has ended.
     ParentEnding,
+}
+
+/// Says whether the IDs a caller looked at are still those of the process: it counts the changes
+/// of one process's IDs. Only that of the same process means anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Changes(u64);
+
+/// Why [`Table::set_credentials`] refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetError {
+    /// The calling thread must leave its process.
+    Leaving,
+    /// The process is not of user 0.
+    NotAllowed,
+}
+
+/// What [`Table::begin_exec`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BeginExec {
+    /// The other threads are to leave; the caller asks [`Table::poll_exec`].
+    Begun,
+    /// The caller must leave its process.
+    Leaving,
+    /// The process's IDs are not those the caller looked at.
+    Changed,
 }
 
 /// What [`Table::wait`] found.
@@ -97,7 +141,7 @@ pub enum Watch<S> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SendError {
     NoProcess,
-    /// It is neither the sender nor a descendant of it.
+    /// It is another process, of another user, and the sender is not of user 0.
     NotAllowed,
 }
 
@@ -142,6 +186,8 @@ struct Entry<P, S, T, M, A> {
     /// The thread of the kernel that sleeps until it finishes.
     watcher: Option<T>,
     members: Members<S, T, M, A>,
+    credentials: Credentials,
+    changes: Changes,
     payload: P,
 }
 
@@ -180,15 +226,6 @@ impl<P, S: Copy + BySignal, T: Copy, M, A: Asked> Table<P, S, T, M, A> {
         self.entries.is_empty()
     }
 
-    /// Whether no child of `parent` (`None`: of the kernel) can be added.
-    pub fn is_full(&self, parent: Option<Pid>) -> bool {
-        let limit = match parent {
-            None => MAX_ENTRIES,
-            Some(_) => MAX_ENTRIES - KERNEL_ENTRIES,
-        };
-        self.entries.len() >= limit
-    }
-
     fn index(&self, pid: Pid) -> Option<usize> {
         let at = self.entries.binary_search_by_key(&pid, |e| e.pid).ok()?;
         (!matches!(self.entries[at].state, State::Dead)).then_some(at)
@@ -203,72 +240,177 @@ impl<P, S: Copy + BySignal, T: Copy, M, A: Asked> Table<P, S, T, M, A> {
         self.entries.get_mut(at)
     }
 
-    /// Adds a running process, a child of the process `parent`, whose job it shares, or of the kernel
-    /// (`None`), with one member, whose key is returned with the pid. What is refused comes back.
+    /// The IDs of `pid`, and what tells whether they are still the same.
+    pub fn credentials(&self, pid: Pid) -> Option<(Credentials, Changes)> {
+        self.entry(pid).map(|e| (e.credentials, e.changes))
+    }
+
+    /// Whether the IDs of `pid` are still those that `seen` was given with.
+    pub fn unchanged(&self, pid: Pid, seen: Changes) -> bool {
+        self.entry(pid).is_some_and(|e| e.changes == seen)
+    }
+
+    /// The thread `key` replaces all IDs of its process `pid`, in one step. Only a process of user 0
+    /// may. It is not refused because the new user has too many processes: programs that do not look
+    /// at the result would go on as user 0.
+    pub fn set_credentials(
+        &mut self,
+        pid: Pid,
+        key: Key,
+        new: Credentials,
+    ) -> Result<(), SetError> {
+        if self.must_leave(pid, key) {
+            return Err(SetError::Leaving);
+        }
+        let e = self.entry_mut(pid).ok_or(SetError::Leaving)?;
+        if !e.credentials.is_root() {
+            return Err(SetError::NotAllowed);
+        }
+        e.credentials = new;
+        e.changes.0 += 1;
+        Ok(())
+    }
+
+    /// The entries of `user` that are not dead, and the threads of them all.
+    fn used_by(&self, user: u32) -> (usize, usize) {
+        self.entries
+            .iter()
+            .filter(|e| e.credentials.user() == user && !matches!(e.state, State::Dead))
+            .fold((0, 0), |(processes, threads), e| {
+                (processes + 1, threads + e.members.len())
+            })
+    }
+
+    /// The limits on a new process: of a child of a process with the IDs `parent`, or of the kernel
+    /// (`None`), which no limit of a user refuses.
+    fn room(&self, parent: Option<Credentials>) -> Result<(), InsertError> {
+        let most = match parent {
+            None => MAX_ENTRIES,
+            Some(ids) if ids.is_root() => MAX_ENTRIES - KERNEL_ENTRIES,
+            Some(_) => MAX_ENTRIES - KERNEL_ENTRIES - ROOT_ENTRIES,
+        };
+        if self.entries.len() >= most {
+            return Err(InsertError::Full);
+        }
+        if let Some(ids) = parent.filter(|ids| !ids.is_root()) {
+            let (processes, threads) = self.used_by(ids.user());
+            if processes >= USER_PROCESSES || threads >= USER_THREADS {
+                return Err(InsertError::UserLimit);
+            }
+        }
+        Ok(())
+    }
+
+    /// The entry of a process that may have a child.
     ///
-    /// A parent that is ending gets no child: a signal 9 sent to its job has not reached the child,
-    /// and will not. Linux refuses for the same reason (`copy_process` in `kernel/fork.c`).
+    /// A parent that is ending gets none: a signal 9 sent to its job or user has not reached the
+    /// child, and will not. Linux refuses for the same reason (`copy_process` in `kernel/fork.c`).
+    fn parent(&self, pid: Pid) -> Result<&Entry<P, S, T, M, A>, InsertError> {
+        self.entry(pid)
+            .filter(|e| e.members.ending().is_none())
+            .ok_or(InsertError::ParentEnding)
+    }
+
+    /// Whether a child of `parent` (`None`: of the kernel) could be added now. The step that adds
+    /// it asks again.
+    pub fn may_insert(&self, parent: Option<Pid>) -> Result<(), InsertError> {
+        let ids = match parent {
+            Some(pid) => Some(self.parent(pid)?.credentials),
+            None => None,
+        };
+        self.room(ids)
+    }
+
+    /// Adds a running process, a child of the kernel with the IDs `credentials`, that belongs to
+    /// `job` (0: to none), with one member, whose key is returned with the pid. What is refused
+    /// comes back.
+    pub fn insert_from_kernel(
+        &mut self,
+        job: Job,
+        credentials: Credentials,
+        payload: P,
+        start: M,
+    ) -> Result<(Pid, Key), (InsertError, P, M)> {
+        if let Err(why) = self.room(None) {
+            return Err((why, payload, start));
+        }
+        self.add_entry(Parent::Kernel, job, credentials, payload, start)
+    }
+
+    /// [`Self::insert_from_kernel`] for a child of the process `parent`, whose job it shares and
+    /// whose IDs it gets as they are in this step. [`InsertError::Changed`] if they are not those
+    /// that `seen` was given with.
     pub fn insert(
         &mut self,
-        parent: Option<Pid>,
+        parent: Pid,
+        seen: Changes,
         payload: P,
         start: M,
     ) -> Result<(Pid, Key), (InsertError, P, M)> {
-        let job = match parent.map(|p| self.entry(p)) {
-            None => 0,
-            Some(Some(e)) if e.members.ending().is_none() => e.job,
-            Some(_) => return Err((InsertError::ParentEnding, payload, start)),
-        };
-        self.add_entry(parent, job, payload, start)
+        self.add_child(parent, Some(seen), payload, start)
     }
 
-    /// [`Self::insert`] for a child of the kernel that belongs to `job`.
-    pub fn insert_in_job(
+    fn add_child(
         &mut self,
-        job: Job,
+        parent: Pid,
+        seen: Option<Changes>,
         payload: P,
         start: M,
     ) -> Result<(Pid, Key), (InsertError, P, M)> {
-        self.add_entry(None, job, payload, start)
+        let found = self.parent(parent).and_then(|e| {
+            if seen.is_some_and(|seen| seen != e.changes) {
+                return Err(InsertError::Changed);
+            }
+            Ok((e.job, e.credentials))
+        });
+        let checked = found.and_then(|(job, ids)| self.room(Some(ids)).map(|()| (job, ids)));
+        match checked {
+            Ok((job, ids)) => self.add_entry(Parent::Process(parent), job, ids, payload, start),
+            Err(why) => Err((why, payload, start)),
+        }
     }
 
+    /// Adds what the limits have let through.
     fn add_entry(
         &mut self,
-        parent: Option<Pid>,
+        parent: Parent,
         job: Job,
+        credentials: Credentials,
         payload: P,
         start: M,
     ) -> Result<(Pid, Key), (InsertError, P, M)> {
-        if self.is_full(parent) {
-            return Err((InsertError::Full, payload, start));
-        }
-        // The first process takes the room for all there may be, about 80 KiB. Grown by doubling, the
-        // table was refused more room at 128 processes; probably no free run was that long.
+        // The first process takes the room for all there may be: about 80 KiB without the IDs, which
+        // with their counter add 84 bytes an entry before padding, 21 KiB in all. Grown by doubling,
+        // the table was refused more room at 128 processes; probably no free run was that long.
         let room = MAX_ENTRIES - self.entries.len();
         if self.entries.try_reserve_exact(room).is_err() {
             return Err((InsertError::NoMemory, payload, start));
         }
         let mut members = Members::new();
-        if let Err((_, start)) = members.add(self.last_key + 1, None, start, 0, 1) {
+        if let Err((_, start)) = members.add(self.last_key + 1, None, start, 0, 1, false) {
             return Err((InsertError::NoMemory, payload, start));
         }
         self.last_key += 1;
         self.last += 1;
         self.entries.push(Entry {
             pid: self.last,
-            parent: parent.map_or(Parent::Kernel, Parent::Process),
+            parent,
             job,
             state: State::Running,
             taken: false,
             watcher: None,
             members,
+            credentials,
+            changes: Changes(0),
             payload,
         });
         Ok((self.last, self.last_key))
     }
 
     /// [`Self::insert`] for a child that the thread `key` of `parent` forks: it has the actions of
-    /// the process and the mask of the thread, and no signal waits for it.
+    /// the process and the mask of the thread, and no signal waits for it. Its IDs are those of the
+    /// parent in this step, whatever they were before: the caller holds the process's lock, which
+    /// keeps them from changing.
     pub fn insert_forked(
         &mut self,
         parent: Pid,
@@ -277,7 +419,7 @@ impl<P, S: Copy + BySignal, T: Copy, M, A: Asked> Table<P, S, T, M, A> {
         start: M,
     ) -> Result<(Pid, Key), (InsertError, P, M)> {
         let signals = self.entry(parent).map(|e| e.members.handed_down(key));
-        let made = self.insert(Some(parent), payload, start)?;
+        let made = self.add_child(parent, None, payload, start)?;
         if let (Some(signals), Some(child)) = (signals, self.entry_mut(made.0)) {
             child.members.take_over(signals);
         }
@@ -487,10 +629,14 @@ impl<P, S: Copy + BySignal, T: Copy, M, A: Asked> Table<P, S, T, M, A> {
         limit: usize,
     ) -> Result<Key, (AddError, M)> {
         let key = self.last_key + 1;
+        let user_full = self.entry(pid).is_some_and(|e| {
+            !e.credentials.is_root() && self.used_by(e.credentials.user()).1 >= USER_THREADS
+        });
         let Some(e) = self.entry_mut(pid) else {
             return Err((AddError::Leaving, start));
         };
-        e.members.add(key, Some(by), start, tid_address, limit)?;
+        e.members
+            .add(key, Some(by), start, tid_address, limit, user_full)?;
         self.last_key = key;
         Ok(key)
     }
@@ -531,8 +677,12 @@ impl<P, S: Copy + BySignal, T: Copy, M, A: Asked> Table<P, S, T, M, A> {
     /// The process `from` sends `signal` to `pid`; `None` only asks whether it may. Threads to wake
     /// are flagged. A finished process takes it, and nothing comes of that.
     pub fn send(&mut self, from: Pid, pid: Pid, signal: Option<Signal>) -> Result<(), SendError> {
-        self.entry(pid).ok_or(SendError::NoProcess)?;
-        if !self.is_family(pid, from) {
+        let to = self.entry(pid).ok_or(SendError::NoProcess)?;
+        let allowed = from == pid
+            || self
+                .entry(from)
+                .is_some_and(|from| may_signal(&from.credentials, &to.credentials));
+        if !allowed {
             return Err(SendError::NotAllowed);
         }
         if let Some(signal) = signal {
@@ -560,6 +710,17 @@ impl<P, S: Copy + BySignal, T: Copy, M, A: Asked> Table<P, S, T, M, A> {
         reached.map(|e| e.members.send(signal)).count()
     }
 
+    /// [`Self::signal_job`] for the processes of `user`. After signal 9 none of them is left to run
+    /// its program: what each was about to add as a child is refused, as a process that is ending
+    /// gets none. Only the kernel, or user 0 changing its IDs, can make another one of that user.
+    pub fn signal_user(&mut self, user: u32, signal: Signal) -> usize {
+        let reached = self
+            .entries
+            .iter_mut()
+            .filter(|e| e.credentials.user() == user && matches!(e.state, State::Running));
+        reached.map(|e| e.members.send(signal)).count()
+    }
+
     /// Sends `signal` to `pid`, if it runs. Threads to wake are flagged.
     fn deliver(&mut self, pid: Pid, signal: Signal) {
         if let Some(e) = self.entry_mut(pid)
@@ -567,19 +728,6 @@ impl<P, S: Copy + BySignal, T: Copy, M, A: Asked> Table<P, S, T, M, A> {
         {
             e.members.send(signal);
         }
-    }
-
-    /// Whether `pid` is `ancestor` or descends from it. An orphan descends from nobody.
-    fn is_family(&self, pid: Pid, ancestor: Pid) -> bool {
-        let mut at = pid;
-        while at != ancestor {
-            // A parent has a lower pid than its child, so this ends.
-            let Some(Parent::Process(parent)) = self.entry(at).map(|e| e.parent) else {
-                return false;
-            };
-            at = parent;
-        }
-        true
     }
 
     /// Whether a call of the thread `key` that would sleep ends instead: the thread must leave, or
@@ -612,11 +760,24 @@ impl<P, S: Copy + BySignal, T: Copy, M, A: Asked> Table<P, S, T, M, A> {
         self.entry_mut(pid)?.members.set_action(signal, action)
     }
 
-    /// The thread `key` wants to be the only one of its process. `false` if it has to leave
-    /// itself. The others are flagged; the caller then asks [`Self::poll_exec`].
-    pub fn begin_exec(&mut self, pid: Pid, key: Key) -> bool {
-        self.entry_mut(pid)
-            .is_some_and(|e| e.members.begin_exec(key))
+    /// The thread `key` wants to be the only one of its process, if the IDs are still those that
+    /// `seen` was given with. Once begun they stay until the `exec` is over, as every other thread
+    /// must leave. The others are flagged; the caller then asks [`Self::poll_exec`].
+    pub fn begin_exec(&mut self, pid: Pid, key: Key, seen: Changes) -> BeginExec {
+        if self.must_leave(pid, key) {
+            return BeginExec::Leaving;
+        }
+        if !self.unchanged(pid, seen) {
+            return BeginExec::Changed;
+        }
+        let begun = self
+            .entry_mut(pid)
+            .is_some_and(|e| e.members.begin_exec(key));
+        if begun {
+            BeginExec::Begun
+        } else {
+            BeginExec::Leaving
+        }
     }
 
     /// How the `exec` of the thread `key` stands. With [`Exec::Alone`] it is over: the thread is
@@ -682,6 +843,8 @@ impl<P, S: Copy + BySignal, T: Copy, M, A: Asked> Table<P, S, T, M, A> {
 
 #[cfg(test)]
 mod asked_tests;
+#[cfg(test)]
+mod credentials_tests;
 #[cfg(test)]
 mod interleaving_tests;
 #[cfg(test)]

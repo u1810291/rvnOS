@@ -17,6 +17,8 @@ pub enum AddError {
     Leaving,
     /// It has as many threads as it may have.
     Limit,
+    /// Its user has as many threads as it may have ([`USER_THREADS`](crate::USER_THREADS)).
+    UserLimit,
     NoMemory,
 }
 
@@ -169,7 +171,8 @@ impl<S: Copy + BySignal, T: Copy, M, A: Asked> Members<S, T, M, A> {
         }
     }
 
-    /// The new member blocks the signals that the member `by` does.
+    /// The new member blocks the signals that the member `by` does. `user_full`: the process's
+    /// user may have no more threads.
     pub fn add(
         &mut self,
         key: Key,
@@ -177,12 +180,16 @@ impl<S: Copy + BySignal, T: Copy, M, A: Asked> Members<S, T, M, A> {
         start: M,
         tid_address: u64,
         limit: usize,
+        user_full: bool,
     ) -> Result<(), (AddError, M)> {
         if self.ending.is_some() || self.exec.is_some() {
             return Err((AddError::Leaving, start));
         }
         if self.list.len() >= limit {
             return Err((AddError::Limit, start));
+        }
+        if user_full {
+            return Err((AddError::UserLimit, start));
         }
         if self.list.try_reserve(1).is_err() {
             return Err((AddError::NoMemory, start));

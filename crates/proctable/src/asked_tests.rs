@@ -4,6 +4,7 @@
 //! with what the table holds, so after each change that is followed by another call.
 
 use super::*;
+use crate::tests::{begin_exec, insert};
 use core::cell::Cell;
 use std::rc::Rc;
 
@@ -79,7 +80,7 @@ const HANDLER: Action = Action::Handler {
 
 /// A process whose threads run and have found nothing to do, with their flags.
 fn process(t: &mut T, parent: Option<Pid>, threads: usize) -> (Pid, Vec<Key>, Vec<Flag>) {
-    let (pid, first) = t.insert(parent, (), ()).unwrap();
+    let (pid, first) = insert(t, parent, (), ()).unwrap();
     let mut keys = vec![first];
     keys.extend((1..threads).map(|_| t.add(pid, first, (), 0, 64).unwrap()));
     let flags = vec![Flag::default(); 0];
@@ -124,7 +125,7 @@ fn the_end_and_exec_tell_every_thread() {
     assert_eq!(set(&flags), [true; 2]);
 
     let (pid, keys, flags) = process(&mut t, None, 3);
-    assert!(t.begin_exec(pid, keys[1]));
+    assert!(begin_exec(&mut t, pid, keys[1]));
     assert!(flags[0].is_set() && flags[2].is_set());
 }
 
@@ -207,7 +208,7 @@ fn only_the_last_look_clears_and_waiting_does_not_set() {
     let mut t = T::new();
     let p = process(&mut t, None, 2);
     let (pid, keys, flags) = &p;
-    let (child, child_key) = t.insert(Some(*pid), (), ()).unwrap();
+    let (child, child_key) = insert(&mut t, Some(*pid), (), ()).unwrap();
 
     // The paths of a lock between threads and of `wait` cost no look at the table.
     assert!(t.futex_enter(*pid, keys[0], 8));
