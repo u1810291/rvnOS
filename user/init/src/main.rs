@@ -78,6 +78,11 @@ pub const BENCH_SIGNAL: u64 = 27;
 /// Benchmark: works for a given time beside processes that do the same on other CPUs, and ends with
 /// the number of its operations. `aux` is a `benchcore::scale::argument`.
 pub const BENCH_SCALE: u64 = 28;
+/// Benchmark: opens and closes a file at the end of a nested path on the root filesystem
+/// (scripts/make-bench-root.sh).
+pub const BENCH_OPEN: u64 = 29;
+/// Times [`BENCH_OPEN`] opens and closes it.
+const OPENS: u64 = 500;
 /// Colour of the marker pixel at (3, 2) that `FB_HOLD` draws, checked by the kernel self-test.
 pub const FB_MARKER: u32 = 0x0012_3456;
 
@@ -185,6 +190,7 @@ fn main() -> i64 {
         BENCH_YIELD_THREAD => bench_yield_thread(),
         BENCH_SIGNAL => bench_signal(aux == 1),
         BENCH_SCALE => bench_scale(aux),
+        BENCH_OPEN => bench_open(),
         BENCH_SLEEP => bench_sleep(aux),
         BENCH_NOOP => 0,
         BENCH_SURVIVOR => bench_survivor(),
@@ -400,6 +406,23 @@ fn bench_solo() -> i64 {
 fn bench_survivor() -> i64 {
     let (ns, check) = timed(|| benchcore::int_hash(benchcore::iters::ISOLATION_ROUNDS));
     report("isolation", ns, 1, check);
+    0
+}
+
+fn bench_open() -> i64 {
+    let (ns, failed) = timed(|| {
+        for _ in 0..OPENS {
+            let fd = sys::open("/a/b/c/d/leaf");
+            if fd < 0 || sys::close(fd as u64) != 0 {
+                return 1;
+            }
+        }
+        0
+    });
+    if failed != 0 {
+        return 1;
+    }
+    report("open_nested", ns, OPENS, 0);
     0
 }
 

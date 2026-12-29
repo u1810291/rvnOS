@@ -93,9 +93,10 @@ unverified and not implemented:
 
 ## Comparing two versions of this kernel
 
-`scripts/bench-versions.sh [--runs N] [--hvf] BASE NEW` answers "did this change make it slower?". It
+`scripts/bench-versions.sh [--runs N] [--hvf] [--smp N] BASE NEW` answers "did this change make it slower?". It
 builds both git revisions (committed code only) in a temporary worktree, boots them alternately on the
-same machine as above, and writes `target/bench-versions/report.md`.
+same machine as above, and writes `target/bench-versions/report.md`. `--smp N` sets the number of CPUs (default 1).
+`scripts/make-bench-root.sh` makes the root disk for the path scenarios, the same one for both versions.
 
 These scenarios run on this kernel only and are shown only here:
 
@@ -106,8 +107,10 @@ These scenarios run on this kernel only and are shown only here:
 | `display_full` | filling and showing the whole screen (1280x800 in QEMU): mostly pixels |
 | `yield_crowded` | `yield_switch` beside 200 sleeping threads: what a switch costs because other threads exist |
 | `signal_self` | a process signals itself: `kill`, an empty handler and its return, 20,000 times |
-| `signal_running` | from before `kill` to the handler of a child that computes on another CPU, 2,000 times; ends with one reading of the clock, a system call. Needs two CPUs, so `bench-versions.sh`, which boots one, says it is skipped |
+| `signal_running` | from before `kill` to the handler of a child that computes on another CPU, 2,000 times; ends with one reading of the clock, a system call. Needs two CPUs, so with one (the default of `bench-versions.sh`) `bench` says it is skipped |
 | `signal_asleep` | the same for a child that sleeps in `futex_wait` |
+| `open_nested` | a process opens and closes `/a/b/c/d/leaf` on the ext2 root disk, 500 times |
+| `spawn_path` | the kernel starts `/bin/exit0` from that disk and waits for it, 1,000 times |
 | `scale_compute_K` | the same work on K CPUs at once, K = 1, 2, 4 and all if there are more; here 100 hash rounds, no system call: the control |
 | `scale_getpid_K` | the same with the null system call |
 | `scale_yield_K` | the same with two processes on each CPU that yield to each other; one operation is one yield |
