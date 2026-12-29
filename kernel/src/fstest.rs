@@ -52,6 +52,14 @@ pub fn run() -> bool {
     let other = usize::from(cpus > 1);
     let third = if cpus > 2 { 2 } else { 0 };
 
+    if !fill_tables(cpus) {
+        r.check(
+            "fs",
+            false,
+            format_args!("cannot make {TABLE_THREADS} threads"),
+        );
+        return false;
+    }
     fork::spawn_heap(&mut r, other, third);
     fork::spawn_large(&mut r, other);
     let s = run_user("fs-read", other, FS_READ, 0);
@@ -86,6 +94,31 @@ pub fn run() -> bool {
     unbind(&mut r, other); // last: the mount is dead afterwards
     kprintln!("fstest: {}/{} passed", r.passed, r.total);
     r.passed == r.total
+}
+
+/// More threads than the programs of any row have on one CPU at a time.
+const TABLE_THREADS: usize = proctable::MAX_ENTRIES;
+
+/// The scheduler makes room for a thread when it starts and keeps the room, so that no wake-up needs
+/// memory. How many threads of a row live at the same time is a matter of timing, and a row that
+/// compares the heap before and after must not see that. So the lists get their size here.
+fn fill_tables(cpus: usize) -> bool {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static STOP: AtomicBool = AtomicBool::new(false);
+    fn wait(_: usize) {
+        while !STOP.load(Ordering::Acquire) {
+            sched::sleep_ms(10);
+        }
+    }
+    (0..cpus).all(|cpu| {
+        STOP.store(false, Ordering::Release);
+        let made = (0..TABLE_THREADS)
+            .filter_map(|_| sched::spawn(cpu, sched::PRIO_NORMAL, "filler", wait, 0))
+            .count();
+        STOP.store(true, Ordering::Release);
+        let none_left = || sched::threads().iter().all(|t| t.name != "filler".into());
+        wait_until(10_000, none_left) && stacks_released() && made == TABLE_THREADS
+    })
 }
 
 fn concurrent(r: &mut Results, first: usize, second: usize) {

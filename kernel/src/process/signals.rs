@@ -12,13 +12,19 @@ use kcore::user::{copy_from_user, copy_to_user};
 use proctable::{Next, SendError};
 use signal::{Action, Change, Frame, Set, Signal};
 
-use super::{PROCS, Status, leave, me, sys, wake_flagged, with_irqs};
+use super::{PROCS, Status, asked, leave, me, sys, wake_flagged, with_irqs};
 
 /// On every way back to EL0, with IRQs masked: a thread that must leave its process does so here,
 /// and one that takes a signal goes to its handler instead. Each round blocks one more signal, so
 /// there are at most three. Nothing comes after the last look: what asks something of the thread
 /// after it also sends an interrupt, taken as soon as EL0 is reached.
+///
+/// Almost always there is nothing, and [`asked`] says so without a lock that other CPUs use. Why
+/// that is enough is written there.
 pub(super) fn before_user_return(frame: &mut TrapFrame) {
+    if !asked() {
+        return;
+    }
     let Some(me) = me() else { return };
     loop {
         match PROCS.with(|p| p.next_signal(me.pid, me.key)) {

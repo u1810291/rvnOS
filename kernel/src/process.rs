@@ -46,7 +46,6 @@
 //! events), `display_info` and `fill_rect`.
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
@@ -56,6 +55,7 @@ use kcore::mm::{
     AddressSpace, MAP_BASE, MAP_END, STACK_PAGES, STACK_TOP, USER_BASE, USER_TOP, UserMapError,
 };
 use kcore::sync::IrqCell;
+use kcore::thread::Thread;
 use kcore::try_arc::TryArc;
 use mm::paging::Attributes;
 use proc::{ArgBlock, ArgError, Name};
@@ -261,8 +261,10 @@ const INPUT_EVENT_SIZE: usize = 16;
 pub static PAN_PROBE_ENABLED: AtomicBool = AtomicBool::new(false);
 /// The CPU `fork` puts the child on, for the tests (`usize::MAX`: the CPUs in turn).
 pub static FORK_CPU: AtomicUsize = AtomicUsize::new(usize::MAX);
-/// The same for `thread_create`.
+/// The same for `thread_create`; also [`SAME_CPU`].
 pub static THREAD_CPU: AtomicUsize = AtomicUsize::new(usize::MAX);
+/// In [`THREAD_CPU`]: a new thread goes to the CPU of the thread that creates it.
+pub const SAME_CPU: usize = usize::MAX - 1;
 /// Threads one process may have (`threads=N`).
 static THREAD_LIMIT: AtomicUsize = AtomicUsize::new(MAX_THREADS);
 static FIRST_USER: AtomicBool = AtomicBool::new(true);
@@ -310,19 +312,46 @@ struct Process {
     lock: TryArc<SleepLock<()>>,
 }
 
-type Procs = Table<Process, Status, Tid, Start>;
+/// A user thread's flag for the table: the one in its [`kcore::thread::Note`], which it reads in
+/// [`asked`]. The table drops this in the `leave` of the thread itself, while its CPU and the
+/// scheduler hold it too, so no thread is freed under the table's lock.
+struct Flag(Arc<Thread>);
+
+impl proctable::Asked for Flag {
+    fn raise(&self) {
+        self.0.note().flag.store(true, Ordering::Release);
+    }
+
+    /// Only the thread itself does this, so it sees its own store.
+    fn clear(&self) {
+        self.0.note().flag.store(false, Ordering::Relaxed);
+    }
+}
+
+type Procs = Table<Process, Status, Tid, Start, Flag>;
 
 /// Parents, statuses, threads and who must leave: every change is one call under this lock. What a
 /// call removes is dropped after it, and whom it flags is woken after it ([`wake_flagged`]). No
 /// other lock but the heap's is taken under it.
 static PROCS: IrqCell<Procs> = IrqCell::new(Table::new());
-static BY_TID: IrqCell<BTreeMap<Tid, Me>> = IrqCell::new(BTreeMap::new());
 
 /// A user thread's place in the table.
 #[derive(Debug, Clone, Copy)]
 struct Me {
     pid: Pid,
     key: Key,
+}
+
+impl Me {
+    /// Makes this the place of the calling thread, `None` that it has none any more. Kept with the
+    /// thread as the pid, 0 for none, and the key: only the thread itself writes and reads them.
+    fn set(me: Option<Self>) {
+        kcore::thread::with_current(|t| {
+            let [pid, key] = &t.note().words;
+            key.store(me.map_or(0, |me| me.key), Ordering::Relaxed);
+            pid.store(me.map_or(0, |me| me.pid), Ordering::Relaxed);
+        });
+    }
 }
 
 /// Installs the syscall, user-fault and return-to-user handlers. Call before secondary CPUs
@@ -795,11 +824,13 @@ fn user_thread(key: usize) {
     let Some(tid) = sched::current() else {
         return;
     };
-    let Some((pid, start)) = PROCS.with(|p| p.begin(key, tid)) else {
+    let Some(flag) = kcore::thread::current().map(Flag) else {
         return;
     };
-    let me = Me { pid, key };
-    BY_TID.with(|m| m.insert(tid, me));
+    let Some((pid, start)) = PROCS.with(|p| p.begin(key, tid, flag)) else {
+        return;
+    };
+    Me::set(Some(Me { pid, key }));
     if FIRST_USER.swap(false, Ordering::Relaxed) {
         crate::timeline::mark("first-user");
         kprintln!(
@@ -825,8 +856,32 @@ fn user_thread(key: usize) {
 
 /// The calling user thread; `None` for a kernel thread, and for one on its way out.
 fn me() -> Option<Me> {
-    let tid = sched::current()?;
-    BY_TID.with(|m| m.get(&tid).copied())
+    kcore::thread::with_current(|t| {
+        let [pid, key] = &t.note().words;
+        let (pid, key) = (pid.load(Ordering::Relaxed), key.load(Ordering::Relaxed));
+        (pid != 0).then_some(Me { pid, key })
+    })?
+}
+
+/// Whether the table may have something for the calling thread: it must leave, or has a signal to
+/// handle. If not, the table need not be asked, which takes the lock of all processes.
+///
+/// The answer can be old: a change made on another CPU just now is not seen yet. That is as if the
+/// thread had looked at the table just before the change, which was always possible, and it is
+/// made to look again for the same reason. Whoever changes the table sets the flag under its lock
+/// and afterwards calls [`sched::rouse`] for the threads that have to act ([`wake_flagged`], here
+/// or on a CPU that took the lock later). `rouse` looks at the thread under the scheduler's lock:
+/// * It runs on another CPU. That CPU gets an interrupt, sent after a barrier that makes the flag
+///   visible first (`gic_cpu::send_sgi1`). The check before EL0 is made with interrupts masked, so
+///   one that missed the flag is followed by the interrupt at EL0 at the latest, and by a new check.
+/// * It runs on this CPU. Then it is the caller, or an interrupt handler interrupted it: its check is
+///   still to come.
+/// * It does not run. It can only start to by the scheduler's lock, taken after this look, and so
+///   sees the flag.
+/// * It asks here and then parks. That takes the scheduler's lock too: either the wake-up came
+///   before and `park` returns at once, or it finds the thread asleep. Either way it asks again.
+fn asked() -> bool {
+    kcore::thread::with_current(|t| t.note().flag.load(Ordering::Acquire)).unwrap_or(true)
 }
 
 fn current_pid() -> Option<Pid> {
@@ -848,14 +903,14 @@ pub(crate) fn park() {
 
 /// Whether the calling thread must leave its process.
 pub(crate) fn leaving() -> bool {
-    me().is_some_and(must_leave)
+    asked() && me().is_some_and(must_leave)
 }
 
 /// Whether the call that asks ends with `EINTR` instead of sleeping: the thread must leave its
 /// process, or has a signal to handle, which it takes for itself in this step. Ask only when there
 /// is nothing the call can do at once.
 pub(crate) fn interrupted() -> bool {
-    me().is_some_and(|me| PROCS.with(|p| p.interrupted(me.pid, me.key)))
+    asked() && me().is_some_and(|me| PROCS.with(|p| p.interrupted(me.pid, me.key)))
 }
 
 /// Wakes the threads that a change of the table has flagged. Call after each such change, with
@@ -958,9 +1013,7 @@ fn leave(cause: Option<Status>) -> ! {
         if let Ok(aspace) = kcore::thread::leave_address_space() {
             drop(aspace);
         }
-        if let Some(tid) = sched::current() {
-            BY_TID.with(|m| m.remove(&tid));
-        }
+        Me::set(None);
         let left = PROCS.with(|p| p.leave(me.pid, me.key, Status::Exited(0)));
         if let Left::Last(status) = left {
             finish(me.pid, status);
@@ -1280,6 +1333,7 @@ fn make_thread(
     }
     let cpu = match THREAD_CPU.load(Ordering::Relaxed) {
         usize::MAX => next_cpu(),
+        SAME_CPU => kcore::cpu::id(),
         cpu => cpu,
     };
     if sched::spawn_claimed(tid, cpu, name, user_thread, key as usize, aspace).is_none() {

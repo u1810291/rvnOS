@@ -1,6 +1,7 @@
 use super::*;
+use asked_tests::Flag;
 
-type T = Table<u32, i32, usize, ()>;
+type T = Table<u32, i32, usize, (), Flag>;
 
 impl BySignal for i32 {
     fn by_signal(signal: Signal) -> Self {
@@ -15,7 +16,7 @@ fn drain(t: &mut T) -> Vec<u32> {
 /// A process whose one thread runs, with the pid for its id.
 fn add(t: &mut T, parent: Option<Pid>) -> Pid {
     let (pid, key) = t.insert(parent, 0, ()).unwrap();
-    assert_eq!(t.begin(key, pid as usize), Some((pid, ())));
+    assert_eq!(t.begin(key, pid as usize, Flag::default()), Some((pid, ())));
     pid
 }
 

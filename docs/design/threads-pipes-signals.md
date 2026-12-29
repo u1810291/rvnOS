@@ -155,8 +155,11 @@ What differs or was found:
 - **`SleepLock` is fair now**: threads get it in the order they came. Before, a thread that read a file in a loop
   could keep another from the disk for as long as it went on. With one CPU that was seen: an `open` did not finish in 8 s.
   Its queue can be refused memory; then the thread looks again every millisecond.
-- **`exec` beside busy threads is slow on few CPUs.** Loading sleeps for each disk read and then waits for its
-  turn, 20 ms for each thread that is ready on the CPU.
+- **`exec` beside busy threads** was slow on few CPUs: loading sleeps for each disk read and then waited for its turn,
+  20 ms for each thread that was ready on the CPU. Now a thread that was woken goes before the busy ones of its priority,
+  for at most about half of the ticks (`crates/sched`). Row `exec-busy`, numbers in
+  [`benchmarks.md`](../testing/benchmarks.md). What is left: ticks are counted, not time, so a thread that always sleeps
+  just before a tick is not charged.
 - **`write`** goes out in pieces of 256 bytes, so lines of two threads can mix.
 - **Deliberate mistakes** and the rows that failed: `exec` does not wait for the others: `thread-exec-*`,
   `thread-kill`, `thread-churn`, `thread-framebuffer`. The first thread to leave publishes the status:
@@ -335,6 +338,21 @@ interrupt that is taken as soon as EL0 is reached.
 - A new thread enters EL0 through the same check. Today `user_thread` only asks whether it must leave; a signal
   sent in that moment would wait for the next interrupt.
 - TPIDR_EL0 is neither saved nor changed.
+
+**Without a lock when there is nothing to do** (since the work on F8 of the audit, 2026-12-29). Each thread has a flag that
+says whether to ask the table at all. It lies with the thread's place in the table in `kcore::thread::Note`, on a cache line
+of its own, so a system call that needs nothing else takes no lock that CPUs share.
+
+- The table (`proctable::Asked`) keeps one rule, true whenever none of its methods runs: if the flag of a thread that has
+  begun is clear, the thread need not leave and has no signal to handle. The flag starts set. Every change that can make a
+  thread leave or give it a signal sets it, under the table's lock and for all threads of the process, as one look too many
+  is harmless. Only the look that finds nothing clears it. Futex calls and `wait` do not set it.
+- The thread reads the flag without the lock, so it can miss a change made on another CPU just then. That is the same as
+  having looked just before the change. The change is followed by `sched::rouse`, which brings the thread to look again:
+  1. If it runs on another CPU, that CPU gets an interrupt, after a barrier (`dsb ishst`) that makes the flag visible first.
+  2. If it does not run, it needs the scheduler's lock to start, after `rouse` has held it, and then sees the flag.
+  3. If it is about to sleep, `park` takes the scheduler's lock too: the wake-up is there already, or finds it asleep.
+- Calls that sleep use the same flag before they ask the table.
 
 ### `signal_return`
 

@@ -2,11 +2,12 @@
 //! docs/design/threads-pipes-signals.md, P3.5.
 
 use super::*;
+use asked_tests::{Checked, Flag};
 use signal::{Action, Change, Set, Signal};
 
 use Signal::{ChildExit, Interrupt, Kill, Terminate};
 
-type T = Table<(), u32, usize, ()>;
+type T = Checked<(), u32, usize, ()>;
 
 /// The status of a process that a signal ended is this and the number.
 const BY_SIGNAL: u32 = 1_000_000;
@@ -34,7 +35,7 @@ fn process(t: &mut T, parent: Option<Pid>, first: usize, n: usize) -> (Pid, Vec<
         keys.push(t.add(pid, key, (), 0, 64).unwrap());
     }
     for (i, &key) in keys.iter().enumerate() {
-        assert_eq!(t.begin(key, first + i), Some((pid, ())));
+        assert_eq!(t.begin(key, first + i, Flag::default()), Some((pid, ())));
     }
     (pid, keys)
 }
@@ -244,7 +245,7 @@ fn what_a_new_process_and_a_new_thread_take_over() {
     t.send(pid, pid, Some(Interrupt)).unwrap();
 
     let (forked, key) = t.insert_forked(pid, keys[1], (), ()).unwrap();
-    t.begin(key, 7);
+    t.begin(key, 7, Flag::default());
     assert_eq!(
         t.change_mask(forked, key, Change::Unblock(Set::ALL)),
         only(Interrupt)
@@ -261,7 +262,7 @@ fn what_a_new_process_and_a_new_thread_take_over() {
     );
 
     let (spawned, key) = t.insert(Some(pid), (), ()).unwrap();
-    t.begin(key, 8);
+    t.begin(key, 8, Flag::default());
     assert_eq!(
         t.change_mask(spawned, key, Change::Block(Set::EMPTY)),
         Set::EMPTY
@@ -460,12 +461,15 @@ fn a_chosen_futex_waiter_is_not_interrupted() {
 /// A process of `job` with one thread, and a child, a grandchild and an orphan of its own.
 fn family(t: &mut T, job: Job, first: usize) -> [(Pid, Key); 4] {
     let (pid, key) = t.insert_in_job(job, (), ()).unwrap();
-    assert_eq!(t.begin(key, first), Some((pid, ())));
+    assert_eq!(t.begin(key, first, Flag::default()), Some((pid, ())));
     let (child, child_keys) = process(t, Some(pid), first + 1, 1);
     let (grandchild, keys) = process(t, Some(child), first + 2, 1);
     let (leaves, leaves_keys) = process(t, Some(pid), first + 3, 1);
     let (orphan, orphan_key) = t.insert_forked(leaves, leaves_keys[0], (), ()).unwrap();
-    assert_eq!(t.begin(orphan_key, first + 4), Some((orphan, ())));
+    assert_eq!(
+        t.begin(orphan_key, first + 4, Flag::default()),
+        Some((orphan, ()))
+    );
     assert_eq!(t.leave(leaves, leaves_keys[0], 0), Left::Last(0));
     assert!(t.finish(leaves));
     woken(t);
@@ -525,7 +529,7 @@ fn a_job_that_handles_or_ignores_a_signal_goes_on() {
     assert_eq!(ending(&t, default), Some(u32::by_signal(Interrupt)));
     // The handler has not run yet: a child made now comes after the signal and does not get it.
     let (child, child_key) = t.insert_forked(handles, key, (), ()).unwrap();
-    t.begin(child_key, 50);
+    t.begin(child_key, 50, Flag::default());
     assert_eq!(t.next_signal(child, child_key), Next::Nothing);
     assert_eq!(t.next_signal(handles, key), handler(Interrupt, Set::EMPTY));
     assert_eq!(t.next_signal(ignores, other_key), Next::Nothing);
@@ -1170,7 +1174,7 @@ impl World {
         };
         match at {
             At::New => {
-                assert_eq!(self.t.begin(key, tid), Some((pid, ())));
+                assert_eq!(self.t.begin(key, tid, Flag::default()), Some((pid, ())));
                 self.threads[tid].at = At::Kernel;
             }
             // Others get their turn between a claim and the way to EL0: that is what matters here.
@@ -1413,6 +1417,8 @@ fn run(seed: u64) -> Seen {
             w.check();
         }
     }
+    w.t.check();
+    assert!(w.t.clear.get() > 1000, "the flags are hardly ever clear");
     w.seen.still_claimed = w.threads.iter().filter(|t| t.claimed.is_some()).count();
     w.seen
 }

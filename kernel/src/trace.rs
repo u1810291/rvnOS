@@ -54,6 +54,8 @@ impl Event {
     }
 }
 
+/// On cache lines of its own: its CPU writes to it at every system call.
+#[repr(align(128))]
 struct Ring {
     /// Number of events ever recorded on this CPU.
     head: AtomicU64,

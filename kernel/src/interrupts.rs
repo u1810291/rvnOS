@@ -13,7 +13,7 @@ use fdt::Node;
 use gic_v3::{CpuInterface, Distributor, Redistributor, Trigger};
 use kcore::exception::TrapFrame;
 use kcore::smp::MAX_CPUS;
-use kcore::sync::{BootCell, IrqCell, SpinLock};
+use kcore::sync::{BootCell, CacheAligned, IrqCell, SpinLock};
 use mmio::{MmioRegion, MmioView};
 
 use crate::devices::Probe;
@@ -97,7 +97,8 @@ static HANDLERS: IrqCell<HandlerTable> = IrqCell::new([const { None }; MAX_INTID
 /// cleared after the CPU's reference is gone, so once [`release`] has emptied the slot and no
 /// CPU shows the INTID, no reference is left in interrupt context.
 const IDLE: u32 = u32::MAX;
-static RUNNING: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(IDLE) }; MAX_CPUS];
+static RUNNING: [CacheAligned<AtomicU32>; MAX_CPUS] =
+    [const { CacheAligned(AtomicU32::new(IDLE)) }; MAX_CPUS];
 static UNHANDLED: IrqCell<u64> = IrqCell::new(0);
 
 fn gic_error(e: gic_v3::Error) -> ProbeError {

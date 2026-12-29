@@ -97,7 +97,7 @@ unverified and not implemented:
 builds both git revisions (committed code only) in a temporary worktree, boots them alternately on the
 same machine as above, and writes `target/bench-versions/report.md`.
 
-Seven scenarios run on this kernel only and are shown only here, because Linux would do different work:
+These scenarios run on this kernel only and are shown only here:
 
 | Scenario | What it measures |
 |---|---|
@@ -108,6 +108,16 @@ Seven scenarios run on this kernel only and are shown only here, because Linux w
 | `signal_self` | a process signals itself: `kill`, an empty handler and its return, 20,000 times |
 | `signal_running` | from before `kill` to the handler of a child that computes on another CPU, 2,000 times; ends with one reading of the clock, a system call. Needs two CPUs, so `bench-versions.sh`, which boots one, says it is skipped |
 | `signal_asleep` | the same for a child that sleeps in `futex_wait` |
+| `scale_compute_K` | the same work on K CPUs at once, K = 1, 2, 4 and all if there are more; here 100 hash rounds, no system call: the control |
+| `scale_getpid_K` | the same with the null system call |
+| `scale_yield_K` | the same with two processes on each CPU that yield to each other; one operation is one yield |
+| `scale_futex_K` | the same with two threads on each CPU that take turns through a futex; one operation is one turn: a wake and a sleep |
+
+The `scale` scenarios run last. Each CPU has a process (or pair) of its own, and they share nothing. All start at the same
+counter value and count what they finish in 300 ms. `iters` is the sum over all CPUs, so the value in the table is the time per
+operation of all CPUs together: with K CPUs that do not disturb each other it is 1/K of that with one. There is no clock without a
+system call, so each process reads it once in 1,000 operations; operations after the last reading in time are not counted (at most
+1,000 per process). A further line gives the count of each CPU. With one CPU only K = 1 runs, and `bench` says so.
 
 The last column: "clear" means that no samples overlap, "likely" that the middle halves do not, "within
 noise" that they do. With many rows, a "likely" can appear by chance. Before believing a small change,
@@ -253,6 +263,100 @@ The new scenarios, 6 boots, HVF, with four CPUs but for the first (four CPUs: 96
 
 Most of the last two is probably the interrupt from one virtual CPU to another, which goes through the host; that was not measured
 apart. They say nothing about a phone.
+
+### Woken threads go first, 2026-12-29
+
+A thread that was woken runs before the busy ones of its priority, for at most about half of the ticks. Before is `6bb67aa` with
+the new test rows. HVF. The first four lines: median and range of 5 boots each in turn, of images that ran only these
+rows of `fstest`, the stream three times in each boot. The others: median and middle half of 6 boots each, one CPU
+(`scripts/bench-versions.sh --runs 6 --hvf 6bb67aa a2939cf`).
+
+| What | Before | After |
+|---|---:|---:|
+| start `/bin/chain` from disk and 5 execs of it beside 8 busy threads, one CPU | 23,519 ms (all five) | 169 ms (169-170) |
+| the same, four CPUs, all on one of them | 19,360 ms (all five) | 172 ms (all five) |
+| 100 MB through a pipe, one CPU | 639 ms (636-647) | 638 ms (634-644) |
+| 100 MB through a pipe, four CPUs | 513 ms (511-640) | 512 ms (511-642) |
+| null system call | 91.4 ns (91.4-91.5) | 91.6 ns (91.5-91.6) |
+| yield between two processes | 467.9 ns (454.4-479.6) | 475.2 ns (462.5-488.2) |
+| yield between two threads of a process | 414.0 ns (400.7-426.7) | 422.4 ns (408.8-434.0) |
+| yield beside 200 sleeping threads | 533.1 ns (520.1-544.9) | 551.8 ns (538.7-563.1) |
+| start a trivial process and wait for it | 109.4 us (107.7-110.2) | 110.7 us (109.7-111.3) |
+
+Equal times come from waiting for whole ticks. A yield takes 2 to 4% more, the start of a process about 1%. Nothing was measured on a phone.
+
+### The same work on several CPUs, 2026-12-29
+
+Finding F8 of the audit: what do the global locks cost when several CPUs make system calls? HVF, 5 boots each with 4 and with 8
+CPUs. Million operations per second of all CPUs together, median and range. The lines for 1, 2 and 4 CPUs are from the boots with
+4 CPUs; those with 8 gave the same within 4%. "Factor" is the rate over that of one CPU.
+
+| Scenario | 1 CPU | 2 CPUs | 4 CPUs | 8 CPUs | Factor with 4 | Factor with 8 |
+|---|---:|---:|---:|---:|---:|---:|
+| `scale_compute` | 2.82 (2.82-2.82) | 5.63 (5.63-5.64) | 11.27 (10.67-11.29) | 19.83 (19.80-20.27) | 4.00 | 7.03 |
+| `scale_getpid` | 11.05 (10.99-11.06) | 3.79 (3.68-4.22) | 2.44 (2.39-2.44) | 1.14 (1.00-1.21) | 0.22 | 0.10 |
+| `scale_yield` | 4.03 (4.02-4.03) | 3.36 (3.30-3.40) | 2.25 (2.24-2.29) | 0.64 (0.59-0.64) | 0.56 | 0.16 |
+| `scale_futex` | 2.20 (2.19-2.20) | 0.90 (0.87-0.90) | 0.56 (0.56-0.57) | 0.17 (0.12-0.18) | 0.25 | 0.08 |
+
+The control grows with the CPUs, so the host is not the cause up to 4. With 8, every CPU of the host is in use, also by other
+programs, and a virtual CPU can lose its core while it holds a lock.
+
+More CPUs do less work together than one. Little of that is waiting for a lock that is held: with 4 CPUs, counted in the path that
+waits, 2 to 5% of the CPU time for `getpid`, 23 to 25% for the yield, about 15% for the futex. Most of the rest is not seen by that
+count. Where the locks lie in memory matters: with every `IrqCell` on a cache line of its own (128 bytes) and nothing else changed,
+`getpid` on 4 CPUs reached 4.37 million (3 boots). So a change that only moves data can change these numbers by a factor of two;
+compare versions with that in mind. Nothing was measured on a phone.
+
+#### After: no shared lock in a null system call
+
+Changed (`threads-pipes-signals.md`, "Without a lock when there is nothing to do"): a thread keeps its place in the process
+table and a flag that says whether to ask that table; every `IrqCell` and frequently written per-CPU value has cache lines
+of its own; waking a futex waiter takes the scheduler's lock once less. Base 3243610 and the change were booted in turn on
+the same day, HVF, 5 boots each with 4 CPUs (lines for 1, 2 and 4) and 3 with 8 CPUs (lines for 8). Million operations per
+second of all CPUs together, median and range; "factor" is the rate over that of one CPU in the same boots.
+
+| Scenario | CPUs | Before | After | Factor before | Factor after |
+|---|---:|---:|---:|---:|---:|
+| `scale_compute` | 1 | 4.54 (4.49-4.56) | 4.57 (4.53-4.58) | | |
+| | 2 | 8.89 (8.89-8.91) | 8.91 (8.89-8.93) | 1.96 | 1.95 |
+| | 4 | 17.10 (16.89-17.14) | 17.13 (16.97-17.24) | 3.76 | 3.75 |
+| | 8 | 25.95 (25.63-26.09) | 25.79 (25.62-25.83) | 5.65 | 5.66 |
+| `scale_getpid` | 1 | 17.75 (17.75-17.78) | 21.91 (21.81-21.93) | | |
+| | 2 | 6.10 (5.95-6.36) | 43.37 (42.97-43.56) | 0.34 | 1.98 |
+| | 4 | 3.64 (3.59-3.64) | 83.53 (83.20-83.82) | 0.21 | 3.81 |
+| | 8 | 1.44 (1.42-1.46) | 121.31 (119.80-122.18) | 0.08 | 5.54 |
+| `scale_yield` | 1 | 6.47 (6.41-6.49) | 6.77 (6.75-6.77) | | |
+| | 2 | 5.35 (5.25-5.40) | 10.71 (10.61-10.84) | 0.83 | 1.58 |
+| | 4 | 3.39 (3.34-3.41) | 7.10 (6.99-7.17) | 0.52 | 1.05 |
+| | 8 | 0.99 (0.95-1.06) | 2.19 (1.82-2.21) | 0.16 | 0.33 |
+| `scale_futex` | 1 | 3.53 (3.53-3.54) | 4.01 (3.98-4.02) | | |
+| | 2 | 1.41 (1.40-1.43) | 3.36 (3.34-3.42) | 0.40 | 0.84 |
+| | 4 | 0.84 (0.81-0.86) | 2.23 (2.21-2.23) | 0.24 | 0.56 |
+| | 8 | 0.28 (0.04-0.32) | 1.28 (0.50-1.42) | 0.08 | 0.33 |
+
+The null system call now grows with the CPUs as the control does. Yield and futex still take the scheduler's lock and, for
+the futex, that of the process table. Share of the CPU time spent waiting for them after the change, counted in the path
+that waits (3 boots, a temporary build): yield, scheduler 40% with 4 CPUs and 75% with 8; futex, process table 5% and 22%,
+scheduler 1% and 11%. In `getpid` no wait was counted.
+
+The rates of the base are higher than in the table above, also in the control: 1.5 to 1.6 times with 1 to 4 CPUs, 1.3 to 1.6
+times with 8. That table came with this very commit. The cause was not looked for; the clock of the host's cores is one
+possibility. So compare only within one table.
+
+With one CPU (`--smp 1`, 20 boots each in turn, median and middle half, `tools/bench-compare.py`):
+
+| Scenario | Before | After | Verdict |
+|---|---:|---:|---|
+| null system call | 56.9 ns (56.5-57.5) | 46.6 ns (46.1-46.9) | -18%, clear |
+| clock read by system call | 65.3 ns (64.2-65.4) | 56.1 ns (55.3-56.3) | -14%, clear |
+| turn of two threads through a futex | 282.0 ns (281.2-282.5) | 248.4 ns (247.3-248.8) | -12%, clear |
+| signal to oneself, empty handler and return | 591.1 ns (587.2-593.7) | 579.2 ns (576.7-583.3) | -2%, likely |
+| yield between two processes | 320.4 ns (305.8-330.5) | 305.7 ns (291.5-314.0) | within noise |
+| yield between two threads | 262.6 ns (250.2-266.8) | 249.8 ns (237.2-253.5) | within noise |
+| start a trivial process and wait for it | 69.6 us (68.1-71.7) | 69.7 us (66.7-71.4) | within noise |
+
+It costs memory: a `Thread` with its reference counts takes 640 bytes instead of 208, the image in memory 20 KiB more. There
+is no scenario for pipes. Nothing was measured on a phone.
 
 ## Sleep sweep (TMR-001)
 

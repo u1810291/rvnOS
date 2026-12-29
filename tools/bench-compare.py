@@ -47,6 +47,9 @@ SCENARIOS = [
     ("boot", "boot to first user program", 1_000_000, "ms", False),
 ]
 # Run by this kernel only: shown when two of its versions are compared, not against Linux.
+# The scale_* values are the time per operation of all CPUs together; a boot has only the counts it
+# has CPUs for.
+SCALE_CPUS = (1, 2, 4, 8)
 OURS_ONLY = [
     ("yield_crowded", "yield between two processes beside 200 sleeping threads", 1, "ns/yield", True),
     ("signal_self", "signal to oneself, empty handler and return", 1, "ns/signal", True),
@@ -55,6 +58,10 @@ OURS_ONLY = [
     ("blk_rebind", "remove the virtio-blk driver and bind it again", 1000, "us/cycle", True),
     ("display_small", "fill and show 8x8 pixels", 1000, "us/fill", True),
     ("display_full", "fill and show the whole screen", 1000, "us/fill", True),
+    *[(f"scale_compute_{k}", f"100 hash rounds, no system call, {k} CPUs at once", 1, "ns", True) for k in SCALE_CPUS],
+    *[(f"scale_getpid_{k}", f"null system call, {k} CPUs at once", 1, "ns", True) for k in SCALE_CPUS],
+    *[(f"scale_yield_{k}", f"yield between two processes, {k} CPUs at once", 1, "ns", True) for k in SCALE_CPUS],
+    *[(f"scale_futex_{k}", f"turn of two threads through a futex, {k} CPUs at once", 1, "ns", True) for k in SCALE_CPUS],
 ]
 # Scenarios whose output must be identical on both systems (compute results, the data read or
 # written, the number of faults seen): otherwise the two did different work.

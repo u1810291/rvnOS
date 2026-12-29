@@ -3,27 +3,28 @@
 What is done, what is left and how to continue. **Start here when picking the work up again**, and update this file
 whenever a step ends. Details are in the linked documents.
 
-**Last updated:** 2026-12-29, 13:10.
+**Last updated:** 2026-12-29, 16:10.
 
 ## Where we are right now
 
-**P3 is finished** and goes into `main` with one pull request. The independent review found four mistakes in the kernel; all are
-fixed ([below](#3-finish-p3)). Next: slow `exec` and the lock measurements.
+**P3 is finished and in `main`** (#41, #42).
+
+**Working on:** the pull request of `perf/exec-wakeup` (slow `exec` and shared locks) is open. Next: the design of P4, users and
+permissions, for approval before any code.
 
 | Work | Branch | State |
 |---|---|---|
 | Pipes (P3.4) | `feat/p3-pipes` | In `main` (#41) |
-| Known limits, parallel tests | `chore/known-limits` | Done; part of the pull request of `feat/p3-signals` |
-| Signals, steps 1 to 4 | `feat/p3-signals` | Done and reviewed; pull request into `main` |
-| Full test suite, 5 repeats | `feat/p3-signals` | Done, see [below](#3-finish-p3) |
-| Independent memory review, and fixes for what it found | `feat/p3-signals` | Done |
+| Signals, known limits, parallel tests, memory review and its fixes | `feat/p3-signals` | In `main` (#42) |
+| Slow `exec` beside busy threads: **23.5 s before, 0.17 s now** | `perf/exec-wakeup` | Done, pull request open |
+| System calls without shared locks (F8): four CPUs do **3.8 times** the work of one, before 0.2 | `perf/exec-wakeup` | Done, pull request open |
 
 **Next, in this order**
 
 | # | What | Rough time | Needs the owner |
 |---|---|---|---|
 | 1 | **Finish P3:** signals step 4 and its review | Done | No |
-| 2 | **Finish P3:** full suite with 5 repeats, independent review, pull request | Done | To merge the pull request |
+| 2 | **Finish P3:** full suite with 5 repeats, independent review, pull request | Done | No |
 | 3 | Slow `exec` beside busy threads; measure how long CPUs wait for each other's locks (F8 of the audit) | 1.5 to 3 hours | To approve the push |
 | 4 | P4, users and permissions: design only | under 30 minutes | To approve the design |
 | 5 | P5, networking: comparison and design only | 30 to 60 minutes | To approve the design |
@@ -31,7 +32,7 @@ fixed ([below](#3-finish-p3)). Next: slow `exec` and the lock measurements.
 
 The times are estimates of 2026-12-29, about 10:00. The code of P4 and P5 is not in them.
 
-**Waiting for the owner:** to merge the pull request of `feat/p3-signals`.
+**Waiting for the owner:** nothing at the moment.
 
 **How steps are tested from item 3 on:** each step gets the host tests and one fast run with four CPUs. One CPU, emulation
 and the full suite run once, at the end of a feature. Deliberate mistakes are only for timing and security code.
@@ -48,7 +49,7 @@ Branch `chore/known-limits`, on top of `feat/p3-pipes`, which is in `main` (#41)
 | 4 | `ulib::mem::Mapping` without `unsafe` | Done |
 | 5 | `scripts/test-qemu.sh` runs two QEMU tests at once | Done: 12 minutes instead of 22 |
 | 6 | Review, tests, commit | Done |
-| 7 | Push and pull request | With the signals |
+| 7 | Push and pull request | Done, in `main` (#42) |
 
 - **Tests:** the ones that measure time still run alone, after the others. `JOBS=1` runs one at a time, `ONLY='...'` only some.
   If macOS runs short of memory, the script goes back to one at a time by itself.
@@ -276,14 +277,14 @@ SMMU and on HVF with four CPUs; `ls` and `cat` in the shell. The full `scripts/t
 | D1, D2 | Drivers that can be removed and bound again, device classes | Done, in `main` |
 | P1 | Reading files from an ext2 disk | Done, in `main` (#31) |
 | P2 | Programs from disk: `spawn`, `wait`, `exec`, `fork` | Done, in `main` (#32) |
-| **P3** | **Threads, futexes, pipes, signals** | **Done**, pull request open |
+| P3 | Threads, futexes, pipes, signals | Done, in `main` (#33, #41, #42) |
 | P4 | Users and permissions | Not designed |
 | P5 | Networking | Not designed |
 | D3, P6 | Pixel 6 Pro drivers | Blocked: needs the phone |
 
 ## P3 step by step
 
-P3.0 to P3.4 are in `main` (#33, #41). P3.5 is only on the Mac.
+All steps are in `main` (#33, #41, #42).
 Design: [`threads-pipes-signals.md`](../design/threads-pipes-signals.md).
 
 | Step | What | State | Commit |
@@ -293,7 +294,7 @@ Design: [`threads-pipes-signals.md`](../design/threads-pipes-signals.md).
 | P3.2 | Up to 64 threads per program; boot option `threads=N` | Done | `c175467` |
 | P3.3 | Futexes; lock, condition variable and `join` for programs | Done | `19e268d` |
 | P3.4 | Pipes | Done | `9d22cb7` |
-| P3.5 | Signals | Done | `2515782`, `2e12a9b`, `c3127f9`, and the commit with step 4 |
+| P3.5 | Signals | Done | `2515782`, `2e12a9b`, `c3127f9`, `3fd6cf9` |
 
 Also on the branch: `1c70494` fixes an idle CPU that could sleep through a call from another CPU.
 
@@ -406,8 +407,15 @@ step 4 were caught. The two that only the host tests caught before are now caugh
 
 After P3, before P4:
 
-- [ ] `exec` beside busy threads: let a thread that has just been woken run first
-- [ ] Measure how long CPUs wait for each other's locks (F8 of the audit). Change something only if the numbers justify it
+- [x] `exec` beside busy threads: a thread that has just been woken runs first (`a2939cf`). A program from disk and 5 `exec`s of
+      it beside 8 busy threads on one CPU: 23.5 s before, 0.17 s now. Woken threads get at most about half of the time while
+      busy ones wait, so nobody starves. A switch between threads takes 2 to 4% longer. The disk and program tests with one CPU
+      take 79 s instead of 171 s. Checks: 458 host tests, self-test, 114 disk and program tests with one CPU and with four.
+- [x] Measure how long CPUs wait for each other's locks (F8 of the audit). Limit for a change: four CPUs do less than 3 times
+      the work of one. Measured 0.2 for simple system calls. Now each thread carries its own answers to "who am I" and "is a
+      signal waiting", so such a call takes no shared lock: 3.8 times, and 18% faster on one CPU.
+      Full suite: 75 of 80 checks passed at first. Three failures were wrong assumptions of tests about the order in which
+      threads run, now corrected; two were a stall of the Mac. All affected checks then passed twice.
 
 ### 4. P4, users and permissions (medium)
 
@@ -446,7 +454,10 @@ D3.1, reading the device tree and bindings, needs no phone.
 ## Known limits and debts
 
 - Files are read-only. There is no disk cache.
-- Threads stay on the CPU they start on. `exec` beside busy threads can take seconds with one CPU.
+- Threads stay on the CPU they start on.
+- All CPUs share one scheduler lock. Programs that do nothing but switch gain nothing from more CPUs: four do 1.05 times
+  the work of one, with futexes 0.56 times. That matters from about a million switches a second on. One lock per CPU comes
+  together with moving threads between CPUs, as the audit recommends: both change the same code.
 - The context switch is about 15% slower than before reliability task F1 on real cores, and 33% under emulation.
 
 ## How to continue

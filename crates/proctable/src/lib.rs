@@ -15,6 +15,11 @@
 //! or that lets a member take it. A call that sleeps ends for a signal only in a member that has
 //! claimed it ([`Table::interrupted`]), so no other member can take it meanwhile.
 //!
+//! Most threads on their way to EL0 have nothing to do there. So each has a flag that it reads
+//! without the lock ([`Asked`]): whenever no method runs and the flag of a thread that has begun is
+//! clear, [`Table::next_signal`] would give it nothing, [`Table::must_leave`] and
+//! [`Table::interrupted`] would be false.
+//!
 //! Processes can be signalled as a [`Job`]: those the kernel started for one purpose and all their
 //! descendants. An entry holds the number of its job, so that a process whose parent has ended is
 //! still reached. A process that is ending gets no more children, so signal 9 to a job leaves none
@@ -101,6 +106,16 @@ pub trait BySignal {
     fn by_signal(signal: Signal) -> Self;
 }
 
+/// The flag of a thread that says whether to ask the table on the way to EL0 and before a sleep.
+///
+/// Set under the table's lock with every change that may make the thread leave or give it a signal
+/// to handle, and cleared only when [`Table::next_signal`] finds nothing for it.
+pub trait Asked {
+    /// Whoever then reads the flag as set, with no lock, takes the lock and finds the change.
+    fn raise(&self);
+    fn clear(&self);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Parent {
     Kernel,
@@ -116,7 +131,7 @@ enum State<S> {
     Dead,
 }
 
-struct Entry<P, S, T, M> {
+struct Entry<P, S, T, M, A> {
     pid: Pid,
     parent: Parent,
     /// Kept when the parent ends.
@@ -126,28 +141,28 @@ struct Entry<P, S, T, M> {
     taken: bool,
     /// The thread of the kernel that sleeps until it finishes.
     watcher: Option<T>,
-    members: Members<S, T, M>,
+    members: Members<S, T, M, A>,
     payload: P,
 }
 
 /// `P` is what the kernel keeps for a process, `S` how one ended, `T` a thread to wake, `M` what a
-/// thread starts with.
-pub struct Table<P, S, T, M> {
+/// thread starts with, `A` its flag.
+pub struct Table<P, S, T, M, A> {
     /// Sorted by pid: pids only grow, and a new entry goes to the end.
-    entries: Vec<Entry<P, S, T, M>>,
+    entries: Vec<Entry<P, S, T, M, A>>,
     /// The last pid given out. Never reused.
     last: Pid,
     /// The last key given to a member of any process. Never reused.
     last_key: Key,
 }
 
-impl<P, S: Copy + BySignal, T: Copy, M> Default for Table<P, S, T, M> {
+impl<P, S: Copy + BySignal, T: Copy, M, A: Asked> Default for Table<P, S, T, M, A> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<P, S: Copy + BySignal, T: Copy, M> Table<P, S, T, M> {
+impl<P, S: Copy + BySignal, T: Copy, M, A: Asked> Table<P, S, T, M, A> {
     pub const fn new() -> Self {
         Self {
             entries: Vec::new(),
@@ -179,11 +194,11 @@ impl<P, S: Copy + BySignal, T: Copy, M> Table<P, S, T, M> {
         (!matches!(self.entries[at].state, State::Dead)).then_some(at)
     }
 
-    fn entry(&self, pid: Pid) -> Option<&Entry<P, S, T, M>> {
+    fn entry(&self, pid: Pid) -> Option<&Entry<P, S, T, M, A>> {
         self.entries.get(self.index(pid)?)
     }
 
-    fn entry_mut(&mut self, pid: Pid) -> Option<&mut Entry<P, S, T, M>> {
+    fn entry_mut(&mut self, pid: Pid) -> Option<&mut Entry<P, S, T, M, A>> {
         let at = self.index(pid)?;
         self.entries.get_mut(at)
     }
@@ -396,7 +411,7 @@ impl<P, S: Copy + BySignal, T: Copy, M> Table<P, S, T, M> {
     }
 
     /// The child of `parent` that [`Self::wait`] gave to the caller.
-    fn taken_child(&mut self, parent: Pid, child: Pid) -> Option<&mut Entry<P, S, T, M>> {
+    fn taken_child(&mut self, parent: Pid, child: Pid) -> Option<&mut Entry<P, S, T, M, A>> {
         self.entry_mut(child)
             .filter(|e| e.parent == Parent::Process(parent) && e.taken)
     }
@@ -486,13 +501,12 @@ impl<P, S: Copy + BySignal, T: Copy, M> Table<P, S, T, M> {
         self.entry_mut(pid)?.members.cancel(key)
     }
 
-    /// The first thing a new thread does: `thread` is the member `key` from now on. Returns its
-    /// process and what it starts with. It then asks [`Self::next_signal`]: until now it could
-    /// not be woken.
-    pub fn begin(&mut self, key: Key, thread: T) -> Option<(Pid, M)> {
-        self.entries
-            .iter_mut()
-            .find_map(|e| Some((e.pid, e.members.begin(key, thread)?)))
+    /// The first thing a new thread does: `thread` is the member `key` from now on, and `asked` its
+    /// flag until it leaves. Returns its process and what it starts with. It then asks
+    /// [`Self::next_signal`]: until now it could not be woken.
+    pub fn begin(&mut self, key: Key, thread: T, asked: A) -> Option<(Pid, M)> {
+        let e = self.entries.iter_mut().find(|e| e.members.has(key))?;
+        Some((e.pid, e.members.begin(key, thread, asked)?))
     }
 
     /// The threads of a running process.
@@ -666,6 +680,8 @@ impl<P, S: Copy + BySignal, T: Copy, M> Table<P, S, T, M> {
     }
 }
 
+#[cfg(test)]
+mod asked_tests;
 #[cfg(test)]
 mod interleaving_tests;
 #[cfg(test)]

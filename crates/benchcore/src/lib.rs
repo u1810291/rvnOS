@@ -145,6 +145,48 @@ impl Rng {
     }
 }
 
+/// The scenarios that do the same work on several CPUs at once, with nothing shared between them:
+/// what the CPUs still cost each other is the kernel's doing, or the host's.
+pub mod scale {
+    /// What the processes of a scenario do; the number the kernel gives them.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Work {
+        /// No system call: what the host gives, to which the others are compared.
+        Compute = 0,
+        /// The null system call.
+        Getpid = 1,
+        /// Two processes yield to each other.
+        Yield = 2,
+        /// Two threads take turns through a futex: each turn wakes the other and sleeps.
+        Futex = 3,
+    }
+
+    /// Every process works from the same start until this much later.
+    pub const WINDOW_MS: u64 = 300;
+    /// From the start of the first process to the start of the work: time to create them all.
+    pub const LEAD_MS: u64 = 50;
+    /// Operations between two readings of the clock, which is a system call too.
+    pub const BATCH: u64 = 1000;
+    /// Rounds of [`super::int_hash`] in one operation of [`Work::Compute`].
+    pub const ROUNDS: u64 = 100;
+
+    /// `work` and the counter value it starts at, in one program argument.
+    pub const fn argument(work: Work, start: u64) -> u64 {
+        start << 2 | work as u64
+    }
+
+    /// The parts of an [`argument`].
+    pub const fn parts(argument: u64) -> (Work, u64) {
+        let work = match argument & 3 {
+            0 => Work::Compute,
+            1 => Work::Getpid,
+            2 => Work::Yield,
+            _ => Work::Futex,
+        };
+        (work, argument >> 2)
+    }
+}
+
 /// Upper bound of the sieve (primes below it: 3245 for 30000).
 pub const SIEVE_LIMIT: usize = 30_000;
 /// Matrix side.
@@ -346,6 +388,16 @@ mod tests {
     fn sweep_is_sorted_and_includes_zero() {
         assert_eq!(SLEEP_SWEEP_MS[0], 0);
         assert!(SLEEP_SWEEP_MS.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn scale_argument_keeps_both_parts() {
+        use scale::Work;
+        for work in [Work::Compute, Work::Getpid, Work::Yield, Work::Futex] {
+            for start in [0, 1, u64::MAX >> 2] {
+                assert_eq!(scale::parts(scale::argument(work, start)), (work, start));
+            }
+        }
     }
 
     #[test]

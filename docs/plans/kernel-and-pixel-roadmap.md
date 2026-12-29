@@ -233,7 +233,8 @@ passes; numbers are recorded, never estimated.
 - **Delivered:**
   - **`sched` crate (safe, host-tested policy):**
     - per-CPU run queues for 4 priorities: round robin within a level, preemption on
-      slice expiry (2 ticks = 20 ms) or on a higher-priority arrival;
+      slice expiry (2 ticks = 20 ms) or on a higher-priority arrival; since 2026-12-29 a thread that
+      was woken goes before the busy ones of its level, for at most about half of the ticks;
     - idle threads;
     - sleep until a tick;
     - block/wake without lost wake-ups: a wake that precedes the block is remembered;

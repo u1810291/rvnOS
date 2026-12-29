@@ -95,7 +95,7 @@ Boot argument `fstest` with `root=0` on a copy of an image made by `scripts/make
 `fs-concurrent`, `fs-close-on-exit`, `spawn-path`, `spawn-errors`, `spawn-from-user`,
 `spawn-leak`, `wait-status`, `wait-sleep`, `wait-errors`, `wait-kill`, `orphans`, `spawn-storm`,
 `wait-race`, `tpidr`, `icache` (cannot fail under TCG), `exec-basic`, `exec-state`, `exec-files`,
-`exec-errors`, `exec-chain`, `exec-kill`, `exec-threads-of-others`, `exec-framebuffer` (`SKIP`
+`exec-errors`, `exec-chain`, `exec-busy`, `exec-kill`, `exec-threads-of-others`, `exec-framebuffer` (`SKIP`
 without a display), `fork-basic`, `fork-isolation`, `fork-kernel-writes`, `fork-files`,
 `fork-exec-wait`, `fork-churn`, `fork-framebuffer` (`SKIP` without a display), `fork-oom`,
 `fork-storm`, `fork-tlb`, `fork-cross-page`, `kill-at-start`, `fs-unbind`. `spawn-storm` and
@@ -163,8 +163,10 @@ the program runs and while it sleeps in a call) and `signal-frame` (2000 childre
 frame or stack pointer) (`kernel/src/fstest/signal.rs`, `user/progs/src/bin/signaler.rs`). Each of the first two runs with the
 child on another CPU and on the same one. All run with `threads=1` too. The frame and the flags a program may set have host
 tests in `crates/signal`. Who takes a signal has host tests in `crates/proctable`, among them random interleavings
-(`signal_tests.rs`) that compare the table with a plain model. The system call sweep of the self-test calls the first three
-with bad arguments. In these rows a process has one thread; which of several takes a signal is for step 4.
+(`signal_tests.rs`) that compare the table with a plain model. Before every call these and those of `interleaving_tests.rs`
+also check the flag that lets a thread go to EL0 without the table's lock (`asked_tests.rs`). The system call sweep of the
+self-test calls the first three with bad arguments. In these rows a process has one thread; which of several takes a signal
+is for step 4.
 
 Step 2 adds three rows, each with the children on another CPU and on the same one, and with `threads=1`:
 
@@ -284,6 +286,19 @@ The self-test row `sleep-lock-memory` (`kernel/src/selftest/lock.rs`) refuses a 
 wakes it, and so do the others. Two deliberate mistakes, one at a time (2026-12-29, four CPUs, HVF, one run each), both
 fail the row: the refused thread sleeps without a limit, or gives up.
 
+The self-test rows `sched-wake-first` (a sleeper beside 6 busy threads of its priority: how late it wakes) and
+`sched-wake-fair` (3 busy threads beside two that wake each other for ever: their part of the ticks), and the `fstest` row
+`exec-busy` (a program from disk and 5 execs of it beside 8 busy threads of the kernel on the same CPU) look at the rule that a
+woken thread goes first. They run with one CPU too. The policy has host tests in `crates/sched`; the random model test compares
+each switch with a plain second version and checks the credit, the queue of each thread and that none waits longer than a
+computed number of ticks. Deliberate mistakes, one at a time (2026-12-29; boots with four CPUs, HVF, one run each):
+
+| Mistake | Host tests that fail | Self-test rows that fail |
+|---|---|---|
+| Woken threads never lose credit | 3, with the model test | `sched-wake-fair` (6% for the busy ones) |
+| A displaced thread goes to the back of its queue | 4, with the model test | not run |
+| A woken thread goes to the back of the normal queue, as before | 11, with the model test | `sched-wake-first` (113 ms late), `sched-wake-fair` (100% for the busy ones) |
+
 `scripts/test-qemu.sh` adds
 `files and programs from disk` on three transports, with one CPU, with `threads=1` and, on Apple
 Silicon, under HVF; `init` from
@@ -299,7 +314,7 @@ Silicon, under HVF; `init` from
 | Subsystem | Existing test/benchmark | Establishes | Does not establish | Remaining risk | Proposed | Prerequisite |
 |---|---|---|---|---|---|---|
 | Syscalls | `user-hello`, `user-efault`, `user-pan`; perf: null syscall | Valid calls work; one bad kernel pointer is refused with EFAULT | Unknown numbers, argument extremes, register preservation, address arithmetic, state after refusal | Wrapping address arithmetic or a missed check becomes a kernel fault; ABI drift | SYS-001 | none |
-| Scheduler | `sched-switch`, `sched-preempt` (fairness over 1 s), `sched-priority`, `sched-wakeup`, `sched-reap`, 12 host tests incl. `fairness_simulation`; perf: yield | Basic switching, preemption, fairness for 4 spinners, no lost wake-up in a two-thread hand-off | State kept across **asynchronous** preemption; random operation sequences; many tasks; exits during sleep | Rare interleavings, queue corruption | SCH-001, SCH-002, SCH-003 | none |
+| Scheduler | `sched-switch`, `sched-preempt` (fairness over 1 s), `sched-priority`, `sched-wakeup`, `sched-wake-first`, `sched-wake-fair`, `sched-reap`, host tests incl. `fairness_simulation`; perf: yield | Basic switching, preemption, fairness for 4 spinners, no lost wake-up in a two-thread hand-off | State kept across **asynchronous** preemption; random operation sequences; many tasks; exits during sleep | Rare interleavings, queue corruption | SCH-001, SCH-002, SCH-003 | none |
 | Timers/sleep | `timer-irq` (tick count and span), `sched-sleep` (50-80 ms); perf: sleep 10 ms | Tick fires about every 10 ms; `sleep_ms(50)` is in range | Sub-tick and zero sleeps, ordering of deadlines, jitter, drift, latency | Contract mismatch (section 2), O(n) scan | TMR-001, TMR-002 | none |
 | Memory: frames/heap | mm host tests (22: bitmap, heap, paging), `frame-test`, `smp-heap`, `user-cleanup` (frames back to baseline for one process) | Allocator logic on typical and a few edge cases | Randomised sequences, exhaustion and recovery, many processes, ASID reuse and wrap | Leak or stale-translation bug under churn | MEM-001, MEM-003 | none |
 | Memory: stacks | none (user fault tests use unmapped loads) | User stack is mapped zeroed with a guard region above | Overflow below the stack; kernel stack overflow (no guard pages found) | Silent corruption of a neighbour | MEM-002 | kernel part needs guard pages |
