@@ -257,8 +257,9 @@ apart. They say nothing about a phone.
 ### Woken threads go first, 2026-12-29
 
 A thread that was woken runs before the busy ones of its priority, for at most about half of the ticks. Before is `6bb67aa` with
-the new test rows. HVF, 5 boots each in turn; median and range. The first four lines are from images that ran only these
-rows of `fstest`, the stream three times in each boot; the others from `bench` with one CPU.
+the new test rows. HVF. The first four lines: median and range of 5 boots each in turn, of images that ran only these
+rows of `fstest`, the stream three times in each boot. The others: median and middle half of 6 boots each, one CPU
+(`scripts/bench-versions.sh --runs 6 --hvf 6bb67aa a2939cf`).
 
 | What | Before | After |
 |---|---:|---:|
@@ -266,15 +267,13 @@ rows of `fstest`, the stream three times in each boot; the others from `bench` w
 | the same, four CPUs, all on one of them | 19,360 ms (all five) | 172 ms (all five) |
 | 100 MB through a pipe, one CPU | 639 ms (636-647) | 638 ms (634-644) |
 | 100 MB through a pipe, four CPUs | 513 ms (511-640) | 512 ms (511-642) |
-| null system call | 91.5 ns (91.5-91.8) | 92.0 ns (91.7-92.1) |
-| yield between two processes | 467.7 ns (453.0-484.8) | 476.4 ns (461.6-492.4) |
-| yield between two threads of a process | 415.8 ns (401.5-430.3) | 424.7 ns (408.7-442.6) |
-| yield beside 200 sleeping threads | 531.7 ns (517.8-548.6) | 546.3 ns (530.7-561.5) |
-| start a trivial process and wait for it | 108.1 us (105.0-116.1) | 116.8 us (106.0-117.4) |
+| null system call | 91.4 ns (91.4-91.5) | 91.6 ns (91.5-91.6) |
+| yield between two processes | 467.9 ns (454.4-479.6) | 475.2 ns (462.5-488.2) |
+| yield between two threads of a process | 414.0 ns (400.7-426.7) | 422.4 ns (408.8-434.0) |
+| yield beside 200 sleeping threads | 533.1 ns (520.1-544.9) | 551.8 ns (538.7-563.1) |
+| start a trivial process and wait for it | 109.4 us (107.7-110.2) | 110.7 us (109.7-111.3) |
 
-Equal times come from waiting for whole ticks. A yield takes 2 to 3% more: each of the two processes prints its own time, and
-neither range overlaps the one before. The start of a process takes 8% more in the median, but the ranges overlap; the
-cause was not looked for. Nothing was measured on a phone.
+Equal times come from waiting for whole ticks. A yield takes 2 to 4% more, the start of a process about 1%. Nothing was measured on a phone.
 
 ## Sleep sweep (TMR-001)
 
