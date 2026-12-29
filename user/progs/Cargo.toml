@@ -96,6 +96,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "signaler"
+path = "src/bin/signaler.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "cat"
 path = "src/bin/cat.rs"
 test = false
@@ -109,3 +115,4 @@ bench = false
 
 [dependencies]
 ulib = { path = "../ulib" }
+signal = { path = "../../crates/signal" }

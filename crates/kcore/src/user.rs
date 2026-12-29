@@ -6,11 +6,10 @@
 //! exception handler resumes at the copy's fix-up and the caller gets an error instead of a
 //! kernel panic.
 
-use crate::exception::{EC_DABT_CURRENT, Esr, SPSR_EL0T, TrapFrame};
+use crate::exception::{EC_DABT_CURRENT, Esr, TrapFrame};
 use crate::mm::{Resolved, USER_BASE, USER_TOP};
 
 unsafe extern "C" {
-    fn kcore_enter_user(entry: u64, sp: u64, arg0: u64, arg1: u64, spsr: u64) -> !;
     fn kcore_copy_from_user(dst: *mut u8, src: u64, len: usize) -> usize;
     fn kcore_copy_to_user(dst: u64, src: *const u8, len: usize) -> usize;
     fn kcore_resume_user(frame: *const TrapFrame, spsr: u64) -> !;
@@ -20,21 +19,15 @@ unsafe extern "C" {
     fn kcore_user_copy_fixup();
 }
 
-/// Drops to EL0 at `entry` with stack `sp` and `arg0`/`arg1` in x0/x1, on the calling
-/// thread's address space. Never returns: the thread comes back only through exceptions.
-/// Safe: EL0 code can reach only what the current address space maps for EL0.
-pub fn enter_user(entry: u64, sp: u64, arg0: u64, arg1: u64) -> ! {
-    // SAFETY: drops privilege; nothing of the kernel's state is exposed (registers cleared).
-    unsafe { kcore_enter_user(entry, sp, arg0, arg1, SPSR_EL0T) }
-}
-
 /// SPSR_EL1.M[4:0] and DAIF (bits 9:6): all zero is EL0t, AArch64, no interrupt masked (Arm
 /// ARM, SPSR_EL1). Bit 5 is reserved.
 const SPSR_MODE_AND_MASKS: u64 = 0x3df;
 
-/// Enters EL0 with every register of `frame`: x0..x30, SP_EL0, ELR and SPSR (a forked process
-/// going on where its parent made the call). Whatever the frame says, the program runs at EL0
-/// with interrupts unmasked. Never returns, like [`enter_user`].
+/// Enters EL0 with every register of `frame`: x0..x30, SP_EL0, ELR and SPSR, on the calling
+/// thread's address space: a thread that starts, or a forked process going on where its parent made
+/// the call. Whatever the frame says, the program runs at EL0 with interrupts unmasked. Never
+/// returns: the thread comes back only through exceptions.
+/// Safe: EL0 code can reach only what the current address space maps for EL0.
 pub fn resume_user(frame: &TrapFrame) -> ! {
     // SAFETY: `frame` is a whole `TrapFrame`, read with IRQs masked before the return; SPSR
     // selects EL0, so the program gets no privilege, and no register keeps a kernel value.

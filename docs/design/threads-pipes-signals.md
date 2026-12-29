@@ -258,7 +258,9 @@ dropping the last reference closes that end and wakes the other side. Ends are d
 
 ## P3.5: signals
 
-Status: detailed design **approved on 2026-12-29** with the recommendations below; no code yet.
+Status: detailed design **approved on 2026-12-29** with the recommendations below. Step 1 of 4 is implemented (`crates/signal`,
+`crates/proctable`, `kernel/src/process/signals.rs`, `ulib::signal`): a sleeping thread chosen for a signal still sleeps on,
+and its handler runs when its call ends; a child that ends sends nothing yet.
 
 A signal asks a process to do something: stop (Ctrl-C), or look at a child that has ended. A program can react with a function
 of its own, a handler. Without one the default happens.
@@ -306,6 +308,7 @@ The numbers are Linux's (`include/uapi/asm-generic/signal.h`, v6.12). A process 
 - **Rule for sleepers:** a call gives `EINTR` only to a thread that will run the handler. In the step that decides this, the
   thread takes the signal for itself. Without this, another thread could take it in between, and the call would fail
   for no visible reason. If the thread leaves instead, the signal goes back to the process.
+- A new thread that could not be made after all counts as one that leaves: a signal may have chosen it.
 - All of this is pure code in `crates/proctable`, under the lock that already decides who must leave, with the random
   interleavings its host tests have.
 
@@ -314,9 +317,10 @@ The numbers are Linux's (`include/uapi/asm-generic/signal.h`, v6.12). A process 
 On every way back to EL0, where a thread already asks whether it must leave (`before_user_return`), it takes a signal in the same step:
 
 1. Must it leave? Then it does.
-2. The default ends the process: as `exit`, with the signal as the status.
+2. The default ends the process: as `exit`, with the signal as the status. As implemented this happens earlier, in the step
+   that sends the signal or lets a thread take it, so that step 1 brings all threads out.
 3. There is a handler: the kernel writes a frame below the stack pointer (16-byte aligned) with x0 to x30, SP, PC, flags, the mask,
-   q0 to q31, FPSR and FPCR, about 830 bytes. Then x0 is the signal, x30 the restorer, PC the handler, and the signal is
+   q0 to q31, FPSR and FPCR, 816 bytes. Then x0 is the signal, x30 the restorer, PC the handler, and the signal is
    blocked until the handler returns.
 4. Look again, from step 1. Each round blocks one more signal, so there are at most three.
 

@@ -30,18 +30,32 @@ struct Context {
 
 const _: () = assert!(core::mem::size_of::<Context>() == 104);
 
-/// State of a user thread that only needs to move when the CPU switches between user threads:
-/// FP/SIMD (q0..q31, FPSR, FPCR; layout shared with `fp.s`, the kernel is soft-float and never
-/// touches them) and TPIDR_EL0, which EL0 writes and the kernel does not use.
+/// The FP/SIMD registers of a user thread. The layout is shared with `fp.s`. The kernel is
+/// soft-float and never touches them.
 #[repr(C, align(16))]
-struct FpState {
-    q: [u128; 32],
-    fpsr: u64,
-    fpcr: u64,
-    tpidr: u64,
+#[derive(Debug, Clone, Copy)]
+pub struct UserFp {
+    pub q: [u128; 32],
+    pub fpsr: u64,
+    pub fpcr: u64,
 }
 
-const _: () = assert!(core::mem::size_of::<FpState>() == 544);
+const _: () = assert!(core::mem::size_of::<UserFp>() == 528);
+
+impl UserFp {
+    const ZERO: Self = Self {
+        q: [0; 32],
+        fpsr: 0,
+        fpcr: 0,
+    };
+}
+
+/// State of a user thread that only needs to move when the CPU switches between user threads:
+/// FP/SIMD, and TPIDR_EL0, which EL0 writes and the kernel does not use.
+struct FpState {
+    fp: UserFp,
+    tpidr: u64,
+}
 
 pub struct Thread {
     ctx: UnsafeCell<Context>,
@@ -93,8 +107,8 @@ impl Thread {
 unsafe extern "C" {
     fn kcore_context_switch(prev: *mut Context, next: *const Context);
     fn kcore_thread_trampoline();
-    fn kcore_fp_save(state: *mut FpState);
-    fn kcore_fp_load(state: *const FpState);
+    fn kcore_fp_save(state: *mut UserFp);
+    fn kcore_fp_load(state: *const UserFp);
 }
 
 /// Thread running on each CPU, and the one just switched away from (until finished).
@@ -150,9 +164,7 @@ pub fn create(
         ctx: UnsafeCell::new(ctx),
         fp: aspace.is_some().then(|| {
             UnsafeCell::new(alloc::boxed::Box::new(FpState {
-                q: [0; 32],
-                fpsr: 0,
-                fpcr: 0,
+                fp: UserFp::ZERO,
                 tpidr: 0,
             }))
         }),
@@ -181,7 +193,7 @@ pub fn create_forked(
         let state = unsafe { &mut **thread.fp.as_ref()?.get() };
         // SAFETY: a valid, aligned state block of the layout `fp.s` expects. The kernel is
         // soft-float, so the registers still hold what the calling program left in them.
-        unsafe { kcore_fp_save(state) };
+        unsafe { kcore_fp_save(&mut state.fp) };
         state.tpidr = read_sysreg!("tpidr_el0");
         Some(())
     })?;
@@ -239,12 +251,12 @@ pub fn switch_to(next: Arc<Thread>) -> Result<(), SwitchError> {
     };
     if let Some(state) = save {
         // SAFETY: a valid, aligned state block of the layout `fp.s` expects.
-        unsafe { kcore_fp_save(state) };
+        unsafe { kcore_fp_save(&mut state.fp) };
         state.tpidr = read_sysreg!("tpidr_el0");
     }
     if let Some(state) = load {
         // SAFETY: as above.
-        unsafe { kcore_fp_load(state) };
+        unsafe { kcore_fp_load(&state.fp) };
         write_sysreg!("tpidr_el0", state.tpidr);
     }
     let prev_ctx = prev.ctx.get();
@@ -319,14 +331,41 @@ pub fn reset_user_registers() {
         // SAFETY: the block of the thread this CPU is running, which only `switch_to` on
         // this CPU touches besides here; IRQs are masked, so it cannot run meanwhile.
         let state = unsafe { &mut **fp.get() };
-        state.q.fill(0);
-        state.fpsr = 0;
-        state.fpcr = 0;
+        state.fp = UserFp::ZERO;
         state.tpidr = 0;
         // SAFETY: a valid, aligned state block of the layout `fp.s` expects. The kernel is
         // soft-float, so loading the registers disturbs nothing of its own.
-        unsafe { kcore_fp_load(state) };
+        unsafe { kcore_fp_load(&state.fp) };
         write_sysreg!("tpidr_el0", 0);
+    })
+}
+
+/// The FP/SIMD registers of the running user thread as its program left them; `None` for a kernel
+/// thread.
+///
+/// The kernel can be preempted before and after, and other threads then use the registers. But
+/// [`switch_to`] saves them for the thread it leaves and loads them for the one it goes to, so
+/// whenever a user thread runs, also here in the kernel, they hold its own values. Masked, all are
+/// read between two such switches.
+pub fn user_fp() -> Option<UserFp> {
+    crate::irq::without_interrupts(|| {
+        current()?.fp.as_ref()?;
+        let mut fp = UserFp::ZERO;
+        // SAFETY: a valid, aligned block of the layout `fp.s` expects.
+        unsafe { kcore_fp_save(&mut fp) };
+        Some(fp)
+    })
+}
+
+/// Gives the running user thread these FP/SIMD registers, for the reasons in [`user_fp`]. Any value
+/// will do: EL0 can write the same. TPIDR_EL0 stays. Does nothing for a kernel thread.
+pub fn set_user_fp(fp: &UserFp) {
+    crate::irq::without_interrupts(|| {
+        if current().is_some_and(|t| t.fp.is_some()) {
+            // SAFETY: as in `user_fp`. The kernel is soft-float, so loading the registers
+            // disturbs nothing of its own; the thread's block is written when it is switched out.
+            unsafe { kcore_fp_load(fp) };
+        }
     })
 }
 

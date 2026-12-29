@@ -1,4 +1,5 @@
-//! User-space runtime. The only `unsafe` here is the `svc` instruction, the accesses to the mapped
+//! User-space runtime. The only `unsafe` here is the `svc` instruction (and the name of the two
+//! instructions a signal handler returns to, `signal`), the accesses to the mapped
 //! framebuffer (`fb`) and the reading of argv (`args`).
 //!
 //! Syscall ABI (kernel/src/syscall.rs): `svc #0`, number in x8, arguments in x0..x4, result
@@ -9,6 +10,7 @@
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+pub mod signal;
 pub mod sync;
 
 pub mod sys {
@@ -44,9 +46,15 @@ pub mod sys {
     pub const FUTEX_WAKE: u64 = 27;
     pub const PIPE: u64 = 28;
     pub const DUP: u64 = 29;
+    pub const KILL: u64 = 30;
+    pub const SIGNAL_ACTION: u64 = 31;
+    pub const SIGNAL_MASK: u64 = 32;
+    pub const SIGNAL_RETURN: u64 = 33;
     pub const PAN_PROBE: u64 = 0x100;
 
+    pub const EPERM: i64 = -1;
     pub const ENOENT: i64 = -2;
+    pub const ESRCH: i64 = -3;
     pub const EINTR: i64 = -4;
     pub const ECHILD: i64 = -10;
     pub const EIO: i64 = -5;
@@ -153,6 +161,23 @@ pub mod sys {
     /// Makes descriptor `new` the same object as `old`, closing what it was. Returns `new`.
     pub fn dup(old: u64, new: u64) -> i64 {
         syscall(DUP, old, new, 0)
+    }
+
+    /// Sends a signal to this process or a descendant: 0 or a negative error. 0 for `signal` only
+    /// asks whether that is allowed. See [`crate::signal`].
+    pub fn kill(pid: u64, signal: u64) -> i64 {
+        syscall(KILL, pid, signal, 0)
+    }
+
+    /// What this process does with a signal: `handler` is 0, 1 or an address (see
+    /// [`crate::signal::handle`]). Returns the one before.
+    pub fn signal_action(signal: u64, handler: u64, restorer: u64) -> i64 {
+        syscall(SIGNAL_ACTION, signal, handler, restorer)
+    }
+
+    /// Blocks (`how` 0), unblocks (1) or sets (2) signals. Returns the set before.
+    pub fn signal_mask(how: u64, set: u64) -> i64 {
+        syscall(SIGNAL_MASK, how, set, 0)
     }
 
     /// Maps the framebuffer at page-aligned `va` and becomes the compositor. Returns the row
@@ -399,6 +424,11 @@ pub mod sys {
         syscall(WAIT, pid, status, flags)
     }
 
+    /// The signal that ended the process, 9 also if the kernel killed it; 0 if it exited.
+    pub fn ended_by(status: u32) -> u64 {
+        u64::from(status & 0x7f)
+    }
+
     /// The exit code in a status word, `None` if the process was killed.
     pub fn exited(status: u32) -> Option<u8> {
         (status & 0x7f == 0).then_some((status >> 8) as u8)
@@ -566,10 +596,13 @@ impl fmt::Write for Output {
     }
 }
 
-/// What to tell a person about the error of a file call.
+/// What to tell a person about the error of a call.
 pub fn error_text(errno: i64) -> &'static str {
     match errno {
+        sys::EPERM => "not permitted",
         sys::ENOENT => "no such file or directory",
+        sys::ESRCH => "no such process",
+        sys::EINTR => "interrupted",
         sys::EIO => "input/output error",
         sys::EBADF => "bad descriptor",
         sys::ENOMEM => "out of memory",

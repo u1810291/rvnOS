@@ -157,6 +157,27 @@ Twelve deliberate mistakes were put into the pipes one at a time (2026-12-29, fo
 one CPU a close never came before the other side's call, so `pipe-close` needs two for its full sweep; and a program gets
 `ENOMEM` from `pipe` only through missing frames, as the refused heap allocations are tested from a kernel thread.
 
+P3.5, step 1, adds the `fstest` rows `signal-basic` (every call, refusal and default, and how soon a program that never
+enters the kernel is interrupted), `signal-registers` (all registers kept over signals whose handler overwrites them, while
+the program runs and while it sleeps in a call) and `signal-frame` (2000 children that return from a handler with a wrong
+frame or stack pointer) (`kernel/src/fstest/signal.rs`, `user/progs/src/bin/signaler.rs`). Each of the first two runs with the
+child on another CPU and on the same one. All run with `threads=1` too. The frame and the flags a program may set have host
+tests in `crates/signal`. Who takes a signal has host tests in `crates/proctable`, among them random interleavings
+(`signal_tests.rs`) that compare the table with a plain model. The system call sweep of the self-test calls the first three
+with bad arguments. With `threads=1`, and in these programs always, a process has one thread: which of several threads takes
+a signal is only tested on the host until the row `signal-threads`.
+
+Three deliberate mistakes, one at a time (2026-12-29, four CPUs, HVF, one run each):
+
+| Mistake | Caught by |
+|---|---|
+| `signal_return` does not restore x30 | `signal-registers` |
+| q0 to q31 are not saved in the frame | `signal-registers` |
+| No new look at the waiting signals after a mask change | host tests, `signal-basic` |
+
+Six boots of the benchmarks before and after, alternating (one CPU, HVF): `getpid` 56.6 and 56.1 ns, a yield between two
+processes 321.7 and 318.7 ns; no difference beyond the noise.
+
 The self-test row `sleep-lock-memory` (`kernel/src/selftest/lock.rs`) refuses a thread its place in the queue of a
 `SleepLock`, alone and behind a full queue: it does not get the lock while that is held, then gets it once although nobody
 wakes it, and so do the others. Two deliberate mistakes, one at a time (2026-12-29, four CPUs, HVF, one run each), both

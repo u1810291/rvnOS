@@ -100,6 +100,7 @@ dependencies = [
  "proctable",
  "samsung-uart",
  "sched",
+ "signal",
  "smmu-v3",
  "vfs",
  "virtio",
@@ -162,6 +163,9 @@ version = "0.1.0"
 [[package]]
 name = "proctable"
 version = "0.1.0"
+dependencies = [
+ "signal",
+]
 
 [[package]]
 name = "samsung-uart"
@@ -173,6 +177,10 @@ dependencies = [
 
 [[package]]
 name = "sched"
+version = "0.1.0"
+
+[[package]]
+name = "signal"
 version = "0.1.0"
 
 [[package]]

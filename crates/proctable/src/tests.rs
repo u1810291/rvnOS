@@ -2,6 +2,12 @@ use super::*;
 
 type T = Table<u32, i32, usize, ()>;
 
+impl BySignal for i32 {
+    fn by_signal(signal: Signal) -> Self {
+        -i32::from(signal.number())
+    }
+}
+
 fn drain(t: &mut T) -> Vec<u32> {
     core::iter::from_fn(|| t.collect()).collect()
 }

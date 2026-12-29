@@ -1,0 +1,860 @@
+//! Signals: single cases, then random interleavings against a plain model of the rules in
+//! docs/design/threads-pipes-signals.md, P3.5.
+
+use super::*;
+use signal::{Action, Change, Set, Signal};
+
+use Signal::{ChildExit, Interrupt, Kill, Terminate};
+
+type T = Table<(), u32, usize, ()>;
+
+/// The status of a process that a signal ended is this and the number.
+const BY_SIGNAL: u32 = 1_000_000;
+
+impl BySignal for u32 {
+    fn by_signal(signal: Signal) -> Self {
+        BY_SIGNAL + u32::from(signal.number())
+    }
+}
+
+const HANDLER: Action = Action::Handler {
+    entry: 0x1000,
+    restorer: 0x2000,
+};
+
+fn only(signal: Signal) -> Set {
+    Set::EMPTY.with(signal)
+}
+
+/// A child of `parent` with `n` threads that run, whose ids are `first`, `first + 1`, ...
+fn process(t: &mut T, parent: Option<Pid>, first: usize, n: usize) -> (Pid, Vec<Key>) {
+    let (pid, key) = t.insert(parent, (), ()).unwrap();
+    let mut keys = vec![key];
+    for _ in 1..n {
+        keys.push(t.add(pid, key, (), 0, 64).unwrap());
+    }
+    for (i, &key) in keys.iter().enumerate() {
+        assert_eq!(t.begin(key, first + i), Some((pid, ())));
+    }
+    (pid, keys)
+}
+
+fn woken(t: &mut T) -> Vec<usize> {
+    core::iter::from_fn(|| t.next_wake()).collect()
+}
+
+fn handler(signal: Signal, mask: Set) -> Next {
+    Next::Handler {
+        signal,
+        entry: 0x1000,
+        restorer: 0x2000,
+        mask,
+    }
+}
+
+#[test]
+fn defaults() {
+    for (signal, ends) in [
+        (Interrupt, true),
+        (Kill, true),
+        (Terminate, true),
+        (ChildExit, false),
+    ] {
+        let mut t = T::new();
+        let (pid, keys) = process(&mut t, None, 0, 2);
+        assert_eq!(t.send(pid, pid, Some(signal)), Ok(()));
+        assert_eq!(woken(&mut t).len(), if ends { 2 } else { 0 });
+        for &key in &keys {
+            assert_eq!(
+                t.next_signal(pid, key),
+                if ends { Next::Leave } else { Next::Nothing }
+            );
+        }
+        if ends {
+            assert_eq!(t.leave(pid, keys[0], 0), Left::Others);
+            assert_eq!(t.leave(pid, keys[1], 0), Left::Last(u32::by_signal(signal)));
+        }
+    }
+}
+
+#[test]
+fn a_handled_signal_goes_to_one_thread_once() {
+    let mut t = T::new();
+    let (pid, keys) = process(&mut t, None, 0, 3);
+    assert_eq!(t.set_action(pid, Interrupt, HANDLER), Some(Action::Default));
+    t.change_mask(pid, keys[0], Change::Block(Set::ALL));
+    for _ in 0..3 {
+        assert_eq!(t.send(pid, pid, Some(Interrupt)), Ok(()));
+    }
+    assert_eq!(woken(&mut t), [1], "the first that does not block it");
+    assert_eq!(t.next_signal(pid, keys[0]), Next::Nothing);
+    // Whoever comes first takes it, also if it was not the one woken.
+    assert_eq!(t.next_signal(pid, keys[2]), handler(Interrupt, Set::EMPTY));
+    assert_eq!(t.next_signal(pid, keys[1]), Next::Nothing);
+    // Inside its handler it waits, for another thread at once.
+    t.send(pid, pid, Some(Interrupt)).unwrap();
+    assert_eq!(t.next_signal(pid, keys[2]), Next::Nothing);
+    assert_eq!(woken(&mut t), [1]);
+    assert_eq!(t.next_signal(pid, keys[1]), handler(Interrupt, Set::EMPTY));
+    // Now all block it. The return of a handler lets its thread take it again.
+    t.send(pid, pid, Some(Interrupt)).unwrap();
+    assert_eq!(woken(&mut t), []);
+    let before = t.change_mask(pid, keys[2], Change::Replace(Set::EMPTY));
+    assert_eq!(before, only(Interrupt));
+    assert_eq!(woken(&mut t), [2]);
+    assert_eq!(t.next_signal(pid, keys[2]), handler(Interrupt, Set::EMPTY));
+}
+
+#[test]
+fn the_lowest_number_comes_first_and_each_round_blocks_one_more() {
+    let mut t = T::new();
+    let (pid, keys) = process(&mut t, None, 0, 1);
+    let key = keys[0];
+    let mut mask = Set::EMPTY;
+    for signal in [ChildExit, Terminate, Interrupt] {
+        t.set_action(pid, signal, HANDLER).unwrap();
+        t.send(pid, pid, Some(signal)).unwrap();
+    }
+    for signal in [Interrupt, Terminate, ChildExit] {
+        assert_eq!(t.next_signal(pid, key), handler(signal, mask));
+        mask = mask.with(signal);
+    }
+    assert_eq!(t.next_signal(pid, key), Next::Nothing);
+}
+
+#[test]
+fn a_blocked_signal_ends_the_process_once_a_thread_lets_it() {
+    let mut t = T::new();
+    let (pid, keys) = process(&mut t, None, 0, 2);
+    for &key in &keys {
+        t.change_mask(pid, key, Change::Block(Set::ALL));
+    }
+    t.send(pid, pid, Some(Terminate)).unwrap();
+    assert_eq!(t.next_signal(pid, keys[0]), Next::Nothing);
+    t.change_mask(pid, keys[1], Change::Unblock(only(Interrupt)));
+    assert_eq!(t.next_signal(pid, keys[1]), Next::Nothing);
+    t.change_mask(pid, keys[1], Change::Unblock(only(Terminate)));
+    assert_eq!(woken(&mut t), [0, 1]);
+    assert_eq!(t.next_signal(pid, keys[0]), Next::Leave);
+}
+
+#[test]
+fn signal_9_is_neither_blocked_nor_handled() {
+    let mut t = T::new();
+    let (pid, keys) = process(&mut t, None, 0, 1);
+    assert_eq!(t.set_action(pid, Kill, Action::Ignore), None);
+    t.change_mask(pid, keys[0], Change::Block(Set::from_bits(u64::MAX)));
+    t.send(pid, pid, Some(Kill)).unwrap();
+    assert_eq!(t.next_signal(pid, keys[0]), Next::Leave);
+    assert_eq!(t.leave(pid, keys[0], 0), Left::Last(BY_SIGNAL + 9));
+}
+
+#[test]
+fn an_ignored_signal_is_dropped_when_sent_and_when_it_becomes_ignored() {
+    let mut t = T::new();
+    let (pid, keys) = process(&mut t, None, 0, 1);
+    t.set_action(pid, Interrupt, Action::Ignore).unwrap();
+    t.send(pid, pid, Some(Interrupt)).unwrap();
+    assert_eq!(t.set_action(pid, Interrupt, HANDLER), Some(Action::Ignore));
+    assert_eq!(t.next_signal(pid, keys[0]), Next::Nothing);
+    t.change_mask(pid, keys[0], Change::Block(Set::ALL));
+    t.set_action(pid, ChildExit, HANDLER).unwrap();
+    for signal in [Interrupt, ChildExit] {
+        t.send(pid, pid, Some(signal)).unwrap();
+    }
+    t.set_action(pid, Interrupt, Action::Ignore).unwrap();
+    t.set_action(pid, ChildExit, Action::Default).unwrap();
+    for signal in [Interrupt, ChildExit] {
+        t.set_action(pid, signal, HANDLER).unwrap();
+    }
+    t.change_mask(pid, keys[0], Change::Unblock(Set::ALL));
+    assert_eq!(t.next_signal(pid, keys[0]), Next::Nothing);
+}
+
+#[test]
+fn another_thread_is_woken_when_the_chosen_one_goes_or_blocks_the_signal() {
+    let mut t = T::new();
+    let (pid, keys) = process(&mut t, None, 0, 4);
+    t.set_action(pid, Interrupt, HANDLER).unwrap();
+    // Not begun, and first in the list once the others have gone.
+    let new = t.add(pid, keys[0], (), 0, 64).unwrap();
+    t.send(pid, pid, Some(Interrupt)).unwrap();
+    assert_eq!(woken(&mut t), [0]);
+    t.change_mask(pid, keys[0], Change::Block(Set::ALL));
+    assert_eq!(woken(&mut t), [1]);
+    t.change_mask(pid, keys[2], Change::Block(Set::ALL));
+    t.change_mask(pid, keys[3], Change::Block(Set::ALL));
+    woken(&mut t);
+    assert_eq!(t.leave(pid, keys[1], 0), Left::Others);
+    assert_eq!(woken(&mut t), [], "the new one looks for itself");
+    assert_eq!(t.cancel(pid, new), Some(()));
+    t.change_mask(pid, keys[3], Change::Replace(Set::EMPTY));
+    assert_eq!(woken(&mut t), [3]);
+    // The chosen one had not begun, and never will.
+    let new = t.add(pid, keys[3], (), 0, 64).unwrap();
+    t.change_mask(pid, keys[3], Change::Block(Set::ALL));
+    assert_eq!(woken(&mut t), []);
+    t.change_mask(pid, keys[3], Change::Replace(Set::EMPTY));
+    woken(&mut t);
+    assert_eq!(t.cancel(pid, new), Some(()));
+    assert_eq!(woken(&mut t), [3]);
+}
+
+#[test]
+fn only_the_process_itself_and_its_descendants_may_be_sent_one() {
+    let mut t = T::new();
+    let (a, _) = process(&mut t, None, 0, 1);
+    let (b, b_keys) = process(&mut t, Some(a), 1, 1);
+    let (c, c_keys) = process(&mut t, Some(b), 2, 1);
+    let (other, _) = process(&mut t, None, 3, 1);
+    for (from, to, result) in [
+        (a, a, Ok(())),
+        (a, b, Ok(())),
+        (a, c, Ok(())),
+        (b, a, Err(SendError::NotAllowed)),
+        (c, b, Err(SendError::NotAllowed)),
+        (other, c, Err(SendError::NotAllowed)),
+        (a, other, Err(SendError::NotAllowed)),
+        (a, 99, Err(SendError::NoProcess)),
+        (a, 0, Err(SendError::NoProcess)),
+        (a, u64::MAX, Err(SendError::NoProcess)),
+    ] {
+        assert_eq!(t.send(from, to, None), result, "{from} {to}");
+    }
+    // Only asked.
+    assert_eq!(t.next_signal(c, c_keys[0]), Next::Nothing);
+    // A finished child is there until it is waited for; its own children are nobody's.
+    assert_eq!(t.leave(b, b_keys[0], 5), Left::Last(5));
+    assert_eq!(t.send(a, b, Some(Terminate)), Ok(()), "not published yet");
+    assert!(t.finish(b));
+    assert_eq!(t.send(a, b, Some(Kill)), Ok(()));
+    assert_eq!(t.status(b), Some(Some(5)));
+    assert_eq!(t.send(a, c, Some(Kill)), Err(SendError::NotAllowed));
+    assert_eq!(t.send(c, c, Some(Kill)), Ok(()));
+}
+
+#[test]
+fn what_a_new_process_and_a_new_thread_take_over() {
+    let mut t = T::new();
+    let (pid, keys) = process(&mut t, None, 0, 2);
+    t.set_action(pid, Interrupt, HANDLER).unwrap();
+    t.set_action(pid, Terminate, Action::Ignore).unwrap();
+    t.change_mask(pid, keys[1], Change::Block(only(Interrupt)));
+    t.change_mask(pid, keys[0], Change::Block(only(Interrupt).with(ChildExit)));
+    t.send(pid, pid, Some(Interrupt)).unwrap();
+
+    let (forked, key) = t.insert_forked(pid, keys[1], (), ()).unwrap();
+    t.begin(key, 7);
+    assert_eq!(
+        t.change_mask(forked, key, Change::Unblock(Set::ALL)),
+        only(Interrupt)
+    );
+    assert_eq!(t.next_signal(forked, key), Next::Nothing, "nothing waits");
+    t.send(pid, forked, Some(Terminate)).unwrap();
+    t.send(pid, forked, Some(Interrupt)).unwrap();
+    assert_eq!(t.next_signal(forked, key), handler(Interrupt, Set::EMPTY));
+    // The actions are its own from then on.
+    t.set_action(forked, Terminate, HANDLER).unwrap();
+    assert_eq!(
+        t.set_action(pid, Terminate, Action::Ignore),
+        Some(Action::Ignore)
+    );
+
+    let (spawned, key) = t.insert(Some(pid), (), ()).unwrap();
+    t.begin(key, 8);
+    assert_eq!(
+        t.change_mask(spawned, key, Change::Block(Set::EMPTY)),
+        Set::EMPTY
+    );
+    assert_eq!(
+        t.set_action(spawned, Terminate, HANDLER),
+        Some(Action::Default)
+    );
+
+    let thread = t.add(pid, keys[0], (), 0, 64).unwrap();
+    let mask = t.change_mask(pid, thread, Change::Block(Set::EMPTY));
+    assert_eq!(mask, only(Interrupt).with(ChildExit));
+}
+
+#[test]
+fn exec_forgets_handlers_and_keeps_the_mask_and_what_waits() {
+    let mut t = T::new();
+    let (pid, keys) = process(&mut t, None, 0, 2);
+    t.set_action(pid, Interrupt, HANDLER).unwrap();
+    t.set_action(pid, ChildExit, HANDLER).unwrap();
+    t.set_action(pid, Terminate, Action::Ignore).unwrap();
+    t.change_mask(pid, keys[0], Change::Block(Set::ALL));
+    assert!(t.begin_exec(pid, keys[0]));
+    woken(&mut t);
+    // The other one could take them, but it must leave.
+    t.send(pid, pid, Some(Interrupt)).unwrap();
+    t.send(pid, pid, Some(ChildExit)).unwrap();
+    assert_eq!(woken(&mut t), []);
+    assert_eq!(t.next_signal(pid, keys[1]), Next::Leave);
+    assert_eq!(t.leave(pid, keys[1], 0), Left::Exec);
+    assert_eq!(t.poll_exec(pid, keys[0]), Exec::Alone);
+    assert_eq!(t.next_signal(pid, keys[0]), Next::Nothing);
+    assert_eq!(t.entry(pid).unwrap().members.waiting(), only(Interrupt));
+    assert_eq!(t.set_action(pid, Terminate, HANDLER), Some(Action::Ignore));
+    t.change_mask(pid, keys[0], Change::Replace(Set::EMPTY));
+    assert_eq!(t.next_signal(pid, keys[0]), Next::Leave);
+    assert_eq!(t.leave(pid, keys[0], 0), Left::Last(BY_SIGNAL + 2));
+
+    // A handler that is gone by the time the signal could be taken.
+    let (pid, keys) = process(&mut t, None, 2, 1);
+    t.set_action(pid, Terminate, HANDLER).unwrap();
+    t.send(pid, pid, Some(Terminate)).unwrap();
+    assert!(t.begin_exec(pid, keys[0]));
+    assert_eq!(t.poll_exec(pid, keys[0]), Exec::Alone);
+    assert_eq!(t.next_signal(pid, keys[0]), Next::Leave);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum At {
+    New,
+    User,
+    /// On its way to EL0.
+    Kernel,
+    SleepSoon,
+    Asleep,
+    ExecSoon,
+    ExecAsleep,
+    Last,
+    Gone,
+}
+
+struct Thread {
+    pid: Pid,
+    key: Key,
+    at: At,
+    token: bool,
+    mask: Set,
+    /// The masks to go back to, of the handlers it is in.
+    handlers: Vec<Set>,
+}
+
+/// What the table should hold for a process.
+struct Process {
+    pid: Pid,
+    parent: Option<Pid>,
+    actions: [Action; 3],
+    waiting: Set,
+    ending: Option<u32>,
+    exec: Option<Key>,
+    published: bool,
+}
+
+impl Process {
+    fn action(&mut self, signal: Signal) -> &mut Action {
+        let at = Signal::CATCHABLE.iter().position(|&s| s == signal);
+        &mut self.actions[at.unwrap()]
+    }
+
+    /// 0 for nothing, 1 for the end, 2 for a handler.
+    fn effect(&mut self, signal: Signal) -> u8 {
+        match *self.action(signal) {
+            Action::Handler { .. } => 2,
+            Action::Default if signal != ChildExit => 1,
+            _ => 0,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Seen {
+    sent: usize,
+    taken: usize,
+    nested: usize,
+    ended: usize,
+    execs: usize,
+    refused: usize,
+    by_a_mask: usize,
+}
+
+struct World {
+    t: T,
+    threads: Vec<Thread>,
+    processes: Vec<Process>,
+    seed: u64,
+    cause: u32,
+    seen: Seen,
+}
+
+impl World {
+    fn random(&mut self, n: usize) -> usize {
+        self.seed ^= self.seed << 13;
+        self.seed ^= self.seed >> 7;
+        self.seed ^= self.seed << 17;
+        (self.seed % n as u64) as usize
+    }
+
+    fn signal(&mut self) -> Signal {
+        Signal::CATCHABLE[self.random(3)]
+    }
+
+    fn set(&mut self) -> Set {
+        // Bits that are no signal are left out.
+        Set::from_bits(self.random(1 << 20) as u64)
+    }
+
+    fn process(&mut self, pid: Pid) -> &mut Process {
+        self.processes.iter_mut().find(|p| p.pid == pid).unwrap()
+    }
+
+    fn new_thread(&mut self, pid: Pid, key: Key, mask: Set) {
+        self.threads.push(Thread {
+            pid,
+            key,
+            at: At::New,
+            token: false,
+            mask,
+            handlers: Vec::new(),
+        });
+    }
+
+    fn start(&mut self, parent: Option<Pid>, forker: Option<usize>) {
+        if self.t.len() >= 6 {
+            return;
+        }
+        let mut actions = [Action::Default; 3];
+        let mut mask = Set::EMPTY;
+        let made = match forker {
+            Some(tid) => {
+                let (pid, key) = (self.threads[tid].pid, self.threads[tid].key);
+                mask = self.threads[tid].mask;
+                actions = self.process(pid).actions;
+                self.t.insert_forked(pid, key, (), ())
+            }
+            None => self.t.insert(parent, (), ()),
+        };
+        let (pid, key) = made.unwrap();
+        self.processes.push(Process {
+            pid,
+            parent: parent.filter(|&p| self.t.status(p) == Some(None)),
+            actions,
+            waiting: Set::EMPTY,
+            ending: None,
+            exec: None,
+            published: false,
+        });
+        self.new_thread(pid, key, mask);
+    }
+
+    /// The threads that may take `signal` by the rules.
+    fn takers(&self, p: &Process, signal: Signal) -> Vec<usize> {
+        let may = |t: &Thread| {
+            t.pid == p.pid
+                && !matches!(t.at, At::Gone | At::Last)
+                && !t.mask.contains(signal)
+                && p.exec.is_none_or(|k| k == t.key)
+        };
+        (0..self.threads.len())
+            .filter(|&i| may(&self.threads[i]))
+            .collect()
+    }
+
+    /// Follows a change of process `pid` in the model and compares.
+    fn settle(&mut self, pid: Pid) {
+        for signal in Signal::CATCHABLE {
+            let p = self.process(pid);
+            if p.ending.is_some() || !p.waiting.contains(signal) {
+                continue;
+            }
+            match p.effect(signal) {
+                0 => p.waiting = p.waiting.without(signal),
+                1 => {
+                    let p = self.processes.iter().find(|p| p.pid == pid).unwrap();
+                    if !self.takers(p, signal).is_empty() {
+                        self.process(pid).ending = Some(u32::by_signal(signal));
+                        self.seen.ended += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let p = self.processes.iter().find(|p| p.pid == pid).unwrap();
+        if p.published {
+            return;
+        }
+        let members = &self.t.entry(pid).unwrap().members;
+        assert_eq!(members.ending(), p.ending);
+        if p.ending.is_none() {
+            assert_eq!(members.waiting(), p.waiting);
+        }
+    }
+
+    fn must_leave(&self, tid: usize) -> bool {
+        let t = &self.threads[tid];
+        let p = self.processes.iter().find(|p| p.pid == t.pid).unwrap();
+        p.ending.is_some() || p.exec.is_some_and(|k| k != t.key)
+    }
+
+    fn is_family(&self, mut pid: Pid, ancestor: Pid) -> bool {
+        while pid != ancestor {
+            let p = self.processes.iter().find(|p| p.pid == pid).unwrap();
+            let Some(parent) = p.parent else { return false };
+            pid = parent;
+        }
+        true
+    }
+
+    fn send(&mut self, from: Pid, pid: Pid, signal: Option<Signal>) {
+        let known = self.t.status(pid).is_some();
+        let result = self.t.send(from, pid, signal);
+        if !known {
+            assert_eq!(result, Err(SendError::NoProcess));
+            return;
+        }
+        if !self.is_family(pid, from) {
+            self.seen.refused += 1;
+            assert_eq!(result, Err(SendError::NotAllowed));
+            return;
+        }
+        assert_eq!(result, Ok(()));
+        let Some(signal) = signal else { return };
+        let p = self.process(pid);
+        if p.published || p.ending.is_some() {
+            return;
+        }
+        if signal == Kill {
+            p.ending = Some(BY_SIGNAL + 9);
+        } else {
+            let again = p.waiting.contains(signal);
+            p.waiting = p.waiting.with(signal);
+            self.seen.sent += usize::from(!again);
+        }
+        self.settle(pid);
+    }
+
+    fn wake_one(&mut self) -> bool {
+        let Some(tid) = self.t.next_wake() else {
+            return false;
+        };
+        let could = self.could_take(tid);
+        let t = &mut self.threads[tid];
+        t.at = match t.at {
+            // The interrupt that `rouse` sends.
+            At::User => At::Kernel,
+            // A call that sleeps ends for a thread that has a signal to take or must leave.
+            At::Asleep if could || self.t.must_leave(t.pid, t.key) => At::Kernel,
+            At::Asleep => At::SleepSoon,
+            At::ExecAsleep => At::ExecSoon,
+            other => {
+                t.token = !matches!(other, At::Gone | At::Last);
+                other
+            }
+        };
+        true
+    }
+
+    fn could_take(&self, tid: usize) -> bool {
+        let t = &self.threads[tid];
+        let p = self.processes.iter().find(|p| p.pid == t.pid).unwrap();
+        p.waiting.iter().any(|s| !t.mask.contains(s))
+    }
+
+    /// The table's one step on the way to EL0.
+    fn look(&mut self, tid: usize) {
+        let (pid, key, mask) = {
+            let t = &self.threads[tid];
+            (t.pid, t.key, t.mask)
+        };
+        let leaving = self.must_leave(tid);
+        let next = self.t.next_signal(pid, key);
+        assert_eq!(next == Next::Leave, leaving, "whether to leave comes first");
+        let first = self
+            .process(pid)
+            .waiting
+            .iter()
+            .find(|&s| !mask.contains(s));
+        match next {
+            Next::Leave => self.leave(tid),
+            Next::Nothing => {
+                assert_eq!(first, None, "a signal is left behind");
+                self.threads[tid].at = At::User;
+            }
+            Next::Handler {
+                signal,
+                entry,
+                restorer,
+                mask: before,
+            } => {
+                assert_eq!(Some(signal), first, "taken twice, blocked or out of order");
+                assert_eq!(before, mask);
+                let p = self.process(pid);
+                assert_eq!(*p.action(signal), Action::Handler { entry, restorer });
+                p.waiting = p.waiting.without(signal);
+                let t = &mut self.threads[tid];
+                t.handlers.push(mask);
+                t.mask = mask.with(signal);
+                self.seen.nested += usize::from(t.handlers.len() > 1);
+                self.seen.taken += 1;
+                self.settle(pid);
+            }
+        }
+    }
+
+    fn change_mask(&mut self, tid: usize, change: Change) {
+        let (pid, key, mask) = {
+            let t = &self.threads[tid];
+            (t.pid, t.key, t.mask)
+        };
+        let before = self.could_take(tid);
+        assert_eq!(self.t.change_mask(pid, key, change), mask);
+        self.threads[tid].mask = change.apply(mask);
+        self.seen.by_a_mask += usize::from(!before && self.could_take(tid));
+        self.settle(pid);
+    }
+
+    fn leave(&mut self, tid: usize) {
+        let (pid, key) = (self.threads[tid].pid, self.threads[tid].key);
+        self.cause += 1;
+        let otherwise = self.cause;
+        self.threads[tid].at = match self.t.leave(pid, key, otherwise) {
+            Left::Last(status) => {
+                assert_eq!(status, *self.process(pid).ending.get_or_insert(otherwise));
+                At::Last
+            }
+            _ => At::Gone,
+        };
+        self.settle(pid);
+    }
+
+    fn look_exec(&mut self, tid: usize) {
+        let (pid, key) = (self.threads[tid].pid, self.threads[tid].key);
+        self.threads[tid].at = match self.t.poll_exec(pid, key) {
+            Exec::Wait => At::ExecSoon,
+            Exec::Ended => At::Kernel,
+            Exec::Alone => {
+                self.seen.execs += 1;
+                self.threads[tid].handlers.clear();
+                let p = self.process(pid);
+                p.exec = None;
+                p.actions = p.actions.map(|a| match a {
+                    Action::Ignore => a,
+                    _ => Action::Default,
+                });
+                At::Kernel
+            }
+        };
+        self.settle(pid);
+    }
+
+    fn step(&mut self, tid: usize) {
+        let (pid, key, at) = {
+            let t = &self.threads[tid];
+            (t.pid, t.key, t.at)
+        };
+        match at {
+            At::New => {
+                assert_eq!(self.t.begin(key, tid), Some((pid, ())));
+                self.threads[tid].at = At::Kernel;
+            }
+            At::Kernel => self.look(tid),
+            At::User => self.call(tid),
+            At::SleepSoon => {
+                self.threads[tid].at = if core::mem::take(&mut self.threads[tid].token) {
+                    At::Kernel
+                } else {
+                    At::Asleep
+                }
+            }
+            At::ExecSoon => {
+                if core::mem::take(&mut self.threads[tid].token) {
+                    self.look_exec(tid);
+                } else {
+                    self.threads[tid].at = At::ExecAsleep;
+                }
+            }
+            At::Last => {
+                assert!(self.t.finish(pid));
+                self.process(pid).published = true;
+                for p in &mut self.processes {
+                    p.parent = p.parent.filter(|&parent| parent != pid);
+                }
+                while self.t.collect().is_some() {}
+                self.threads[tid].at = At::Gone;
+            }
+            At::Asleep | At::ExecAsleep | At::Gone => {}
+        }
+    }
+
+    fn set_action(&mut self, pid: Pid, signal: Signal, which: usize) {
+        let action = match which {
+            0 => Action::Default,
+            1 => Action::Ignore,
+            n => Action::Handler {
+                entry: n as u64,
+                restorer: 4,
+            },
+        };
+        let before = *self.process(pid).action(signal);
+        assert_eq!(self.t.set_action(pid, signal, action), Some(before));
+        *self.process(pid).action(signal) = action;
+        self.settle(pid);
+    }
+
+    fn call(&mut self, tid: usize) {
+        let (pid, key) = (self.threads[tid].pid, self.threads[tid].key);
+        self.threads[tid].at = At::Kernel;
+        // Most programs begin by setting handlers: otherwise the first signals end them all.
+        for signal in Signal::CATCHABLE {
+            if *self.process(pid).action(signal) == Action::Default && self.random(3) != 0 {
+                self.set_action(pid, signal, 2);
+                return;
+            }
+        }
+        match self.random(40) {
+            0..=9 => {
+                let known: Vec<Pid> = self.processes.iter().map(|p| p.pid).collect();
+                let recent = known.len().min(8);
+                let to = match self.random(3) {
+                    0 => known[known.len() - 1 - self.random(recent)],
+                    _ => pid,
+                };
+                let signal = self.signal();
+                let signal = match self.random(100) {
+                    0 => Some(Kill),
+                    1 | 2 => None,
+                    _ => Some(signal),
+                };
+                self.send(pid, to, signal);
+            }
+            10..=15 => {
+                let set = self.set();
+                let change = match self.random(3) {
+                    0 => Change::Block(set),
+                    1 => Change::Unblock(set),
+                    _ => Change::Replace(set),
+                };
+                self.change_mask(tid, change);
+            }
+            16..=20 => {
+                let signal = self.signal();
+                let which = self.random(12);
+                self.set_action(pid, signal, which);
+            }
+            // A handler returns, to the mask before it or one of the program's making.
+            21..=27 => {
+                if let Some(mask) = self.threads[tid].handlers.pop() {
+                    let mask = if self.random(8) == 0 {
+                        self.set()
+                    } else {
+                        mask
+                    };
+                    self.change_mask(tid, Change::Replace(mask));
+                }
+            }
+            28..=31 => self.threads[tid].at = At::SleepSoon,
+            32..=34 => {
+                let mask = self.threads[tid].mask;
+                if let Ok(new) = self.t.add(pid, key, (), 0, 5) {
+                    if self.random(6) == 0 {
+                        // Meanwhile it could be the one chosen for a signal.
+                        self.send(pid, pid, Some(Interrupt));
+                        assert_eq!(self.t.cancel(pid, new), Some(()));
+                        // The model has not known it: a signal it alone could have taken.
+                        self.settle(pid);
+                    } else {
+                        self.new_thread(pid, new, mask);
+                    }
+                }
+            }
+            35 if self.random(3) == 0 => self.leave(tid),
+            36 | 37 => self.start(Some(pid), Some(tid)),
+            38 => self.start(Some(pid), None),
+            _ if self.random(3) != 0 => {}
+            _ => {
+                if self.t.begin_exec(pid, key) {
+                    self.process(pid).exec = Some(key);
+                    self.look_exec(tid);
+                }
+            }
+        }
+    }
+
+    /// With all wake-ups delivered: whoever could take a waiting signal, some such thread is about
+    /// to look.
+    fn check(&mut self) {
+        while self.wake_one() {}
+        for p in &self.processes {
+            if p.ending.is_some() || p.published {
+                continue;
+            }
+            for signal in p.waiting.iter() {
+                let takers = self.takers(p, signal);
+                let looks = |&i: &usize| !matches!(self.threads[i].at, At::User | At::Asleep);
+                assert!(
+                    takers.is_empty() || takers.iter().any(looks),
+                    "{signal:?} waits and {takers:?} sleep on"
+                );
+            }
+        }
+        for (tid, t) in self.threads.iter().enumerate() {
+            if matches!(t.at, At::User | At::Asleep | At::ExecAsleep) {
+                assert!(!self.must_leave(tid), "{tid} was not told to leave");
+            }
+        }
+    }
+}
+
+fn run(seed: u64) -> Seen {
+    let mut w = World {
+        t: T::new(),
+        threads: Vec::new(),
+        processes: Vec::new(),
+        seed,
+        cause: 0,
+        seen: Seen::default(),
+    };
+    for step in 0..4000 {
+        match w.random(32) {
+            0 => w.start(None, None),
+            1..=6 => {
+                w.wake_one();
+            }
+            7 => {
+                let pids: Vec<Pid> = w.processes.iter().map(|p| p.pid).collect();
+                for pid in pids {
+                    w.t.reap(pid);
+                }
+            }
+            _ => {
+                let live: Vec<usize> = (0..w.threads.len())
+                    .filter(|&i| w.threads[i].at != At::Gone)
+                    .collect();
+                if !live.is_empty() {
+                    let tid = live[w.random(live.len())];
+                    w.step(tid);
+                }
+            }
+        }
+        if step % 8 == 0 {
+            w.check();
+        }
+    }
+    w.seen
+}
+
+#[test]
+fn random_interleavings_give_each_signal_to_one_thread_that_wants_it() {
+    let mut sum = [0; 7];
+    for seed in 1..400u64 {
+        let s = run(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let seen = [
+            s.sent,
+            s.taken,
+            s.nested,
+            s.ended,
+            s.execs,
+            s.refused,
+            s.by_a_mask,
+        ];
+        assert!(s.taken <= s.sent);
+        for (sum, n) in sum.iter_mut().zip(seen) {
+            *sum += n;
+        }
+    }
+    let least = [8000, 6000, 2000, 50, 300, 2000, 1000];
+    assert!(sum.iter().zip(least).all(|(&n, l)| n > l), "{sum:?}");
+}

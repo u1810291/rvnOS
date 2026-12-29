@@ -96,7 +96,7 @@ pub(super) fn rows(r: &mut Results, cpu: usize) {
 }
 
 /// As [`nothing_left`], and no pipe.
-fn no_pipe_left(before: usize) -> Result<(), String> {
+pub(super) fn no_pipe_left(before: usize) -> Result<(), String> {
     nothing_left(before)?;
     match crate::pipe::pipes() {
         0 => Ok(()),
@@ -238,12 +238,12 @@ fn start_ready(cpu: usize, args: &[&[u8]], filled: u64) -> Result<Pid, String> {
 }
 
 /// The processes that are not in `known`.
-fn others(known: &[Pid]) -> Vec<Pid> {
+pub(super) fn others(known: &[Pid]) -> Vec<Pid> {
     let all = process::list().into_iter().map(|(pid, ..)| pid);
     all.filter(|pid| !known.contains(pid)).collect()
 }
 
-fn known() -> Vec<Pid> {
+pub(super) fn known() -> Vec<Pid> {
     others(&[])
 }
 

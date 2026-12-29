@@ -325,7 +325,7 @@ impl World {
         match self.random(24) {
             0..=3 => {
                 let others = self.t.members(pid);
-                match self.t.add(pid, (), 4, LIMIT) {
+                match self.t.add(pid, key, (), 4, LIMIT) {
                     Ok(key) if self.random(8) == 0 => {
                         assert!(self.t.cancel(pid, key).is_some());
                     }
@@ -523,7 +523,7 @@ fn process(n: usize) -> (T, Pid, Vec<Key>) {
     let (pid, first) = t.insert(None, (), ()).unwrap();
     let mut keys = vec![first];
     for i in 1..n {
-        keys.push(t.add(pid, (), 4 * i as u64, 64).unwrap());
+        keys.push(t.add(pid, first, (), 4 * i as u64, 64).unwrap());
     }
     for (i, &key) in keys.iter().enumerate() {
         assert_eq!(t.begin(key, i), Some((pid, ())));
@@ -541,7 +541,7 @@ fn the_first_cause_wins_and_the_last_thread_gets_it() {
     assert_eq!(t.end(pid, 7, Some(keys[1])), Some(true));
     assert_eq!(woken(&mut t), [0, 2]);
     assert_eq!(t.end(pid, 8, Some(keys[0])), Some(false));
-    assert_eq!(t.add(pid, (), 0, 64), Err((AddError::Leaving, ())));
+    assert_eq!(t.add(pid, keys[0], (), 0, 64), Err((AddError::Leaving, ())));
     assert!(!t.begin_exec(pid, keys[2]));
     assert_eq!(t.leave(pid, keys[1], 0), Left::Others);
     assert_eq!(t.leave(pid, keys[0], 0), Left::Others);
@@ -569,7 +569,7 @@ fn exec_waits_for_the_others_and_a_second_one_loses() {
     assert!(t.begin_exec(pid, keys[1]));
     assert!(!t.begin_exec(pid, keys[2]));
     assert_eq!(woken(&mut t), [0, 2]);
-    assert_eq!(t.add(pid, (), 0, 64), Err((AddError::Leaving, ())));
+    assert_eq!(t.add(pid, keys[0], (), 0, 64), Err((AddError::Leaving, ())));
     assert!(t.must_leave(pid, keys[0]) && !t.must_leave(pid, keys[1]));
     assert_eq!(t.poll_exec(pid, keys[1]), Exec::Wait);
     assert_eq!(t.leave(pid, keys[0], 0), Left::Others);
@@ -578,7 +578,7 @@ fn exec_waits_for_the_others_and_a_second_one_loses() {
     assert_eq!(t.poll_exec(pid, keys[1]), Exec::Alone);
     assert_eq!(t.tid_address(pid, keys[1]), 0, "forgotten");
     // It goes on as an ordinary process.
-    assert!(t.add(pid, (), 0, 64).is_ok());
+    assert!(t.add(pid, keys[0], (), 0, 64).is_ok());
 }
 
 #[test]
@@ -594,8 +594,8 @@ fn a_kill_beats_an_exec_that_waits() {
 
 #[test]
 fn a_thread_that_has_not_run_looks_for_itself() {
-    let (mut t, pid, _) = process(1);
-    let key = t.add(pid, (), 0, 64).unwrap();
+    let (mut t, pid, keys) = process(1);
+    let key = t.add(pid, keys[0], (), 0, 64).unwrap();
     t.end(pid, 9, None);
     assert_eq!(woken(&mut t), [0]);
     assert_eq!(t.begin(key, 1), Some((pid, ())));
@@ -629,9 +629,9 @@ fn a_taken_child_is_found_by_one_and_both_outcomes_wake_the_others() {
 #[test]
 fn the_limit_counts_members_until_they_leave() {
     let (mut t, pid, keys) = process(4);
-    assert_eq!(t.add(pid, (), 0, 4), Err((AddError::Limit, ())));
+    assert_eq!(t.add(pid, keys[0], (), 0, 4), Err((AddError::Limit, ())));
     assert_eq!(t.leave(pid, keys[3], 0), Left::Others);
-    let key = t.add(pid, (), 0, 4).unwrap();
+    let key = t.add(pid, keys[0], (), 0, 4).unwrap();
     assert!(t.cancel(pid, key).is_some());
     assert_eq!(t.members(pid), 3);
 }

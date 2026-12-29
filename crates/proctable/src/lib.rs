@@ -10,6 +10,10 @@
 //! until it runs. The process ends when the last member has left, with the first cause given to
 //! [`Table::end`] as its status.
 //!
+//! A signal ([`Table::send`]) waits at the process until a member takes it on its way to EL0
+//! ([`Table::next_signal`]). One whose default ends the process does so in the step that sends it,
+//! or that lets a member take it.
+//!
 //! An entry is running, or finished with a status, or dead: finished with nobody left who may
 //! ask for it. A dead entry is invisible to every lookup and only waits for [`Table::collect`],
 //! so that [`Table::finish`] needs no memory however many entries it ends.
@@ -24,7 +28,8 @@ pub mod members;
 use alloc::vec::Vec;
 
 use members::Members;
-pub use members::{AddError, Exec, Futex, Key, Left};
+pub use members::{AddError, Exec, Futex, Key, Left, Next};
+use signal::{Action, Change, Set, Signal};
 
 pub type Pid = u64;
 
@@ -70,6 +75,19 @@ pub enum Watch<S> {
     Finished(S),
 }
 
+/// Why [`Table::send`] refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendError {
+    NoProcess,
+    /// It is neither the sender nor a descendant of it.
+    NotAllowed,
+}
+
+/// The status of a process that a signal ends.
+pub trait BySignal {
+    fn by_signal(signal: Signal) -> Self;
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Parent {
     Kernel,
@@ -108,13 +126,13 @@ pub struct Table<P, S, T, M> {
     last_key: Key,
 }
 
-impl<P, S: Copy, T: Copy, M> Default for Table<P, S, T, M> {
+impl<P, S: Copy + BySignal, T: Copy, M> Default for Table<P, S, T, M> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<P, S: Copy, T: Copy, M> Table<P, S, T, M> {
+impl<P, S: Copy + BySignal, T: Copy, M> Table<P, S, T, M> {
     pub const fn new() -> Self {
         Self {
             entries: Vec::new(),
@@ -166,11 +184,14 @@ impl<P, S: Copy, T: Copy, M> Table<P, S, T, M> {
         if self.is_full(parent) {
             return Err((InsertError::Full, payload, start));
         }
-        if self.entries.try_reserve(1).is_err() {
+        // The first process takes the room for all there may be, about 80 KiB. Grown by doubling, the
+        // table was refused more room at 128 processes; probably no free run was that long.
+        let room = MAX_ENTRIES - self.entries.len();
+        if self.entries.try_reserve_exact(room).is_err() {
             return Err((InsertError::NoMemory, payload, start));
         }
         let mut members = Members::new();
-        if let Err((_, start)) = members.add(self.last_key + 1, start, 0, 1) {
+        if let Err((_, start)) = members.add(self.last_key + 1, None, start, 0, 1) {
             return Err((InsertError::NoMemory, payload, start));
         }
         self.last_key += 1;
@@ -190,6 +211,23 @@ impl<P, S: Copy, T: Copy, M> Table<P, S, T, M> {
             payload,
         });
         Ok((self.last, self.last_key))
+    }
+
+    /// [`Self::insert`] for a child that the thread `key` of `parent` forks: it has the actions of
+    /// the process and the mask of the thread, and no signal waits for it.
+    pub fn insert_forked(
+        &mut self,
+        parent: Pid,
+        key: Key,
+        payload: P,
+        start: M,
+    ) -> Result<(Pid, Key), (InsertError, P, M)> {
+        let signals = self.entry(parent).map(|e| e.members.handed_down(key));
+        let made = self.insert(Some(parent), payload, start)?;
+        if let (Some(signals), Some(child)) = (signals, self.entry_mut(made.0)) {
+            child.members.take_over(signals);
+        }
+        Ok(made)
     }
 
     /// Takes out an entry whatever its state: for a process that never started.
@@ -372,10 +410,12 @@ impl<P, S: Copy, T: Copy, M> Table<P, S, T, M> {
     }
 
     /// Adds a member to a running process; `limit` is the most it may have. `tid_address` is kept
-    /// for [`Self::tid_address`]. What is refused comes back.
+    /// for [`Self::tid_address`]. It blocks the signals that the thread `by`, which makes it, does.
+    /// What is refused comes back.
     pub fn add(
         &mut self,
         pid: Pid,
+        by: Key,
         start: M,
         tid_address: u64,
         limit: usize,
@@ -384,18 +424,19 @@ impl<P, S: Copy, T: Copy, M> Table<P, S, T, M> {
         let Some(e) = self.entry_mut(pid) else {
             return Err((AddError::Leaving, start));
         };
-        e.members.add(key, start, tid_address, limit)?;
+        e.members.add(key, Some(by), start, tid_address, limit)?;
         self.last_key = key;
         Ok(key)
     }
 
-    /// Takes off a member whose thread could not be made.
+    /// Takes off a member whose thread could not be made. It may have been the one to take a
+    /// signal, so another may be flagged.
     pub fn cancel(&mut self, pid: Pid, key: Key) -> Option<M> {
         self.entry_mut(pid)?.members.cancel(key)
     }
 
     /// The first thing a new thread does: `thread` is the member `key` from now on. Returns its
-    /// process and what it starts with. It then asks [`Self::must_leave`]: until now it could
+    /// process and what it starts with. It then asks [`Self::next_signal`]: until now it could
     /// not be woken.
     pub fn begin(&mut self, key: Key, thread: T) -> Option<(Pid, M)> {
         self.entries
@@ -422,6 +463,55 @@ impl<P, S: Copy, T: Copy, M> Table<P, S, T, M> {
         self.entry(pid).is_none_or(|e| e.members.must_leave(key))
     }
 
+    /// The process `from` sends `signal` to `pid`; `None` only asks whether it may. Threads to wake
+    /// are flagged. A finished process takes it, and nothing comes of that.
+    pub fn send(&mut self, from: Pid, pid: Pid, signal: Option<Signal>) -> Result<(), SendError> {
+        self.entry(pid).ok_or(SendError::NoProcess)?;
+        if !self.is_family(pid, from) {
+            return Err(SendError::NotAllowed);
+        }
+        if let Some(signal) = signal
+            && let Some(e) = self.entry_mut(pid)
+            && matches!(e.state, State::Running)
+        {
+            e.members.send(signal);
+        }
+        Ok(())
+    }
+
+    /// Whether `pid` is `ancestor` or descends from it. An orphan descends from nobody.
+    fn is_family(&self, pid: Pid, ancestor: Pid) -> bool {
+        let mut at = pid;
+        while at != ancestor {
+            // A parent has a lower pid than its child, so this ends.
+            let Some(Parent::Process(parent)) = self.entry(at).map(|e| e.parent) else {
+                return false;
+            };
+            at = parent;
+        }
+        true
+    }
+
+    /// What the thread `key` does next on its way to EL0. A signal it is given is its own from
+    /// this step on. It asks again after each, and goes on only after [`Next::Nothing`].
+    pub fn next_signal(&mut self, pid: Pid, key: Key) -> Next {
+        self.entry_mut(pid)
+            .map_or(Next::Leave, |e| e.members.next_signal(key))
+    }
+
+    /// Changes which signals the thread `key` blocks: those it did before. One that waits may now
+    /// end the process or be for another thread, which is flagged.
+    pub fn change_mask(&mut self, pid: Pid, key: Key, change: Change) -> Set {
+        self.entry_mut(pid)
+            .map_or(Set::EMPTY, |e| e.members.change_mask(key, change))
+    }
+
+    /// Sets what process `pid` does with `signal`: the action before, `None` for signal 9, whose
+    /// action does not change. One that waits is dropped if it is ignored now.
+    pub fn set_action(&mut self, pid: Pid, signal: Signal, action: Action) -> Option<Action> {
+        self.entry_mut(pid)?.members.set_action(signal, action)
+    }
+
     /// The thread `key` wants to be the only one of its process. `false` if it has to leave
     /// itself. The others are flagged; the caller then asks [`Self::poll_exec`].
     pub fn begin_exec(&mut self, pid: Pid, key: Key) -> bool {
@@ -430,7 +520,8 @@ impl<P, S: Copy, T: Copy, M> Table<P, S, T, M> {
     }
 
     /// How the `exec` of the thread `key` stands. With [`Exec::Alone`] it is over: the thread is
-    /// the only one and its thread id address is forgotten.
+    /// the only one, its thread id address is forgotten, and so are the handlers of the old
+    /// program. A signal that waits may then end the process.
     pub fn poll_exec(&mut self, pid: Pid, key: Key) -> Exec {
         self.entry_mut(pid)
             .map_or(Exec::Ended, |e| e.members.poll_exec(key))
@@ -491,5 +582,7 @@ impl<P, S: Copy, T: Copy, M> Table<P, S, T, M> {
 
 #[cfg(test)]
 mod interleaving_tests;
+#[cfg(test)]
+mod signal_tests;
 #[cfg(test)]
 mod tests;

@@ -605,7 +605,7 @@ fn sys_sweep(pid: u64) -> i64 {
     // argument set, the special numbers (powers of two and their predecessors, the probe
     // number that must stay refused, the top of the range) with all of them.
     let small = [0, 1, u64::MAX, dots];
-    for nr in 30..=255u64 {
+    for nr in 34..=255u64 {
         for &a0 in &small {
             for &a1 in &small {
                 for &a2 in &small {
@@ -825,6 +825,39 @@ fn sys_sweep(pid: u64) -> i64 {
             r == sys::ETIMEDOUT
         });
     }
+
+    // Signals. No argument here is a signal's number, and no pid here is a descendant of this
+    // process. Handlers are set, but nothing is sent. signal_return has no arguments: what it finds
+    // on the stack is the test of `signal-frame` (progs/src/bin/signaler.rs).
+    let code = |a: u64| (0x80_0000_0000..0x100_0000_0000).contains(&a) && a.is_multiple_of(4);
+    for &a0 in &args {
+        for &a1 in &args {
+            for &a2 in &args {
+                s.call(sys::KILL, [a0, a1, a2], |r| match a1 {
+                    0 if a0 == pid => r == 0,
+                    0 => matches!(r, sys::ESRCH | sys::EPERM),
+                    _ => r == EINVAL,
+                });
+                s.call(sys::SIGNAL_ACTION, [a0, a1, a2], |r| r == EINVAL);
+                s.call(sys::SIGNAL_MASK, [a0, a1, a2], |r| match a0 {
+                    0 | 1 => r >= 0 && r & !0x1_4002 == 0,
+                    _ => r == EINVAL,
+                });
+            }
+        }
+        for &a1 in args.iter().chain([&dotted, &(dotted + 4)]) {
+            for signal in [2, 9, 15, 17] {
+                let good = signal != 9 && (a0 <= 1 || code(a0) && code(a1));
+                s.call(sys::SIGNAL_ACTION, [signal, a0, a1], |r| {
+                    if good { r >= 0 } else { r == EINVAL }
+                });
+            }
+        }
+    }
+    for signal in [2, 15, 17] {
+        s.call(sys::SIGNAL_ACTION, [signal, 0, 0], |r| r >= 0);
+    }
+    s.call(sys::SIGNAL_MASK, [2, 0, 0], |r| r >= 0);
 
     // unmap: this process has mapped nothing, so no range is its own.
     for &a0 in &args {

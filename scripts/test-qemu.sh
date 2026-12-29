@@ -206,7 +206,8 @@ fs_rows() { # reads $log
     futex-huge futex-order futex-apart futex-hand-over futex-one-cpu futex-race futex-mutex \
     futex-condvar futex-join futex-fork futex-end-exit futex-end-fault futex-end-exec \
     futex-end-kill futex-last futex-churn futex-gap pipe-basic pipe-dup pipe-spawn pipe-fork \
-    pipe-chain pipe-chain-broken pipe-stream pipe-memory pipe-close pipe-end pipe-leak fs-unbind; do
+    pipe-chain pipe-chain-broken pipe-stream pipe-memory pipe-close pipe-end pipe-leak \
+    signal-basic signal-registers signal-frame fs-unbind; do
     grep -q "TEST $test: PASS" "$log" || return 1
   done
   # Without a display these say they were skipped.

@@ -30,6 +30,7 @@ causes apart without matching text.
 | `paging::PageError` | `crates/mm/src/paging.rs` | `protect_page`, `remap_page` | not mapped, in a block, occupied, refused arguments (P2.5) |
 | `thread::ReplaceError` | `crates/kcore/src/thread.rs` | `replace_address_space`, `leave_address_space` | no current thread, kernel thread; `exec` maps it to `EINVAL` (P2.4) |
 | `proctable::InsertError` | `crates/proctable` | `Table::insert` | full, no memory; `process.rs` maps it to `SpawnError` |
+| `proctable::SendError` | `crates/proctable` | `Table::send` | no such process, neither the sender nor a descendant; `kill` maps it to `ESRCH`, `EPERM` (P3.5) |
 | `proctable::AddError` | `crates/proctable` | `Table::add` | the process is ending or in `exec`, limit of threads, no memory; `thread_create` maps it to `EINTR`, `EAGAIN`, `ENOMEM` (P3.2) |
 | `elf::Error` | `crates/elf` | `elf::parse`, `Image::{relocations, check_range}` | why a file is not loaded, among them more than 16 loadable segments; the loader maps it to `SpawnError` |
 | `elf::LoadError` | `crates/elf` | `elf::parse`, `Image::relocations` | the file is bad (`elf::Error`) or its `Source` failed (the source's own error) (P3.0) |
