@@ -15,6 +15,8 @@ use crate::selftest::Results;
 const LIMIT_MS: u64 = 60_000;
 /// Children with a hostile frame, per round; there are two rounds.
 const FRAMES: u64 = 1000;
+/// Signals to each call that sleeps.
+const ROUNDS: &[u8] = b"400";
 
 pub(super) fn rows(r: &mut Results, cpu: usize) {
     let cpus = crate::smp::cpus().len().max(1);
@@ -25,7 +27,7 @@ pub(super) fn rows(r: &mut Results, cpu: usize) {
         "signal-basic",
         basic.is_ok() && soon.is_ok(),
         format_args!(
-            "calls, refusals, defaults and their status, masks, handlers in handlers, who may signal whom: {basic:?}; 100 signals to a child that spins, 2 ms each at most on average: {soon:?}; child on cpu{apart}, then on cpu{cpu} too"
+            "calls, refusals, defaults and their status, masks, handlers in handlers: {basic:?}; 100 signals to a child that spins, 2 ms each at most on average: {soon:?}; child on cpu{apart}, then on cpu{cpu} too"
         ),
     );
     // On one CPU a signal can only arrive while the child runs once a time slice has ended.
@@ -35,6 +37,36 @@ pub(super) fn rows(r: &mut Results, cpu: usize) {
         kept.is_ok(),
         format_args!(
             "at least 200 signals each time, half of them in calls that sleep, whose handler overwrites all: x1..x30, NZCV, q0..q31, FPSR and FPCR kept, and the result of a call; child on cpu{apart}, then on cpu{cpu} too: {kept:?}"
+        ),
+    );
+    let count = format!("{cpus}");
+    let slept = on_each(cpu, apart, &[b"sleep", ROUNDS, count.as_bytes()]).and_then(|()| {
+        match crate::inputs::waiting_reader() {
+            None => Ok(()),
+            Some(tid) => Err(format!("thread {tid} is still the reader of events")),
+        }
+    });
+    r.check(
+        "signal-sleep",
+        slept.is_ok(),
+        format_args!(
+            "a signal at every moment before and in wait, sleep_ms, futex_wait, read and write of a pipe, and in read_input: the handler runs once and the call gives EINTR or its result; what is there already comes first, ignored and blocked ones interrupt nothing; child on cpu{apart}, then on cpu{cpu} too: {slept:?}"
+        ),
+    );
+    let children = on_each(cpu, apart, &[b"child", b"200"]);
+    r.check(
+        "signal-child",
+        children.is_ok(),
+        format_args!(
+            "a handler finds 32 children that end at once or one by one, each once, and always a status; not handled, the signal interrupts no wait and takes no child; a finished child comes before EINTR; children on cpu{apart}, then on cpu{cpu} too: {children:?}"
+        ),
+    );
+    let family = on_each(cpu, apart, &[b"family"]);
+    r.check(
+        "signal-family",
+        family.is_ok(),
+        format_args!(
+            "handlers, mask and waiting signals over fork, exec, spawn and thread_create; a child made in a handler returns from it; parent, sibling and orphan cannot be signalled; children on cpu{apart}, then on cpu{cpu} too: {family:?}"
         ),
     );
     let round = Cell::new(0);

@@ -12,7 +12,8 @@
 //!
 //! A signal ([`Table::send`]) waits at the process until a member takes it on its way to EL0
 //! ([`Table::next_signal`]). One whose default ends the process does so in the step that sends it,
-//! or that lets a member take it.
+//! or that lets a member take it. A call that sleeps ends for a signal only in a member that has
+//! claimed it ([`Table::interrupted`]), so no other member can take it meanwhile.
 //!
 //! An entry is running, or finished with a status, or dead: finished with nobody left who may
 //! ask for it. A dead entry is invisible to every lookup and only waits for [`Table::collect`],
@@ -60,6 +61,9 @@ pub enum Wait<S> {
     Finished(Pid, S),
     /// The caller must leave its process. Nothing was looked for.
     Leaving,
+    /// As [`Self::Running`], and the caller, who wanted to sleep, has a signal to handle first
+    /// ([`Table::interrupted`]).
+    Interrupted,
 }
 
 /// What [`Table::watch`] found.
@@ -264,7 +268,9 @@ impl<P, S: Copy + BySignal, T: Copy, M> Table<P, S, T, M> {
     /// Publishes the end of a process whose last member has left ([`Left::Last`]), with the
     /// status it was told then. Its finished children die; its running ones become orphans,
     /// which die when they finish. It stays itself if a running process or the kernel is its
-    /// parent, and dies at once if it is an orphan. The parent's waiting threads are flagged.
+    /// parent, and dies at once if it is an orphan. The parent's waiting threads are flagged, and
+    /// a process that is the parent is sent the signal for an ended child: whoever handles it finds
+    /// the status.
     /// `false`, with nothing changed, if it is not running or has members. The caller then
     /// drains [`Self::collect`] and [`Self::next_wake`].
     pub fn finish(&mut self, pid: Pid) -> bool {
@@ -291,6 +297,7 @@ impl<P, S: Copy + BySignal, T: Copy, M> Table<P, S, T, M> {
         }
         if let Parent::Process(p) = parent {
             self.flag_waiting(p);
+            self.deliver(p, Signal::ChildExit);
         }
         true
     }
@@ -313,7 +320,8 @@ impl<P, S: Copy + BySignal, T: Copy, M> Table<P, S, T, M> {
     /// The thread `key` of `parent` looks for a finished child: the child `which`, or any. One
     /// that is found is taken by it in this step: no other thread finds it. If there is such a
     /// child but none has finished and it may `sleep`, the thread is marked to be woken when
-    /// that may have changed; in every other case it is not.
+    /// that may have changed, unless it has a signal to handle first; in every other case it is
+    /// not marked.
     pub fn wait(&mut self, parent: Pid, key: Key, which: Option<Pid>, sleep: bool) -> Wait<S> {
         let leaving = self.must_leave(parent, key);
         let mut found = Wait::NoChild;
@@ -331,8 +339,12 @@ impl<P, S: Copy + BySignal, T: Copy, M> Table<P, S, T, M> {
                 State::Dead => {}
             }
         }
-        let waiting = sleep && matches!(found, Wait::Running);
+        let mut waiting = sleep && matches!(found, Wait::Running);
         if let Some(e) = self.entry_mut(parent) {
+            if waiting && e.members.interrupted(key) {
+                found = Wait::Interrupted;
+                waiting = false;
+            }
             e.members.set_waiting(key, waiting);
         }
         if leaving { Wait::Leaving } else { found }
@@ -470,13 +482,19 @@ impl<P, S: Copy + BySignal, T: Copy, M> Table<P, S, T, M> {
         if !self.is_family(pid, from) {
             return Err(SendError::NotAllowed);
         }
-        if let Some(signal) = signal
-            && let Some(e) = self.entry_mut(pid)
+        if let Some(signal) = signal {
+            self.deliver(pid, signal);
+        }
+        Ok(())
+    }
+
+    /// Sends `signal` to `pid`, if it runs. Threads to wake are flagged.
+    fn deliver(&mut self, pid: Pid, signal: Signal) {
+        if let Some(e) = self.entry_mut(pid)
             && matches!(e.state, State::Running)
         {
             e.members.send(signal);
         }
-        Ok(())
     }
 
     /// Whether `pid` is `ancestor` or descends from it. An orphan descends from nobody.
@@ -492,8 +510,18 @@ impl<P, S: Copy + BySignal, T: Copy, M> Table<P, S, T, M> {
         true
     }
 
+    /// Whether a call of the thread `key` that would sleep ends instead: the thread must leave, or
+    /// has a signal to handle. It takes that signal for itself in this step, so that no other
+    /// thread handles it and the call has failed for nothing. [`Self::next_signal`] gives it then;
+    /// if the thread leaves instead, the signal waits for the others again.
+    pub fn interrupted(&mut self, pid: Pid, key: Key) -> bool {
+        self.entry_mut(pid)
+            .is_none_or(|e| e.members.interrupted(key))
+    }
+
     /// What the thread `key` does next on its way to EL0. A signal it is given is its own from
-    /// this step on. It asks again after each, and goes on only after [`Next::Nothing`].
+    /// this step on. It asks again after each, and goes on only after [`Next::Nothing`]. With
+    /// [`Next::Leave`] others may be flagged: the end can come of a signal the thread had claimed.
     pub fn next_signal(&mut self, pid: Pid, key: Key) -> Next {
         self.entry_mut(pid)
             .map_or(Next::Leave, |e| e.members.next_signal(key))
@@ -549,8 +577,8 @@ impl<P, S: Copy + BySignal, T: Copy, M> Table<P, S, T, M> {
     }
 
     /// How the thread `key` stands after [`Self::futex_enter`].
-    pub fn futex_state(&self, pid: Pid, key: Key) -> Futex {
-        self.entry(pid)
+    pub fn futex_state(&mut self, pid: Pid, key: Key) -> Futex {
+        self.entry_mut(pid)
             .map_or(Futex::Leaving, |e| e.members.futex_state(key))
     }
 

@@ -543,7 +543,9 @@ extern "C" fn wakes_often(rounds: u64) -> ! {
         COUNTED.fetch_add(n as u32, Ordering::AcqRel);
         // Now and then nobody wakes, and time runs out.
         match round % 64 {
-            0 => sys::sleep_ms(2),
+            0 => {
+                sys::sleep_ms(2);
+            }
             r if r % 8 == 0 => sys::yield_now(),
             _ => random.delay(256),
         }

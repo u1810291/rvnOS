@@ -173,6 +173,7 @@ impl World {
                 assert!(!self.t.must_leave(pid, key) && !self.threads[tid].chosen);
                 self.threads[tid].at = At::FutexSoon(at);
             }
+            Futex::Interrupted => panic!("there are no signals here"),
         }
     }
 

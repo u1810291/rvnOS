@@ -23,7 +23,10 @@ pub(super) fn before_user_return(frame: &mut TrapFrame) {
     loop {
         match PROCS.with(|p| p.next_signal(me.pid, me.key)) {
             Next::Nothing => return,
-            Next::Leave => leave(None),
+            Next::Leave => {
+                wake_flagged(); // it may have ended the process just now
+                leave(None)
+            }
             Next::Handler {
                 signal,
                 entry,

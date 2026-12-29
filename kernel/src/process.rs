@@ -100,14 +100,18 @@ pub mod sys {
     /// write(fd, buf, len): the bytes written, at most 4096 per call to the console. To a pipe all
     /// of them, sleeping while it is full: pieces of up to 4096 bytes enter it whole, never
     /// mixed with another's. `EPIPE` if its end to read is closed; an error after some pieces gives
-    /// the bytes of those instead. `EBADF` for a file or the end to read.
+    /// the bytes of those instead, and so does a signal between two pieces. `EINTR` if the first
+    /// one waits for room and a signal is to be handled. `EBADF` for a file or the end to read.
     pub const WRITE: u64 = 1;
     pub const YIELD: u64 = 2;
+    /// sleep_ms(ms): 0 after at least `ms` milliseconds, at most a minute; `EINTR` before that if
+    /// the thread has a signal to handle. 0 gives the CPU to another thread, as [`YIELD`] does.
     pub const SLEEP_MS: u64 = 3;
     pub const GETPID: u64 = 4;
     /// read_input(buf, max): up to `max` 16-byte events (le16 type, le16 code, le32 value,
     /// le64 microseconds since kernel entry); blocks while there are none. Returns the
-    /// count (0 after a wake-up without events).
+    /// count (0 after a wake-up without events), or `EINTR` if there are none and the thread has a
+    /// signal to handle.
     pub const READ_INPUT: u64 = 5;
     /// display_info(): `width << 32 | height`.
     pub const DISPLAY_INFO: u64 = 6;
@@ -127,7 +131,8 @@ pub mod sys {
     /// open(path, len, flags): a descriptor. `flags` must be 0 (read-only), else `EROFS`.
     pub const OPEN: u64 = 11;
     /// read(fd, buf, len): bytes read, at most 256 KiB per call; 0 at the end of the file. From a
-    /// pipe what is there, sleeping while that is nothing; 0 once its end to write is closed.
+    /// pipe what is there, sleeping while that is nothing; 0 once its end to write is closed;
+    /// `EINTR` if there is nothing and the thread has a signal to handle.
     /// The console is always at its end. `EBADF` for the end to write.
     pub const READ: u64 = 12;
     /// close(fd).
@@ -146,7 +151,8 @@ pub mod sys {
     /// wait(pid, status, flags): the pid of a finished child, which is then removed. `pid` -1
     /// is any child. `status` (0: not wanted) receives a u32: `(code & 0xff) << 8`, or the number
     /// of the signal that ended it, 9 for every process the kernel killed. `flags` 0 sleeps until a
-    /// child finishes; [`WNOHANG`] returns 0 instead.
+    /// child finishes, or gives `EINTR` if none has and the thread has a signal to handle;
+    /// [`WNOHANG`] returns 0 instead.
     pub const WAIT: u64 = 18;
     pub const WNOHANG: u64 = 1;
     /// exec(path, len, args, args_len): replaces the caller's program with the one at `path`,
@@ -182,9 +188,10 @@ pub mod sys {
     /// futex_wait(address, expected, timeout_ms): sleeps if the u32 at `address` is `expected`,
     /// until a [`FUTEX_WAKE`] there chooses this thread, which gives 0. `EAGAIN` if the word is
     /// something else; `ETIMEDOUT` after at least `timeout_ms` milliseconds (0: without
-    /// sleeping; `u64::MAX`: never). `EINVAL` for an address not 4-byte aligned or an `expected`
-    /// over 32 bits, `EFAULT` if the word cannot be read. No other wake-up shows, but the word
-    /// may have changed again since: look at it after every return.
+    /// sleeping; `u64::MAX`: never); `EINTR` if nobody has chosen the thread and it has a signal to
+    /// handle. `EINVAL` for an address not 4-byte aligned or an `expected` over 32 bits, `EFAULT`
+    /// if the word cannot be read. No other wake-up shows, but the word may have changed again
+    /// since: look at it after every return.
     pub const FUTEX_WAIT: u64 = 26;
     /// futex_wake(address, count): wakes up to `count` threads of the process that wait at
     /// `address`, the longest waiting first; returns how many. The word is not looked at.
@@ -198,7 +205,8 @@ pub mod sys {
     pub const DUP: u64 = 29;
     /// kill(pid, signal): sends signal 2, 9, 15 or 17 to a process; 0 only asks whether it may.
     /// `EINVAL` for another number, `ESRCH` if there is no such process, `EPERM` if it is neither
-    /// the caller nor a descendant. A finished child that was not waited for gives 0.
+    /// the caller nor a descendant. A finished child that was not waited for gives 0. The kernel
+    /// sends 17 to the parent of a process that has ended, once `wait` finds it.
     pub const KILL: u64 = 30;
     /// signal_action(signal, handler, restorer): what the process does with signal 2, 15 or 17:
     /// `handler` is 0 for the default, 1 to ignore it, or the address of a function that is called
@@ -811,10 +819,11 @@ fn must_leave(me: Me) -> bool {
     PROCS.with(|p| p.must_leave(me.pid, me.key))
 }
 
-/// [`sched::park`] in a system call that may sleep for long: not if the thread must leave its
-/// process. Whoever says so later leaves a wake-up behind, which `park` does not sleep over.
+/// [`sched::park`] in a system call that may sleep for long: not if the thread is
+/// [`interrupted`]. Whoever makes it so later leaves a wake-up behind, which `park` does not sleep
+/// over.
 pub(crate) fn park() {
-    if !leaving() {
+    if !interrupted() {
         sched::park();
     }
 }
@@ -822,6 +831,13 @@ pub(crate) fn park() {
 /// Whether the calling thread must leave its process.
 pub(crate) fn leaving() -> bool {
     me().is_some_and(must_leave)
+}
+
+/// Whether the call that asks ends with `EINTR` instead of sleeping: the thread must leave its
+/// process, or has a signal to handle, which it takes for itself in this step. Ask only when there
+/// is nothing the call can do at once.
+pub(crate) fn interrupted() -> bool {
+    me().is_some_and(|me| PROCS.with(|p| p.interrupted(me.pid, me.key)))
 }
 
 /// Wakes the threads that a change of the table has flagged. Call after each such change, with
@@ -975,10 +991,7 @@ fn syscall(frame: &mut TrapFrame) {
             sched::yield_now();
             0
         }
-        sys::SLEEP_MS => {
-            sleep(a0.min(60_000));
-            0
-        }
+        sys::SLEEP_MS => sleep(a0.min(60_000)),
         sys::GETPID => current_pid().map_or(sys::EINVAL, |p| p as i64),
         sys::READ_INPUT => read_input(a0, a1),
         sys::DISPLAY_INFO => crate::displays::size().map_or(sys::ENODEV, |(w, h)| {
@@ -1030,19 +1043,23 @@ fn syscall(frame: &mut TrapFrame) {
     frame.x[0] = result as u64;
 }
 
-/// The sleep of `sleep_ms`, cut short when the thread must leave. A wake-up sent just before the
-/// thread sleeps stays with it: `park_timeout` takes it and `sched::sleep_ms` would not.
-fn sleep(ms: u64) {
-    let Some(me) = me().filter(|_| ms != 0) else {
+/// The `sleep_ms` call. A wake-up sent just before the thread sleeps stays with it: `park_timeout`
+/// takes it and `sched::sleep_ms` would not. One for a signal that another thread took only makes
+/// it look again.
+fn sleep(ms: u64) -> i64 {
+    if ms == 0 {
         sched::yield_now();
-        return;
-    };
+        return 0;
+    }
     let freq = kcore::timer::frequency().max(1);
     let until = kcore::timer::counter() + (ms * freq).div_ceil(1000);
-    while !must_leave(me) {
+    loop {
         let left = until.saturating_sub(kcore::timer::counter());
         if left == 0 {
-            break;
+            return 0;
+        }
+        if interrupted() {
+            return sys::EINTR;
         }
         sched::park_timeout((left * 1000).div_ceil(freq));
     }
@@ -1311,7 +1328,8 @@ fn sys_futex_wait(address: u64, expected: u64, timeout_ms: u64) -> Result<i64, i
         // it if it is not asleep yet. Any other wake-up only makes it look again.
         match PROCS.with(|p| p.futex_state(me.pid, me.key)) {
             Futex::Chosen => return Ok(0),
-            Futex::Leaving => return give_up(sys::EINTR),
+            // A waker may choose it until it is off the queue; then the call gives 0 all the same.
+            Futex::Leaving | Futex::Interrupted => return give_up(sys::EINTR),
             Futex::Waiting => {}
         }
         if until == u64::MAX {
@@ -1385,8 +1403,9 @@ fn sys_unmap(addr: u64, len: u64) -> Result<i64, i64> {
     })
 }
 
-/// The `wait` call. It sleeps until a child it may take has finished or it must leave. A child
-/// that is found is this thread's until its status is copied out, so no two threads report it.
+/// The `wait` call. It sleeps until a child it may take has finished, or it must leave or has a
+/// signal to handle. A child that is found is this thread's until its status is copied out, so no
+/// two threads report it.
 fn sys_wait(pid: u64, status_ptr: u64, flags: u64) -> Result<i64, i64> {
     if flags & !sys::WNOHANG != 0 {
         return Err(sys::EINVAL);
@@ -1402,7 +1421,7 @@ fn sys_wait(pid: u64, status_ptr: u64, flags: u64) -> Result<i64, i64> {
         // Looking and asking to be woken is one step, so a child that finishes in between
         // wakes us, and so does whoever ends the process.
         match PROCS.with(|p| p.wait(me.pid, me.key, which, sleep)) {
-            Wait::Leaving => return Err(sys::EINTR),
+            Wait::Leaving | Wait::Interrupted => return Err(sys::EINTR),
             Wait::NoChild => return Err(sys::ECHILD),
             Wait::Running if !sleep => return Ok(0),
             Wait::Running => sched::park(),
@@ -1485,6 +1504,7 @@ pub(crate) fn take_input(max: u64) -> Result<(usize, Vec<u8>), i64> {
         Ok(_) => {}
         Err(crate::inputs::ReadError::NoDevice) => return Err(sys::ENODEV),
         Err(crate::inputs::ReadError::NoMemory) => return Err(sys::ENOMEM),
+        Err(crate::inputs::ReadError::Interrupted) => return Err(sys::EINTR),
     }
     let freq = kcore::timer::frequency();
     let t0 = crate::timeline::entry_counter();

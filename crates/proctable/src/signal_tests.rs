@@ -309,14 +309,176 @@ fn exec_forgets_handlers_and_keeps_the_mask_and_what_waits() {
     assert_eq!(t.next_signal(pid, keys[0]), Next::Leave);
 }
 
+#[test]
+fn a_call_ends_only_for_the_thread_that_has_claimed_the_signal() {
+    let mut t = T::new();
+    let (pid, keys) = process(&mut t, None, 0, 3);
+    t.set_action(pid, Interrupt, HANDLER).unwrap();
+    t.set_action(pid, Terminate, HANDLER).unwrap();
+    assert!(!t.interrupted(pid, keys[0]));
+    t.change_mask(pid, keys[0], Change::Block(only(Interrupt)));
+    t.send(pid, pid, Some(Interrupt)).unwrap();
+    assert!(!t.interrupted(pid, keys[0]), "it blocks the signal");
+    assert!(t.interrupted(pid, keys[1]));
+    assert!(t.interrupted(pid, keys[1]), "still");
+    assert!(!t.interrupted(pid, keys[2]), "one signal ends one call");
+    assert_eq!(t.next_signal(pid, keys[2]), Next::Nothing);
+    // A second one is for the thread that will not block it in a moment.
+    woken(&mut t);
+    t.send(pid, pid, Some(Interrupt)).unwrap();
+    assert_eq!(woken(&mut t), [2]);
+    // The one it claimed comes first, whatever its number.
+    assert!(t.interrupted(pid, keys[2]));
+    assert_eq!(t.next_signal(pid, keys[1]), handler(Interrupt, Set::EMPTY));
+    assert_eq!(t.next_signal(pid, keys[1]), Next::Nothing);
+    t.send(pid, pid, Some(Terminate)).unwrap();
+    assert!(t.interrupted(pid, keys[0]));
+    t.change_mask(pid, keys[0], Change::Replace(Set::EMPTY));
+    t.send(pid, pid, Some(Interrupt)).unwrap();
+    assert_eq!(t.next_signal(pid, keys[0]), handler(Terminate, Set::EMPTY));
+    let both = only(Terminate);
+    assert_eq!(t.next_signal(pid, keys[0]), handler(Interrupt, both));
+    assert!(t.entry(pid).unwrap().members.waiting().is_empty());
+    // Ignored ones never wait, and one whose default ends the process does so at once.
+    t.set_action(pid, Terminate, Action::Default).unwrap();
+    t.change_mask(pid, keys[1], Change::Replace(Set::EMPTY));
+    t.send(pid, pid, Some(ChildExit)).unwrap();
+    assert!(!t.interrupted(pid, keys[1]));
+    t.send(pid, pid, Some(Terminate)).unwrap();
+    assert!(t.interrupted(pid, keys[1]), "it must leave");
+}
+
+#[test]
+fn a_claimed_signal_whose_action_changes() {
+    for (action, next) in [
+        (Action::Ignore, Next::Nothing),
+        (Action::Default, Next::Leave),
+        (HANDLER, handler(Interrupt, Set::EMPTY)),
+    ] {
+        let mut t = T::new();
+        let (pid, keys) = process(&mut t, None, 0, 2);
+        t.set_action(pid, Interrupt, HANDLER).unwrap();
+        t.send(pid, pid, Some(Interrupt)).unwrap();
+        assert!(t.interrupted(pid, keys[0]));
+        woken(&mut t);
+        t.set_action(pid, Interrupt, action).unwrap();
+        assert_eq!(t.next_signal(pid, keys[0]), next);
+        if next == Next::Leave {
+            assert_eq!(woken(&mut t), [1], "the caller knows");
+            assert_eq!(t.next_signal(pid, keys[1]), Next::Leave);
+            t.leave(pid, keys[1], 0);
+            assert_eq!(t.leave(pid, keys[0], 0), Left::Last(BY_SIGNAL + 2));
+        } else {
+            assert_eq!(t.next_signal(pid, keys[0]), Next::Nothing);
+            assert!(!t.interrupted(pid, keys[0]));
+        }
+    }
+}
+
+#[test]
+fn a_claimed_signal_goes_back_if_its_thread_leaves() {
+    let mut t = T::new();
+    let (pid, keys) = process(&mut t, None, 0, 3);
+    t.set_action(pid, Interrupt, HANDLER).unwrap();
+    t.send(pid, pid, Some(Interrupt)).unwrap();
+    assert!(t.interrupted(pid, keys[0]));
+    woken(&mut t);
+    assert_eq!(t.leave(pid, keys[0], 0), Left::Others);
+    let next = woken(&mut t)[0];
+    assert!(t.interrupted(pid, keys[next]));
+    // Driven out by `exec`: the new program gets it, and has no handler.
+    let other = keys[3 - next];
+    assert!(t.begin_exec(pid, other));
+    assert_eq!(t.next_signal(pid, keys[next]), Next::Leave);
+    assert_eq!(t.leave(pid, keys[next], 0), Left::Exec);
+    assert_eq!(t.entry(pid).unwrap().members.waiting(), only(Interrupt));
+    assert_eq!(t.poll_exec(pid, other), Exec::Alone);
+    assert_eq!(t.next_signal(pid, other), Next::Leave);
+    assert_eq!(t.leave(pid, other, 0), Left::Last(BY_SIGNAL + 2));
+}
+
+#[test]
+fn an_ended_child_is_told_with_its_status_there_and_found_first() {
+    let mut t = T::new();
+    let (pid, keys) = process(&mut t, None, 0, 1);
+    let key = keys[0];
+    let child = |t: &mut T| {
+        let (child, keys) = process(t, Some(pid), 9, 1);
+        (child, keys[0])
+    };
+    let end = |t: &mut T, (child, key): (Pid, Key)| {
+        t.leave(child, key, 5);
+        assert!(t.finish(child));
+    };
+    // At the default it interrupts nothing.
+    let a = child(&mut t);
+    assert_eq!(t.wait(pid, key, None, true), Wait::Running);
+    end(&mut t, a);
+    assert_eq!(woken(&mut t), [0]);
+    assert!(!t.interrupted(pid, key));
+    assert_eq!(t.wait(pid, key, None, true), Wait::Finished(a.0, 5));
+    t.remove_child(pid, a.0);
+    // With a handler: the child comes first, and the handler still runs.
+    t.set_action(pid, ChildExit, HANDLER).unwrap();
+    let (a, b) = (child(&mut t), child(&mut t));
+    end(&mut t, a);
+    assert_eq!(t.wait(pid, key, Some(b.0), false), Wait::Running);
+    assert_eq!(t.wait(pid, key, None, true), Wait::Finished(a.0, 5));
+    assert_eq!(t.wait(pid, key, None, true), Wait::Interrupted);
+    assert!(!t.is_waiting(pid), "it does not sleep");
+    assert_eq!(t.next_signal(pid, key), handler(ChildExit, Set::EMPTY));
+    t.remove_child(pid, a.0);
+    assert_eq!(t.wait(pid, key, None, true), Wait::Running);
+    // Nobody is told of an orphan.
+    assert_eq!(t.leave(pid, key, 0), Left::Last(0));
+    assert!(t.finish(pid));
+    end(&mut t, b);
+}
+
+#[test]
+fn a_chosen_futex_waiter_is_not_interrupted() {
+    let mut t = T::new();
+    let (pid, keys) = process(&mut t, None, 0, 1);
+    let key = keys[0];
+    t.set_action(pid, Interrupt, HANDLER).unwrap();
+    assert!(t.futex_enter(pid, key, 64));
+    assert_eq!(t.futex_state(pid, key), Futex::Waiting);
+    t.send(pid, pid, Some(Interrupt)).unwrap();
+    assert_eq!(t.futex_wake(pid, 64, 1), 1);
+    assert_eq!(t.futex_state(pid, key), Futex::Chosen);
+    assert_eq!(t.next_signal(pid, key), handler(Interrupt, Set::EMPTY));
+    t.change_mask(pid, key, Change::Replace(Set::EMPTY));
+    assert!(t.futex_enter(pid, key, 64));
+    t.send(pid, pid, Some(Interrupt)).unwrap();
+    assert_eq!(t.futex_state(pid, key), Futex::Interrupted);
+    // Until it is off the queue it may still be chosen, and must say so.
+    assert_eq!(t.futex_wake(pid, 64, 1), 1);
+    assert!(t.futex_cancel(pid, key));
+    assert_eq!(t.next_signal(pid, key), handler(Interrupt, Set::EMPTY));
+}
+
+/// A call that sleeps.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Call {
+    /// It asks only whether it is interrupted, as a pipe or `sleep_ms` does.
+    Sleep,
+    Wait,
+    Futex,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum At {
     New,
     User,
     /// On its way to EL0.
     Kernel,
-    SleepSoon,
-    Asleep,
+    /// About to look whether it has anything to sleep for.
+    Looks(Call),
+    /// It has looked, and is about to sleep.
+    SleepSoon(Call),
+    Asleep(Call),
+    /// Interrupted, and still on the queue of the futex.
+    GivesUp,
     ExecSoon,
     ExecAsleep,
     Last,
@@ -331,6 +493,9 @@ struct Thread {
     mask: Set,
     /// The masks to go back to, of the handlers it is in.
     handlers: Vec<Set>,
+    claimed: Option<Signal>,
+    /// Its place among those that wait at the futex, until a waker chooses it.
+    entered: Option<usize>,
 }
 
 /// What the table should hold for a process.
@@ -342,6 +507,8 @@ struct Process {
     ending: Option<u32>,
     exec: Option<Key>,
     published: bool,
+    /// Its parent has waited for it.
+    removed: bool,
 }
 
 impl Process {
@@ -369,6 +536,18 @@ struct Seen {
     execs: usize,
     refused: usize,
     by_a_mask: usize,
+    claimed: usize,
+    /// What became of the claimed ones.
+    claims_taken: usize,
+    claims_dropped: usize,
+    claims_ended: usize,
+    put_back: usize,
+    left_last: usize,
+    still_claimed: usize,
+    /// Sent once more while a thread had claimed it.
+    again: usize,
+    children: usize,
+    woken: usize,
 }
 
 struct World {
@@ -409,6 +588,8 @@ impl World {
             token: false,
             mask,
             handlers: Vec::new(),
+            claimed: None,
+            entered: None,
         });
     }
 
@@ -436,6 +617,7 @@ impl World {
             ending: None,
             exec: None,
             published: false,
+            removed: false,
         });
         self.new_thread(pid, key, mask);
     }
@@ -446,6 +628,7 @@ impl World {
             t.pid == p.pid
                 && !matches!(t.at, At::Gone | At::Last)
                 && !t.mask.contains(signal)
+                && t.claimed != Some(signal)
                 && p.exec.is_none_or(|k| k == t.key)
         };
         (0..self.threads.len())
@@ -519,26 +702,35 @@ impl World {
         if signal == Kill {
             p.ending = Some(BY_SIGNAL + 9);
         } else {
-            let again = p.waiting.contains(signal);
-            p.waiting = p.waiting.with(signal);
-            self.seen.sent += usize::from(!again);
+            self.sent(pid, signal);
         }
         self.settle(pid);
+    }
+
+    /// `signal` waits at `pid` now.
+    fn sent(&mut self, pid: Pid, signal: Signal) {
+        let p = self.process(pid);
+        let again = p.waiting.contains(signal);
+        p.waiting = p.waiting.with(signal);
+        self.seen.sent += usize::from(!again);
+        let claims = |t: &Thread| t.pid == pid && t.claimed == Some(signal);
+        self.seen.again += usize::from(self.threads.iter().any(claims));
     }
 
     fn wake_one(&mut self) -> bool {
         let Some(tid) = self.t.next_wake() else {
             return false;
         };
-        let could = self.could_take(tid);
         let t = &mut self.threads[tid];
         t.at = match t.at {
             // The interrupt that `rouse` sends.
             At::User => At::Kernel,
-            // A call that sleeps ends for a thread that has a signal to take or must leave.
-            At::Asleep if could || self.t.must_leave(t.pid, t.key) => At::Kernel,
-            At::Asleep => At::SleepSoon,
-            At::ExecAsleep => At::ExecSoon,
+            At::Asleep(call) => At::Looks(call),
+            // Awake now, and it looks again before it sleeps.
+            At::ExecAsleep => {
+                t.token = true;
+                At::ExecSoon
+            }
             other => {
                 t.token = !matches!(other, At::Gone | At::Last);
                 other
@@ -553,6 +745,149 @@ impl World {
         p.waiting.iter().any(|s| !t.mask.contains(s))
     }
 
+    /// Whether a call of the thread that would sleep now is to end instead. In the model it has
+    /// claimed the signal then.
+    fn interrupted(&mut self, tid: usize) -> bool {
+        let (pid, mask) = (self.threads[tid].pid, self.threads[tid].mask);
+        if self.must_leave(tid) || self.threads[tid].claimed.is_some() {
+            return true;
+        }
+        let p = self.process(pid);
+        let mut free = p.waiting.iter().filter(|&s| !mask.contains(s));
+        let Some(signal) = free.next() else {
+            return false;
+        };
+        assert_eq!(p.effect(signal), 2, "the others do not wait");
+        p.waiting = p.waiting.without(signal);
+        self.threads[tid].claimed = Some(signal);
+        self.seen.claimed += 1;
+        true
+    }
+
+    /// A call looks for what it waits for, and only then whether it is interrupted.
+    fn look_in_call(&mut self, tid: usize, call: Call) {
+        let (pid, key) = (self.threads[tid].pid, self.threads[tid].key);
+        let leaving = self.must_leave(tid);
+        self.threads[tid].at = match call {
+            Call::Sleep => {
+                let ends = self.t.interrupted(pid, key);
+                assert_eq!(ends, self.interrupted(tid));
+                if ends {
+                    At::Kernel
+                } else {
+                    At::SleepSoon(call)
+                }
+            }
+            Call::Futex => {
+                let state = self.t.futex_state(pid, key);
+                let want = if self.threads[tid].entered.is_none() {
+                    Futex::Chosen
+                } else if leaving {
+                    Futex::Leaving
+                } else if self.interrupted(tid) {
+                    Futex::Interrupted
+                } else {
+                    Futex::Waiting
+                };
+                assert_eq!(state, want);
+                match state {
+                    Futex::Chosen => At::Kernel,
+                    Futex::Waiting => At::SleepSoon(call),
+                    _ => At::GivesUp,
+                }
+            }
+            Call::Wait => {
+                let found = self.t.wait(pid, key, None, true);
+                let children = |p: &&Process| p.parent == Some(pid) && !p.removed;
+                let mut children = self.processes.iter().filter(children);
+                let some = children.clone().next().is_some();
+                let finished = children.any(|p| p.published);
+                match found {
+                    Wait::Finished(child, status) => {
+                        assert!(finished && !leaving);
+                        assert!(self.t.remove_child(pid, child).is_some());
+                        let child = self.process(child);
+                        assert_eq!(child.ending, Some(status));
+                        child.removed = true;
+                        self.seen.children += 1;
+                        At::Kernel
+                    }
+                    Wait::Leaving => {
+                        assert!(leaving);
+                        At::Kernel
+                    }
+                    Wait::NoChild => {
+                        assert!(!some && !leaving);
+                        At::Kernel
+                    }
+                    found => {
+                        assert!(some && !finished && !leaving);
+                        let ends = self.interrupted(tid);
+                        assert_eq!(found == Wait::Interrupted, ends);
+                        if ends {
+                            At::Kernel
+                        } else {
+                            At::SleepSoon(call)
+                        }
+                    }
+                }
+            }
+        };
+        self.settle(pid);
+    }
+
+    /// Wakes those that wait at the futex, the first ones first.
+    fn wake_futex(&mut self, pid: Pid, count: usize) {
+        let mut waiting: Vec<(usize, usize)> = (0..self.threads.len())
+            .filter(|&i| self.threads[i].pid == pid)
+            .filter_map(|i| Some((self.threads[i].entered?, i)))
+            .collect();
+        waiting.sort_unstable();
+        waiting.truncate(count);
+        assert_eq!(self.t.futex_wake(pid, 64, count), waiting.len());
+        for (_, i) in waiting {
+            self.threads[i].entered = None;
+        }
+    }
+
+    /// The step on the way to EL0 for a thread that has claimed `signal`; whether that was all.
+    fn look_claimed(&mut self, tid: usize, signal: Signal, next: Next) -> bool {
+        let pid = self.threads[tid].pid;
+        self.threads[tid].claimed = None;
+        match self.process(pid).effect(signal) {
+            0 => {
+                self.seen.claims_dropped += 1;
+                return false;
+            }
+            1 => {
+                assert_eq!(next, Next::Leave);
+                self.process(pid).ending = Some(u32::by_signal(signal));
+                self.seen.claims_ended += 1;
+                self.leave(tid);
+            }
+            _ => {
+                let t = &mut self.threads[tid];
+                let mask = t.mask;
+                t.handlers.push(mask);
+                t.mask = mask.with(signal);
+                self.seen.claims_taken += 1;
+                self.seen.taken += 1;
+                let Action::Handler { entry, restorer } = *self.process(pid).action(signal) else {
+                    unreachable!()
+                };
+                let want = Next::Handler {
+                    signal,
+                    entry,
+                    restorer,
+                    mask,
+                };
+                assert_eq!(next, want, "the claimed one comes first");
+                self.settle(pid);
+            }
+        }
+        true
+    }
+
     /// The table's one step on the way to EL0.
     fn look(&mut self, tid: usize) {
         let (pid, key, mask) = {
@@ -561,6 +896,11 @@ impl World {
         };
         let leaving = self.must_leave(tid);
         let next = self.t.next_signal(pid, key);
+        if let Some(signal) = self.threads[tid].claimed.filter(|_| !leaving)
+            && self.look_claimed(tid, signal, next)
+        {
+            return;
+        }
         assert_eq!(next == Next::Leave, leaving, "whether to leave comes first");
         let first = self
             .process(pid)
@@ -610,12 +950,22 @@ impl World {
         let (pid, key) = (self.threads[tid].pid, self.threads[tid].key);
         self.cause += 1;
         let otherwise = self.cause;
+        assert_eq!(self.threads[tid].entered, None, "still on a queue");
+        let claimed = self.threads[tid].claimed.take();
         self.threads[tid].at = match self.t.leave(pid, key, otherwise) {
             Left::Last(status) => {
+                self.seen.left_last += usize::from(claimed.is_some());
                 assert_eq!(status, *self.process(pid).ending.get_or_insert(otherwise));
                 At::Last
             }
-            _ => At::Gone,
+            _ => {
+                if let Some(signal) = claimed {
+                    self.seen.put_back += 1;
+                    let p = self.process(pid);
+                    p.waiting = p.waiting.with(signal);
+                }
+                At::Gone
+            }
         };
         self.settle(pid);
     }
@@ -650,14 +1000,23 @@ impl World {
                 assert_eq!(self.t.begin(key, tid), Some((pid, ())));
                 self.threads[tid].at = At::Kernel;
             }
+            // Others get their turn between a claim and the way to EL0: that is what matters here.
+            At::Kernel if self.threads[tid].claimed.is_some() && self.random(8) != 0 => {}
             At::Kernel => self.look(tid),
             At::User => self.call(tid),
-            At::SleepSoon => {
+            At::Looks(call) => self.look_in_call(tid, call),
+            At::SleepSoon(call) => {
                 self.threads[tid].at = if core::mem::take(&mut self.threads[tid].token) {
-                    At::Kernel
+                    At::Looks(call)
                 } else {
-                    At::Asleep
+                    At::Asleep(call)
                 }
+            }
+            At::GivesUp => {
+                let chosen = self.threads[tid].entered.take().is_none();
+                assert_eq!(self.t.futex_cancel(pid, key), chosen);
+                self.seen.woken += usize::from(chosen);
+                self.threads[tid].at = At::Kernel;
             }
             At::ExecSoon => {
                 if core::mem::take(&mut self.threads[tid].token) {
@@ -669,13 +1028,21 @@ impl World {
             At::Last => {
                 assert!(self.t.finish(pid));
                 self.process(pid).published = true;
+                let parent = self.process(pid).parent;
+                if let Some(parent) = parent.filter(|&p| self.process(p).ending.is_none()) {
+                    self.sent(parent, ChildExit);
+                    self.settle(parent);
+                }
                 for p in &mut self.processes {
                     p.parent = p.parent.filter(|&parent| parent != pid);
                 }
                 while self.t.collect().is_some() {}
                 self.threads[tid].at = At::Gone;
             }
-            At::Asleep | At::ExecAsleep | At::Gone => {}
+            // Its time is over.
+            At::Asleep(Call::Sleep) if self.random(4) == 0 => self.threads[tid].at = At::Kernel,
+            At::Asleep(Call::Futex) if self.random(4) == 0 => self.threads[tid].at = At::GivesUp,
+            At::Asleep(_) | At::ExecAsleep | At::Gone => {}
         }
     }
 
@@ -704,7 +1071,7 @@ impl World {
                 return;
             }
         }
-        match self.random(40) {
+        match self.random(48) {
             0..=9 => {
                 let known: Vec<Pid> = self.processes.iter().map(|p| p.pid).collect();
                 let recent = known.len().min(8);
@@ -745,7 +1112,22 @@ impl World {
                     self.change_mask(tid, Change::Replace(mask));
                 }
             }
-            28..=31 => self.threads[tid].at = At::SleepSoon,
+            28..=31 | 40..=43 => {
+                let call = [Call::Sleep, Call::Wait, Call::Futex][self.random(3)];
+                if call == Call::Futex {
+                    assert_eq!(self.t.futex_enter(pid, key, 64), !self.must_leave(tid));
+                    if self.must_leave(tid) {
+                        return;
+                    }
+                    self.cause += 1;
+                    self.threads[tid].entered = Some(self.cause as usize);
+                }
+                self.threads[tid].at = At::Looks(call);
+            }
+            44 | 45 => {
+                let count = 1 + self.random(2);
+                self.wake_futex(pid, count);
+            }
             32..=34 => {
                 let mask = self.threads[tid].mask;
                 if let Ok(new) = self.t.add(pid, key, (), 0, 5) {
@@ -783,7 +1165,7 @@ impl World {
             }
             for signal in p.waiting.iter() {
                 let takers = self.takers(p, signal);
-                let looks = |&i: &usize| !matches!(self.threads[i].at, At::User | At::Asleep);
+                let looks = |&i: &usize| !matches!(self.threads[i].at, At::User | At::Asleep(_));
                 assert!(
                     takers.is_empty() || takers.iter().any(looks),
                     "{signal:?} waits and {takers:?} sleep on"
@@ -791,8 +1173,20 @@ impl World {
             }
         }
         for (tid, t) in self.threads.iter().enumerate() {
-            if matches!(t.at, At::User | At::Asleep | At::ExecAsleep) {
+            if matches!(t.at, At::User | At::Asleep(_) | At::ExecAsleep) {
                 assert!(!self.must_leave(tid), "{tid} was not told to leave");
+                assert_eq!(t.claimed, None, "{tid} keeps a signal");
+            }
+            match t.at {
+                At::Asleep(Call::Futex) => assert!(t.entered.is_some(), "{tid} was chosen"),
+                At::Asleep(Call::Wait) => assert!(
+                    !self
+                        .processes
+                        .iter()
+                        .any(|p| p.parent == Some(t.pid) && p.published && !p.removed),
+                    "{tid} sleeps beside a finished child"
+                ),
+                _ => {}
             }
         }
     }
@@ -833,12 +1227,13 @@ fn run(seed: u64) -> Seen {
             w.check();
         }
     }
+    w.seen.still_claimed = w.threads.iter().filter(|t| t.claimed.is_some()).count();
     w.seen
 }
 
 #[test]
 fn random_interleavings_give_each_signal_to_one_thread_that_wants_it() {
-    let mut sum = [0; 7];
+    let mut sum = [0; 16];
     for seed in 1..400u64 {
         let s = run(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         let seen = [
@@ -849,12 +1244,26 @@ fn random_interleavings_give_each_signal_to_one_thread_that_wants_it() {
             s.execs,
             s.refused,
             s.by_a_mask,
+            s.claimed,
+            s.claims_taken,
+            s.claims_dropped,
+            s.claims_ended,
+            s.put_back,
+            s.left_last,
+            s.again,
+            s.children,
+            s.woken,
         ];
-        assert!(s.taken <= s.sent);
+        assert!(s.taken <= s.sent + s.put_back);
+        // None is lost: the rest is still claimed as the run stops.
+        let done = s.claims_taken + s.claims_dropped + s.claims_ended + s.put_back + s.left_last;
+        assert_eq!(done + s.still_claimed, s.claimed);
         for (sum, n) in sum.iter_mut().zip(seen) {
             *sum += n;
         }
     }
-    let least = [8000, 6000, 2000, 50, 300, 2000, 1000];
+    let least = [
+        8000, 6000, 2000, 50, 300, 2000, 1000, 1000, 800, 10, 1, 100, 5, 200, 200, 100,
+    ];
     assert!(sum.iter().zip(least).all(|(&n, l)| n > l), "{sum:?}");
 }

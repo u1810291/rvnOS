@@ -167,6 +167,20 @@ tests in `crates/signal`. Who takes a signal has host tests in `crates/proctable
 with bad arguments. With `threads=1`, and in these programs always, a process has one thread: which of several threads takes
 a signal is only tested on the host until the row `signal-threads`.
 
+Step 2 adds three rows, each with the children on another CPU and on the same one, and with `threads=1`:
+
+- `signal-sleep`: 400 signals for each of `wait`, `sleep_ms`, `futex_wait` (with and without a time limit), a pipe's `read`
+  and `write`, and a write of 64 KiB under way, sent from 100 µs before the call to 100 µs into it. The handler runs once
+  and the call gives `EINTR` or its result; the long write gives whole pieces and loses no byte. A call of over 2 s fails.
+  Data that is there and a futex waiter that was chosen come before `EINTR`; ignored and blocked signals end no call; of two
+  threads that sleep one goes on. `read_input` with an input device.
+- `signal-child`: a handler for signal 17 finds 32 children that end at once or one by one, each once, and always a status.
+  Not handled, the signal ends no `wait`; a finished child comes before `EINTR`.
+- `signal-family`: the table "Fork, exec, spawn, threads" of the design, and `kill` on a parent, a sibling and an orphan.
+
+The random interleavings on the host have calls that sleep, claims, and threads that leave with one. With `threads=1` the parts
+with two threads are left out. On one CPU a signal hardly ever comes between a call's look and its sleep.
+
 Three deliberate mistakes, one at a time (2026-12-29, four CPUs, HVF, one run each):
 
 | Mistake | Caught by |
@@ -174,6 +188,16 @@ Three deliberate mistakes, one at a time (2026-12-29, four CPUs, HVF, one run ea
 | `signal_return` does not restore x30 | `signal-registers` |
 | q0 to q31 are not saved in the frame | `signal-registers` |
 | No new look at the waiting signals after a mask change | host tests, `signal-basic` |
+
+Five more for step 2, in the same way:
+
+| Mistake | Caught by |
+|---|---|
+| `EINTR` without claiming the signal | host tests; `signal-sleep` in 1 of 5 boots, while its two-thread part was still being changed |
+| A thread leaves with its claimed signal | host tests only |
+| `wait` prefers `EINTR` to a finished child | host tests, `signal-child` |
+| The signal for a child is sent before its status is there | `signal-child` |
+| A thread that has claimed a signal is chosen for the next of the same | host tests only |
 
 Six boots of the benchmarks before and after, alternating (one CPU, HVF): `getpid` 56.6 and 56.1 ns, a yield between two
 processes 321.7 and 318.7 ns; no difference beyond the noise.

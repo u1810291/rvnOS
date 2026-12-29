@@ -372,7 +372,8 @@ pub mod sys {
 
     /// Sleeps while `word` is `expected`, until [`futex_wake`] chooses this thread: 0. Otherwise
     /// `EAGAIN`, the word is something else, or `ETIMEDOUT`, at least `timeout_ms` milliseconds
-    /// have passed (0: without sleeping). Look at the word again after every return.
+    /// have passed (0: without sleeping), or `EINTR`, this thread has handled a signal. Look at the
+    /// word again after every return.
     pub fn futex_wait(word: &AtomicU32, expected: u32, timeout_ms: u64) -> i64 {
         futex_wait_raw(word.as_ptr() as u64, expected.into(), timeout_ms)
     }
@@ -397,7 +398,8 @@ pub mod sys {
     pub const ANY: i64 = -1;
 
     /// Sleeps until the child `pid` (or [`ANY`]) has finished and removes it: its pid and
-    /// status word (see [`exited`], [`killed`]).
+    /// status word (see [`exited`], [`killed`]). `EINTR` if none has and this thread has handled a
+    /// signal.
     pub fn wait(pid: i64) -> Result<(u64, u32), i64> {
         let mut status = 0u32;
         let r = wait_raw(pid as u64, core::ptr::from_mut(&mut status) as u64, 0);
@@ -443,8 +445,10 @@ pub mod sys {
         syscall(YIELD, 0, 0, 0);
     }
 
-    pub fn sleep_ms(ms: u64) {
-        syscall(SLEEP_MS, ms, 0, 0);
+    /// Sleeps for at least `ms` milliseconds, at most a minute: 0, or `EINTR` if the thread has
+    /// handled a signal before that. Only a program with handlers need look at the result.
+    pub fn sleep_ms(ms: u64) -> i64 {
+        syscall(SLEEP_MS, ms, 0, 0)
     }
 
     /// The virtual counter, in ticks of `clock_frequency`.
@@ -472,7 +476,8 @@ pub mod sys {
     }
 
     /// Fills `events` (at most 32 are used); blocks while none are queued. Returns the count
-    /// (possibly 0 after a wake-up) or a negative error (`ENODEV`: no input device).
+    /// (possibly 0 after a wake-up) or a negative error (`ENODEV`: no input device, `EINTR`: a
+    /// signal was handled).
     pub fn read_input(events: &mut [InputEvent]) -> i64 {
         let mut raw = [0u8; 16 * 32];
         let max = events.len().min(32);
@@ -516,11 +521,7 @@ pub struct Console;
 
 impl fmt::Write for Console {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        if sys::write(s.as_bytes()) < 0 {
-            Err(fmt::Error)
-        } else {
-            Ok(())
-        }
+        write_all(1, s.as_bytes()).map_err(|_| fmt::Error)
     }
 }
 
@@ -541,11 +542,12 @@ macro_rules! eprintln {
     }};
 }
 
-/// Writes all of `bytes` to `fd`, in as many calls as that takes.
+/// Writes all of `bytes` to `fd`, in as many calls as that takes. It goes on after a signal.
 pub fn write_all(fd: u64, mut bytes: &[u8]) -> Result<(), i64> {
     while !bytes.is_empty() {
         match sys::write_to(fd, bytes) {
             0 => return Err(sys::EIO), // it would go on for ever
+            sys::EINTR => {}
             n if n < 0 => return Err(n),
             n => bytes = bytes.get(n as usize..).unwrap_or_default(),
         }

@@ -1,10 +1,13 @@
 //! Signals (kernel/src/fstest/signal.rs starts it; keep the modes in sync). Every mode exits with 0,
 //! or with the number of the first check that failed.
 //!
-//! basic: every call, refusal and default, masks, handlers in handlers, and who may signal whom.
+//! basic: every call, refusal and default, masks, handlers in handlers.
 //! soon N: how long a signal takes to a child that never enters the kernel. registers N: a child
 //! checks all its registers while N signals arrive whose handler overwrites them. frames N SEED: N
-//! children return from a handler with a frame the kernel should not trust.
+//! children return from a handler with a frame the kernel should not trust. sleep N CPUS: N signals to
+//! a child in each call that sleeps, at every moment. child N: the signal for ended children. family:
+//! what fork, exec, spawn and threads take over, and who may signal whom; kept, kept-end and fresh
+//! are the programs it starts.
 
 #![no_std]
 #![no_main]
@@ -14,7 +17,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use signal::Frame;
 use ulib::mem::{Mapping, Mover};
 use ulib::signal::{ALL, CHILD_EXIT, INTERRUPT, KILL, TERMINATE, bit};
-use ulib::{eprintln, println, signal as sig, sys};
+use ulib::{eprintln, println, signal as sig, sys, thread};
 
 ulib::entry!(main);
 
@@ -48,6 +51,23 @@ fn main() -> i64 {
         Some(b"soon") => soon(number()),
         Some(b"registers") => registers(number() as u32),
         Some(b"frames") => frames(number(), number()),
+        Some(b"sleep") => sleeping(number(), number()),
+        Some(b"child") => children(number()),
+        Some(b"family") => all_of(&[
+            family,
+            siblings,
+            taken_over,
+            fork_in_handler,
+            kept_over_exec,
+            fresh_when_spawned,
+            shared_by_threads,
+        ]),
+        Some(b"kept") => kept(),
+        Some(b"kept-end") => {
+            sig::unblock(ALL);
+            0
+        }
+        Some(b"fresh") => fresh(),
         _ => 99,
     }
 }
@@ -93,16 +113,14 @@ fn in_child(f: impl FnOnce() -> i64) -> i64 {
     }
 }
 
+/// Runs `parts` until one fails, and gives its number.
+fn all_of(parts: &[fn() -> i64]) -> i64 {
+    let results = parts.iter().map(|part| part());
+    results.into_iter().find(|&code| code != 0).unwrap_or(0)
+}
+
 fn basic() -> i64 {
-    for part in [
-        refusals, defaults, masks, actions, nesting, family, taken_over,
-    ] {
-        let failed = part();
-        if failed != 0 {
-            return failed;
-        }
-    }
-    0
+    all_of(&[refusals, defaults, masks, actions, nesting])
 }
 
 fn refusals() -> i64 {
@@ -660,14 +678,21 @@ fn hold(signals: u32, ready: u32) -> i64 {
             want[ARGUMENT] = STILL.as_ptr() as u64;
             want[1] = 5;
             want[2] = 1;
-            sys::ETIMEDOUT as u64
+            0 // looked at below
         } else {
             want[0] = 1 + r.below(100_000);
             want[8] = sys::GETPID;
             me
         };
         signaler_hold(&want, &mut got);
-        want[0] = result;
+        let taken = handled(INTERRUPT) + handled(TERMINATE);
+        // The time may be over just before the signal comes.
+        let interrupted = taken > 0 && got[0] == sys::EINTR as u64;
+        want[0] = match sleeps {
+            true if interrupted => got[0],
+            true => sys::ETIMEDOUT as u64,
+            false => result,
+        };
         want[ARGUMENT] = got[ARGUMENT];
         want[ARGUMENT + 1] = got[ARGUMENT + 1];
         for (i, (got, want)) in got.iter().zip(&want).enumerate() {
@@ -679,7 +704,6 @@ fn hold(signals: u32, ready: u32) -> i64 {
                 return 21;
             }
         }
-        let taken = handled(INTERRUPT) + handled(TERMINATE);
         *(if sleeps { &mut in_call } else { &mut running }) += taken;
     }
     println!("signaler: registers kept over {running} signals while it ran and {in_call} in calls");
@@ -706,7 +730,9 @@ fn registers(signals: u32) -> i64 {
             }
         }
         match sys::try_wait(child) {
-            Ok(None) => sys::sleep_ms(1),
+            Ok(None) => {
+                sys::sleep_ms(1);
+            }
             Ok(Some((_, status))) => {
                 expect!(3, status, 0);
                 return 0;
@@ -925,5 +951,923 @@ fn frames(rounds: u64, seed: u64) -> i64 {
         "signaler: {rounds} hostile frames: {} children went on, {} faulted, {} ended otherwise, {} were killed after {VICTIM_MS} ms",
         ends.went_on, ends.faulted, ends.other, ends.too_long
     );
+    0
+}
+
+/// No call here may take longer: a sleep that stays.
+const LIMIT_MS: u64 = 2000;
+/// The time of a sleep that nothing ends early.
+const NAP_MS: u64 = 2;
+/// How far before and after the call a signal is sent.
+const SWEEP_US: u64 = 100;
+/// A piece of a `write` to a pipe, and what a pipe holds (kernel/src/pipe.rs).
+const PIECE: usize = 4096;
+const CAPACITY: usize = 4 * PIECE;
+const THREAD_STACK: u64 = 64 << 10;
+
+fn ms_since(from: u64) -> u64 {
+    (sys::clock_ticks() - from) * 1000 / sys::clock_frequency().max(1)
+}
+
+/// Lets `share` of `of` parts of the sweep go by without giving the CPU away.
+fn pause(share: u64, of: u64) {
+    let ticks = SWEEP_US * sys::clock_frequency() / 1_000_000;
+    let until = sys::clock_ticks() + ticks * share / of.max(1);
+    while sys::clock_ticks() < until {
+        core::hint::spin_loop();
+    }
+}
+
+/// The pauses of round `round`: of the one that makes the call, then of the one that sends the
+/// signal. From a signal long before the call to one long after it.
+fn sweep(round: u64, rounds: u64) -> (u64, u64) {
+    let middle = rounds / 2;
+    (middle.saturating_sub(round), round.saturating_sub(middle))
+}
+
+/// Waits until `word` holds `value`; whether it does in time. Not by a call that sleeps for long:
+/// those are what is tested.
+fn becomes(word: &AtomicU32, value: u32) -> bool {
+    let from = sys::clock_ticks();
+    while word.load(Ordering::Acquire) != value {
+        if ms_since(from) > LIMIT_MS {
+            return false;
+        }
+        sys::yield_now();
+    }
+    true
+}
+
+/// The calls that sleep, each in a process of its own.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Call {
+    Wait,
+    SleepMs,
+    FutexForEver,
+    FutexLimited,
+    PipeRead,
+    PipeWrite,
+}
+
+const CALLS: [Call; 6] = [
+    Call::Wait,
+    Call::SleepMs,
+    Call::FutexForEver,
+    Call::FutexLimited,
+    Call::PipeRead,
+    Call::PipeWrite,
+];
+
+/// What the call waits for: a child, a word, the ends of a pipe.
+static AWAITED: AtomicU64 = AtomicU64::new(0);
+static WORD: AtomicU32 = AtomicU32::new(0);
+static READER: AtomicU32 = AtomicU32::new(0);
+static WRITER: AtomicU32 = AtomicU32::new(0);
+
+impl Call {
+    fn make(self) -> i64 {
+        let fd = |end: &AtomicU32| end.load(Ordering::Relaxed).into();
+        match self {
+            Self::Wait => match sys::wait(AWAITED.load(Ordering::Relaxed) as i64) {
+                Ok((pid, _)) => pid as i64,
+                Err(errno) => errno,
+            },
+            Self::SleepMs => sys::sleep_ms(NAP_MS),
+            Self::FutexForEver => sys::futex_wait(&WORD, 5, sys::FOREVER),
+            Self::FutexLimited => sys::futex_wait(&WORD, 5, 2 * LIMIT_MS),
+            Self::PipeRead => sys::read(fd(&READER), &mut [0]),
+            Self::PipeWrite => sys::write_to(fd(&WRITER), &[7]),
+        }
+    }
+
+    /// What it gives if it is not interrupted: the handler has seen to it, or the time is over.
+    fn result(self) -> i64 {
+        match self {
+            Self::Wait => AWAITED.load(Ordering::Relaxed) as i64,
+            Self::SleepMs => 0,
+            Self::FutexForEver | Self::FutexLimited => sys::EAGAIN,
+            Self::PipeRead | Self::PipeWrite => 1,
+        }
+    }
+
+    /// Makes the next call sleep.
+    fn prepare(self, round: u64, ready: u32) -> i64 {
+        match self {
+            Self::Wait => {
+                let child = sys::fork();
+                if child == 0 {
+                    // The parent's parent waits for the end of this pipe.
+                    sys::close(ready.into());
+                    sys::sleep_ms(60_000);
+                    sys::exit(0);
+                }
+                expect!(150, child > 0, true);
+                AWAITED.store(child as u64, Ordering::Relaxed);
+            }
+            Self::FutexForEver | Self::FutexLimited => WORD.store(5, Ordering::Relaxed),
+            Self::PipeWrite if round == 0 => {
+                let full = sys::write_to(WRITER.load(Ordering::Relaxed).into(), &[0; CAPACITY]);
+                expect!(151, full, CAPACITY as i64);
+            }
+            _ => {}
+        }
+        0
+    }
+}
+
+/// Brings about what every call here waits for. So one that begins after it does not sleep.
+extern "C" fn fulfil(signal: u64, _: u64) {
+    count(signal, 0);
+    WORD.store(6, Ordering::Relaxed);
+    sys::futex_wake(&WORD, 1);
+    let child = AWAITED.load(Ordering::Relaxed);
+    if child != 0 {
+        sys::kill(child, KILL);
+    }
+}
+
+extern "C" fn fill(signal: u64, _: u64) {
+    count(signal, 0);
+    sys::write_to(WRITER.load(Ordering::Relaxed).into(), &[7]);
+}
+
+extern "C" fn drain(signal: u64, _: u64) {
+    count(signal, 0);
+    sys::read(READER.load(Ordering::Relaxed).into(), &mut [0]);
+}
+
+/// The child that makes `call` once a round, and says so before in the pipe `ready`.
+fn sleeper(call: Call, rounds: u64, ready: u32) -> i64 {
+    let Ok((reader, writer)) = sys::pipe() else {
+        return 140;
+    };
+    READER.store(reader, Ordering::Relaxed);
+    WRITER.store(writer, Ordering::Relaxed);
+    let handler = match call {
+        Call::PipeRead => fill,
+        Call::PipeWrite => drain,
+        _ => fulfil,
+    };
+    sig::handle(INTERRUPT, handler);
+    let mut interrupted = 0;
+    for round in 0..rounds {
+        let failed = call.prepare(round, ready);
+        if failed != 0 {
+            return failed;
+        }
+        number_to(ready, 1);
+        if round % 8 == 7 {
+            // On one CPU the signal else never comes before the call.
+            sys::yield_now();
+        }
+        pause(sweep(round, rounds).0, rounds / 2);
+        let from = sys::clock_ticks();
+        let result = call.make();
+        let took = ms_since(from);
+        // One that comes after the end of a short sleep.
+        expect!(141, becomes(&HANDLED[INTERRUPT as usize], 1), true);
+        expect!(142, handled(INTERRUPT), 1);
+        expect!(143, took < LIMIT_MS, true);
+        if result == sys::EINTR {
+            interrupted += 1;
+            // The handler ran after the call was over. Now there is a result.
+            expect!(144, call.make(), call.result());
+        } else {
+            expect!(145, result, call.result());
+            expect!(146, call != Call::SleepMs || took >= NAP_MS, true);
+        }
+    }
+    println!("signaler: {call:?}: {interrupted} of {rounds} signals interrupted the call");
+    expect!(147, interrupted > 0, true);
+    0
+}
+
+/// Runs `child` in a process, which writes a number to the pipe it is given before each round, and
+/// `round` after each of those. The end of the child, or a number of its own.
+fn with_child(
+    rounds: u64,
+    child: impl FnOnce(u32) -> i64,
+    mut round: impl FnMut(u64, u64) -> i64,
+) -> i64 {
+    let Ok((reader, writer)) = sys::pipe() else {
+        return 200;
+    };
+    let pid = sys::fork();
+    if pid == 0 {
+        sys::close(reader.into());
+        handled(INTERRUPT);
+        sys::exit(child(writer));
+    }
+    expect!(201, pid > 0, true);
+    sys::close(writer.into());
+    for i in 0..rounds {
+        if number_from(reader) != 1 {
+            break; // it has failed and says why
+        }
+        let failed = round(pid as u64, i);
+        if failed != 0 {
+            sys::kill(pid as u64, KILL);
+            end_of(pid);
+            return failed;
+        }
+    }
+    let end = end_of(pid);
+    sys::close(reader.into());
+    end
+}
+
+fn sleeping(rounds: u64, cpus: u64) -> i64 {
+    for call in CALLS {
+        let end = with_child(
+            rounds,
+            |ready| sleeper(call, rounds, ready),
+            |child, round| {
+                pause(sweep(round, rounds).1, rounds / 2);
+                expect!(202, sig::send(child, INTERRUPT), 0);
+                0
+            },
+        );
+        if end != 0 {
+            eprintln!("signaler: {call:?}: {end}");
+            return end;
+        }
+    }
+    for part in [long_write, data_first, chosen_first] {
+        let failed = part(rounds);
+        if failed != 0 {
+            return failed;
+        }
+    }
+    match all_of(&[read_input, not_interrupted, others_sleep_on]) {
+        0 => one_call_each(cpus),
+        failed => failed,
+    }
+}
+
+/// What a long `write` sends, whole pieces, with no two the same.
+const LONG: usize = 16 * PIECE;
+static PATTERN: [u8; LONG] = {
+    let mut bytes = [0; LONG];
+    let mut i = 0;
+    while i < LONG {
+        bytes[i] = (i % 251 + i / PIECE) as u8;
+        i += 1;
+    }
+    bytes
+};
+
+/// A signal while a long write is under way, after any part of it was read.
+fn long_write(rounds: u64) -> i64 {
+    let Ok((reader, writer)) = sys::pipe() else {
+        return 210;
+    };
+    let child = |ready| {
+        sig::handle(INTERRUPT, count);
+        let mut short = 0;
+        for _ in 0..rounds {
+            number_to(ready, 1);
+            let mut taken = 0;
+            let mut done = 0;
+            while done < LONG {
+                let from = sys::clock_ticks();
+                let n = sys::write_to(writer.into(), &PATTERN[done..]);
+                expect!(160, ms_since(from) < LIMIT_MS, true);
+                taken += handled(INTERRUPT);
+                if n == sys::EINTR {
+                    // The first piece had no room.
+                    expect!(161, taken, 1);
+                    continue;
+                }
+                expect!(162, (n > 0, n % PIECE as i64), (true, 0));
+                done += n as usize;
+                if done < LONG {
+                    expect!(163, taken, 1);
+                    short += 1;
+                }
+            }
+            if taken == 0 {
+                expect!(164, becomes(&HANDLED[INTERRUPT as usize], 1), true);
+                taken = handled(INTERRUPT);
+            }
+            expect!(165, taken, 1);
+        }
+        println!("signaler: {short} of {rounds} signals ended a write of {LONG} bytes early");
+        expect!(166, short > 0, true);
+        0
+    };
+    let end = with_child(rounds, child, |child, round| {
+        let before = LONG * round as usize / rounds as usize;
+        let mut buf = [0; PIECE];
+        let mut done = 0;
+        let mut sent = false;
+        while done < LONG {
+            if !sent && done >= before {
+                pause(round % 8, 8);
+                expect!(211, sig::send(child, INTERRUPT), 0);
+                sent = true;
+            }
+            let want = if sent { LONG - done } else { before - done }.min(PIECE);
+            let n = sys::read(reader.into(), &mut buf[..want]);
+            expect!(212, n > 0, true);
+            let n = n as usize;
+            expect!(213, buf[..n] == PATTERN[done..done + n], true);
+            done += n;
+        }
+        0
+    });
+    sys::close(reader.into());
+    sys::close(writer.into());
+    expect!(214, end, 0);
+    0
+}
+
+/// A byte, then the signal: the call finds the byte whenever it looks.
+fn data_first(rounds: u64) -> i64 {
+    let Ok((reader, writer)) = sys::pipe() else {
+        return 220;
+    };
+    let child = |ready| {
+        sig::handle(INTERRUPT, count);
+        for round in 0..rounds {
+            number_to(ready, 1);
+            pause(sweep(round, rounds).0, rounds / 2);
+            expect!(170, sys::read(reader.into(), &mut [0]), 1);
+            expect!(171, becomes(&HANDLED[INTERRUPT as usize], 1), true);
+            handled(INTERRUPT);
+        }
+        0
+    };
+    let end = with_child(rounds, child, |child, round| {
+        pause(sweep(round, rounds).1, rounds / 2);
+        expect!(221, sys::write_to(writer.into(), &[7]), 1);
+        expect!(222, sig::send(child, INTERRUPT), 0);
+        0
+    });
+    sys::close(reader.into());
+    sys::close(writer.into());
+    expect!(223, end, 0);
+    0
+}
+
+/// Ids of the threads made here, 0 once they have ended.
+static IDS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+static ROUND: AtomicU32 = AtomicU32::new(0);
+static STOP: AtomicU32 = AtomicU32::new(0);
+
+/// `None` if the kernel gives this program no second thread.
+fn with_thread(which: usize, entry: extern "C" fn(u64) -> !, arg: u64) -> Option<Mapping> {
+    let stack = Mapping::new(THREAD_STACK).ok()?;
+    match thread::spawn_joinable(entry, &stack, arg, &IDS[which]) {
+        Ok(_) => Some(stack),
+        Err(_) => {
+            println!("signaler: no second thread, so nothing with threads");
+            None
+        }
+    }
+}
+
+/// Wakes the main thread at the futex each round, then sends it the signal.
+extern "C" fn waker(rounds: u64) -> ! {
+    for round in 0..rounds {
+        if !becomes(&ROUND, round as u32 + 1) {
+            break;
+        }
+        pause(sweep(round, rounds).1, rounds / 2);
+        while sys::futex_wake(&WORD, 1) == 0 {
+            sys::yield_now();
+        }
+        sig::send(sys::getpid(), INTERRUPT);
+    }
+    thread::exit()
+}
+
+/// A thread that a waker has chosen says so, although a signal came before it could look.
+fn chosen_first(rounds: u64) -> i64 {
+    WORD.store(5, Ordering::Relaxed);
+    ROUND.store(0, Ordering::Relaxed);
+    // The other thread must not take it.
+    sig::block(bit(INTERRUPT));
+    sig::handle(INTERRUPT, count);
+    handled(INTERRUPT);
+    let Some(stack) = with_thread(0, waker, rounds) else {
+        sig::unblock(ALL);
+        return 0;
+    };
+    sig::unblock(ALL);
+    for round in 0..rounds {
+        ROUND.store(round as u32 + 1, Ordering::Release);
+        expect!(230, sys::futex_wait(&WORD, 5, sys::FOREVER), 0);
+        expect!(231, becomes(&HANDLED[INTERRUPT as usize], 1), true);
+        handled(INTERRUPT);
+    }
+    thread::join(&IDS[0]);
+    stack.unmap();
+    sig::default(INTERRUPT);
+    0
+}
+
+/// Results of the threads of [`others_sleep_on`], and how long each slept.
+static SLEPT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+const LONG_NAP_MS: u64 = 40;
+
+extern "C" fn napper(which: u64) -> ! {
+    let from = sys::clock_ticks();
+    let result = sys::sleep_ms(LONG_NAP_MS);
+    SLEPT[which as usize].store(result as u64, Ordering::Relaxed);
+    SLEPT[which as usize + 2].store(ms_since(from), Ordering::Relaxed);
+    thread::exit()
+}
+
+/// One signal ends the sleep of one thread; the other sleeps for all of its time.
+fn others_sleep_on() -> i64 {
+    sig::handle(INTERRUPT, count);
+    for _ in 0..5 {
+        handled(INTERRUPT);
+        sig::unblock(ALL);
+        let Some(first) = with_thread(0, napper, 0) else {
+            return 0;
+        };
+        let Some(second) = with_thread(1, napper, 1) else {
+            return 240;
+        };
+        sig::block(ALL);
+        sys::sleep_ms(LONG_NAP_MS / 4);
+        expect!(241, sig::send(sys::getpid(), INTERRUPT), 0);
+        for id in &IDS {
+            thread::join(id);
+        }
+        first.unmap();
+        second.unmap();
+        let slept: [u64; 4] = core::array::from_fn(|i| SLEPT[i].load(Ordering::Relaxed));
+        expect!(242, handled(INTERRUPT), 1);
+        let ends = (slept[0] as i64, slept[1] as i64);
+        let other = match ends {
+            (sys::EINTR, 0) => slept[3],
+            (0, sys::EINTR) => slept[2],
+            // Neither had begun to sleep, or both were done, on a busy host.
+            (0, 0) => LONG_NAP_MS,
+            _ => {
+                eprintln!("signaler: two threads slept, one signal: {ends:?}");
+                return 243;
+            }
+        };
+        expect!(244, other >= LONG_NAP_MS, true);
+    }
+    sig::unblock(ALL);
+    sig::default(INTERRUPT);
+    0
+}
+
+/// Calls the threads of [`one_call_each`] have made, how many gave `EINTR`, and how many of these
+/// although another thread ran the handler.
+static MADE: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+static INTERRUPTED: AtomicU32 = AtomicU32::new(0);
+static FOR_NOTHING: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn count_and_note(signal: u64, frame: u64) {
+    note(signal, frame);
+    count(signal, frame);
+}
+
+extern "C" fn asker(which: u64) -> ! {
+    while STOP.load(Ordering::Acquire) == 0 {
+        if sys::futex_wait(&STILL, 5, 0) == sys::EINTR {
+            INTERRUPTED.fetch_add(1, Ordering::Relaxed);
+            if TAKER.load(Ordering::Acquire) != thread::id() {
+                FOR_NOTHING.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let made = MADE[which as usize].fetch_add(1, Ordering::Release);
+        if made % 64 == 0 {
+            sys::yield_now(); // on one CPU the others are next
+        }
+    }
+    thread::exit()
+}
+
+/// Two threads ask all the time; a signal ends a call only of the one that runs the handler.
+fn one_call_each(cpus: u64) -> i64 {
+    STOP.store(0, Ordering::Relaxed);
+    sig::handle(INTERRUPT, count_and_note);
+    handled(INTERRUPT);
+    let Some(first) = with_thread(0, asker, 0) else {
+        return 0;
+    };
+    let Some(second) = with_thread(1, asker, 1) else {
+        return 260;
+    };
+    sig::block(ALL);
+    let mut ended = 0;
+    for _ in 0..1000 {
+        let before = INTERRUPTED.load(Ordering::Relaxed);
+        TAKER.store(0, Ordering::Relaxed);
+        expect!(261, sig::send(sys::getpid(), INTERRUPT), 0);
+        expect!(262, becomes(&HANDLED[INTERRUPT as usize], 1), true);
+        handled(INTERRUPT);
+        // The calls that were under way are over.
+        for made in &MADE {
+            let now = made.load(Ordering::Acquire);
+            while made.load(Ordering::Acquire).wrapping_sub(now) < 2 {
+                sys::yield_now();
+            }
+        }
+        let calls = INTERRUPTED.load(Ordering::Relaxed) - before;
+        expect!(263, calls <= 1, true);
+        expect!(265, FOR_NOTHING.load(Ordering::Relaxed), 0);
+        ended += calls;
+    }
+    STOP.store(1, Ordering::Release);
+    for id in &IDS {
+        thread::join(id);
+    }
+    first.unmap();
+    second.unmap();
+    sig::unblock(ALL);
+    sig::default(INTERRUPT);
+    println!("signaler: two threads, 1000 signals: {ended} ended one call each");
+    // On one CPU a thread has given the CPU away when the signal is sent, and takes it as it goes on.
+    expect!(264, ended > 0 || cpus == 1, true);
+    0
+}
+
+/// Runs `child` in a process and sends it `signals` every millisecond until it ends.
+fn showered(signals: &[u64], child: impl FnOnce(u32) -> i64) -> i64 {
+    let mut end = None;
+    let result = with_child(1, child, |pid, _| {
+        let from = sys::clock_ticks();
+        while end.is_none() {
+            expect!(250, ms_since(from) < 5 * LIMIT_MS, true);
+            for &signal in signals {
+                expect!(251, sig::send(pid, signal), 0);
+            }
+            sys::sleep_ms(1);
+            match sys::try_wait(pid as i64) {
+                Ok(found) => end = found.map(|(_, status)| status),
+                Err(errno) => return errno,
+            }
+        }
+        0
+    });
+    // The child is waited for already, unless it never came to its round.
+    end.map_or(result, i64::from)
+}
+
+fn read_input() -> i64 {
+    if !sys::has_input() {
+        println!("signaler: no input device, so no read_input");
+        return 0;
+    }
+    let end = showered(&[INTERRUPT], |ready| {
+        sig::handle(INTERRUPT, count);
+        number_to(ready, 1);
+        let mut events = [sys::InputEvent::default(); 4];
+        let mut interrupted = 0;
+        for _ in 0..50 {
+            let result = sys::read_input(&mut events);
+            interrupted += i64::from(result == sys::EINTR);
+            // Another wake-up gives 0, and somebody may press a key.
+            expect!(180, result == sys::EINTR || result >= 0, true);
+        }
+        println!("signaler: {interrupted} of 50 calls of read_input were interrupted");
+        expect!(181, interrupted > 25, true);
+        0
+    });
+    expect!(252, end, 0);
+    0
+}
+
+/// Neither an ignored signal nor a blocked one ends a call.
+fn not_interrupted() -> i64 {
+    let end = showered(&[INTERRUPT, TERMINATE], |ready| {
+        sig::ignore(INTERRUPT);
+        sig::handle(TERMINATE, count);
+        sig::block(bit(TERMINATE));
+        let Ok((reader, writer)) = sys::pipe() else {
+            return 190;
+        };
+        number_to(ready, 1);
+        for round in 0..3 {
+            let from = sys::clock_ticks();
+            expect!(191, sys::sleep_ms(10), 0);
+            expect!(192, ms_since(from) >= 10, true);
+            expect!(193, sys::futex_wait(&STILL, 5, 10), sys::ETIMEDOUT);
+            expect!(194, ms_since(from) >= 20, true);
+            let child = sys::fork();
+            if child == 0 {
+                sys::sleep_ms(10);
+                sys::write_to(writer.into(), &[round]);
+                sys::sleep_ms(10);
+                sys::exit(7);
+            }
+            let mut byte = [9];
+            expect!(195, sys::read(reader.into(), &mut byte), 1);
+            expect!(196, byte, [round]);
+            expect!(197, sys::wait(child), Ok((child as u64, 7 << 8)));
+        }
+        expect!(198, handled(TERMINATE), 0);
+        sig::unblock(ALL);
+        expect!(199, handled(TERMINATE) > 0, true);
+        expect!(189, handled(INTERRUPT), 0);
+        0
+    });
+    expect!(253, end, 0);
+    0
+}
+
+/// How many children [`reap`] has found, the codes they exited with, and what must not happen: one
+/// code twice, and a signal with no child to be found.
+static REAPED: AtomicU32 = AtomicU32::new(0);
+static CODES: AtomicU32 = AtomicU32::new(0);
+static TWICE: AtomicU32 = AtomicU32::new(0);
+static IN_VAIN: AtomicU32 = AtomicU32::new(0);
+const CROWD: u32 = 32;
+
+extern "C" fn reap(_: u64, _: u64) {
+    let mut found = 0;
+    while let Ok(Some((_, status))) = sys::try_wait(sys::ANY) {
+        let code = 1 << (status >> 8 & 31);
+        if CODES.fetch_or(code, Ordering::Relaxed) & code != 0 {
+            TWICE.fetch_add(1, Ordering::Relaxed);
+        }
+        found += 1;
+    }
+    if found == 0 {
+        IN_VAIN.fetch_add(1, Ordering::Relaxed);
+    }
+    REAPED.fetch_add(found, Ordering::Release);
+}
+
+/// Waits until `n` children were found; whether they were in time. A signal between the look at
+/// the word and the sleep is not missed: the kernel looks at the word again. A thread that does
+/// not sleep, but makes calls all the time, takes the signal soonest.
+fn reaped(n: u32, asleep: bool) -> bool {
+    let from = sys::clock_ticks();
+    loop {
+        let now = REAPED.load(Ordering::Acquire);
+        if now == n || ms_since(from) >= LIMIT_MS {
+            return now == n;
+        }
+        if asleep {
+            sys::futex_wait(&REAPED, now, LIMIT_MS);
+        } else {
+            sys::getpid();
+        }
+    }
+}
+
+/// [`CROWD`] children that end at once, or a millisecond after each other.
+fn crowd(at_once: bool) -> i64 {
+    let Ok((hold, release)) = sys::pipe() else {
+        return 300;
+    };
+    for counter in [&REAPED, &CODES, &TWICE] {
+        counter.store(0, Ordering::Relaxed);
+    }
+    for i in 0..CROWD {
+        let child = sys::fork();
+        if child == 0 {
+            // Until the parent, the last to have it, has closed the other end.
+            sys::close(release.into());
+            number_from(hold);
+            if !at_once {
+                sys::sleep_ms(i.into());
+            }
+            sys::exit(i.into());
+        }
+        expect!(301, child > 0, true);
+    }
+    sys::close(hold.into());
+    sys::close(release.into());
+    let all = reaped(CROWD, true);
+    expect!(302, REAPED.load(Ordering::Relaxed), CROWD);
+    expect!(303, all, true);
+    expect!(304, CODES.load(Ordering::Relaxed), u32::MAX);
+    expect!(305, TWICE.load(Ordering::Relaxed), 0);
+    expect!(306, sys::try_wait(sys::ANY), Err(sys::ECHILD));
+    0
+}
+
+/// A child that exits with `code` after `ms` milliseconds.
+fn ends_after(ms: u64, code: i64) -> i64 {
+    let child = sys::fork();
+    if child == 0 {
+        sys::sleep_ms(ms);
+        sys::exit(code);
+    }
+    child
+}
+
+fn children(rounds: u64) -> i64 {
+    // Not handled it interrupts nothing, and the children stay.
+    for ignored in [false, true] {
+        if ignored {
+            sig::ignore(CHILD_EXIT);
+        }
+        let (soon, late) = (ends_after(2, 3), ends_after(15, 4));
+        expect!(310, sys::wait(late), Ok((late as u64, 4 << 8)));
+        expect!(311, sys::wait(soon), Ok((soon as u64, 3 << 8)));
+        expect!(312, sys::wait(sys::ANY), Err(sys::ECHILD));
+    }
+    // Handled it ends a wait for another child.
+    expect!(313, sig::handle(CHILD_EXIT, count), 1);
+    let mut interrupted = 0;
+    for _ in 0..5 {
+        let (soon, late) = (ends_after(5, 3), ends_after(20, 4));
+        let mut found = sys::wait(late);
+        if found == Err(sys::EINTR) {
+            expect!(314, handled(CHILD_EXIT), 1);
+            interrupted += 1;
+            found = sys::wait(late);
+        }
+        expect!(315, found, Ok((late as u64, 4 << 8)));
+        expect!(316, handled(CHILD_EXIT) > 0, true);
+        expect!(317, sys::wait(soon), Ok((soon as u64, 3 << 8)));
+    }
+    expect!(318, interrupted > 0, true);
+    // The child itself comes before `EINTR`, whenever it ends, and the handler has run as well.
+    for round in 0..rounds {
+        let child = sys::fork();
+        if child == 0 {
+            pause(round, rounds);
+            sys::exit(5);
+        }
+        expect!(319, sys::wait(child), Ok((child as u64, 5 << 8)));
+        expect!(320, handled(CHILD_EXIT), 1);
+    }
+    // The status is there when the handler runs.
+    sig::handle(CHILD_EXIT, reap);
+    IN_VAIN.store(0, Ordering::Relaxed);
+    for round in 0..rounds {
+        let child = sys::fork();
+        if child == 0 {
+            pause(round, rounds);
+            sys::exit(0);
+        }
+        let found = reaped(round as u32 + 1, round % 2 == 0);
+        expect!(321, IN_VAIN.load(Ordering::Relaxed), 0);
+        expect!(322, found, true);
+    }
+    for at_once in [true, false, true] {
+        let failed = crowd(at_once);
+        if failed != 0 {
+            return failed;
+        }
+    }
+    0
+}
+
+/// Two children of one parent are strangers to each other.
+fn siblings() -> i64 {
+    let first = ends_after(60_000, 0);
+    let second = in_child(|| {
+        for signal in [0, INTERRUPT, KILL, CHILD_EXIT] {
+            expect!(61, sys::kill(first as u64, signal), sys::EPERM);
+        }
+        60
+    });
+    expect!(400, second, 60);
+    expect!(401, sys::kill(first as u64, KILL), 0);
+    expect!(402, end_of(first), 1009);
+    0
+}
+
+static FORKED: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn forks(_: u64, _: u64) {
+    FORKED.store(sys::fork() as u64, Ordering::Relaxed);
+}
+
+/// A child made inside a handler returns from it like its parent.
+fn fork_in_handler() -> i64 {
+    let mask = bit(CHILD_EXIT);
+    sig::set_mask(mask);
+    sig::handle(INTERRUPT, forks);
+    expect!(410, sig::send(sys::getpid(), INTERRUPT), 0);
+    let child = FORKED.load(Ordering::Relaxed) as i64;
+    let after = sig::block(0);
+    if child == 0 {
+        // It has the handler, too.
+        sig::handle(INTERRUPT, count);
+        handled(INTERRUPT);
+        sig::send(sys::getpid(), INTERRUPT);
+        sys::exit(if (after, handled(INTERRUPT)) == (mask, 1) {
+            56
+        } else {
+            62
+        });
+    }
+    expect!(411, child > 0, true);
+    expect!(412, after, mask);
+    expect!(413, end_of(child), 56);
+    sig::default(INTERRUPT);
+    sig::unblock(ALL);
+    0
+}
+
+/// Before an `exec`: a handler, an ignored signal, two blocked and one of these waiting.
+fn before_exec(args: &'static [u8]) -> i64 {
+    in_child(|| {
+        sig::handle(INTERRUPT, count);
+        sig::handle(CHILD_EXIT, count);
+        sig::ignore(TERMINATE);
+        sig::set_mask(bit(INTERRUPT) | bit(CHILD_EXIT));
+        sig::send(sys::getpid(), INTERRUPT);
+        sys::exec("/bin/signaler", args);
+        63
+    })
+}
+
+fn kept_over_exec() -> i64 {
+    expect!(420, before_exec(b"/bin/signaler\0kept\0"), 57);
+    // Without a handler the one that waits does what is the default.
+    expect!(421, before_exec(b"/bin/signaler\0kept-end\0"), 1002);
+    0
+}
+
+fn kept() -> i64 {
+    expect!(64, sig::block(0), bit(INTERRUPT) | bit(CHILD_EXIT));
+    expect!(65, sig::handle(INTERRUPT, count), 0);
+    expect!(66, sig::default(CHILD_EXIT), 0);
+    expect!(67, sig::default(TERMINATE), 1);
+    expect!(68, handled(INTERRUPT), 0);
+    sig::unblock(ALL);
+    expect!(69, handled(INTERRUPT), 1);
+    57
+}
+
+fn fresh_when_spawned() -> i64 {
+    sig::handle(INTERRUPT, count);
+    sig::ignore(TERMINATE);
+    sig::block(ALL);
+    sig::send(sys::getpid(), INTERRUPT);
+    let new = sys::spawn("/bin/signaler", b"/bin/signaler\0fresh\0");
+    expect!(430, new > 0, true);
+    expect!(431, end_of(new), 59);
+    sig::unblock(ALL);
+    expect!(432, handled(INTERRUPT), 1);
+    sig::default(INTERRUPT);
+    sig::default(TERMINATE);
+    0
+}
+
+fn fresh() -> i64 {
+    expect!(70, sig::block(0), 0);
+    for signal in [INTERRUPT, TERMINATE, CHILD_EXIT] {
+        expect!(71, sig::handle(signal, count), 0);
+        expect!(72, handled(signal), 0);
+    }
+    59
+}
+
+/// The thread that ran [`note`] last.
+static TAKER: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn note(_: u64, _: u64) {
+    TAKER.store(thread::id(), Ordering::Release);
+}
+
+/// Says what it blocks, sets a handler, and sleeps until it is told to stop.
+extern "C" fn sharer(_: u64) -> ! {
+    BLOCKED.store(sig::block(0), Ordering::Relaxed);
+    sig::handle(INTERRUPT, note);
+    ROUND.store(1, Ordering::Release);
+    while STOP.load(Ordering::Acquire) == 0 {
+        sys::futex_wait(&STOP, 0, sys::FOREVER);
+    }
+    thread::exit()
+}
+
+fn shared_by_threads() -> i64 {
+    let me = sys::getpid();
+    ROUND.store(0, Ordering::Relaxed);
+    STOP.store(0, Ordering::Relaxed);
+    sig::set_mask(bit(TERMINATE));
+    let Some(stack) = with_thread(0, sharer, 0) else {
+        sig::unblock(ALL);
+        return 0;
+    };
+    let other = IDS[0].load(Ordering::Relaxed);
+    expect!(440, becomes(&ROUND, 1), true);
+    expect!(441, BLOCKED.load(Ordering::Relaxed), bit(TERMINATE));
+    // The handler is there for all, and so is a signal, for the one that does not block it.
+    let handler = note as sig::Handler as usize as i64;
+    expect!(442, sig::handle(TERMINATE, note), 0);
+    expect!(443, sig::handle(INTERRUPT, note), handler);
+    sig::block(bit(INTERRUPT));
+    expect!(444, sig::send(me, INTERRUPT), 0);
+    expect!(445, becomes(&TAKER, other), true);
+    // Both block this one, until the main thread does not.
+    expect!(446, sig::send(me, TERMINATE), 0);
+    expect!(447, TAKER.load(Ordering::Relaxed), other);
+    sig::unblock(bit(TERMINATE));
+    expect!(448, TAKER.load(Ordering::Relaxed), thread::id());
+    STOP.store(1, Ordering::Release);
+    sys::futex_wake(&STOP, 1);
+    thread::join(&IDS[0]);
+    stack.unmap();
+    for signal in [INTERRUPT, TERMINATE] {
+        sig::default(signal);
+    }
+    sig::unblock(ALL);
     0
 }

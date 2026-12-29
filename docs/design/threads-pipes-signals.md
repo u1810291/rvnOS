@@ -258,9 +258,9 @@ dropping the last reference closes that end and wakes the other side. Ends are d
 
 ## P3.5: signals
 
-Status: detailed design **approved on 2026-12-29** with the recommendations below. Step 1 of 4 is implemented (`crates/signal`,
-`crates/proctable`, `kernel/src/process/signals.rs`, `ulib::signal`): a sleeping thread chosen for a signal still sleeps on,
-and its handler runs when its call ends; a child that ends sends nothing yet.
+Status: detailed design **approved on 2026-12-29** with the recommendations below. Steps 1 and 2 of 4 are implemented (`crates/signal`,
+`crates/proctable`, `kernel/src/process/signals.rs`, `ulib::signal`): the calls, delivery and return, sleeping calls that end
+with `EINTR`, and the signal for a child that has ended. The shell does not use signals yet.
 
 A signal asks a process to do something: stop (Ctrl-C), or look at a child that has ended. A program can react with a function
 of its own, a handler. Without one the default happens.

@@ -1854,6 +1854,8 @@ fn input_reads() -> bool {
 const READ_PENDING: usize = usize::MAX;
 const READ_NO_DEVICE: usize = usize::MAX - 1;
 const READ_NO_MEMORY: usize = usize::MAX - 2;
+/// Never for a thread of the kernel.
+const READ_INTERRUPTED: usize = usize::MAX - 3;
 /// What the readers' reads returned: an event count or one of the above.
 static READS: [AtomicUsize; 2] = [const { AtomicUsize::new(READ_PENDING) }; 2];
 
@@ -1865,6 +1867,7 @@ fn read_input_once() -> usize {
         Ok(n) => n,
         Err(ReadError::NoDevice) => READ_NO_DEVICE,
         Err(ReadError::NoMemory) => READ_NO_MEMORY,
+        Err(ReadError::Interrupted) => READ_INTERRUPTED,
     }
 }
 

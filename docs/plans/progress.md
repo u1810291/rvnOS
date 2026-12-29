@@ -3,7 +3,7 @@
 What is done, what is left and how to continue. **Start here when picking the work up again**, and update this file
 whenever a step ends. Details are in the linked documents.
 
-**Last updated:** 2026-12-29. **Now:** the code of P3.5, signals, step 2 of 4, on `feat/p3-signals`, local
+**Last updated:** 2026-12-29. **Now:** the code of P3.5, signals, step 3 of 4, on `feat/p3-signals`, local
 ([design](../design/threads-pipes-signals.md), approved). Known limits and parallel tests are done on `chore/known-limits`,
 local, not pushed yet. P3.4, pipes: #41 into `main`.
 
@@ -270,7 +270,7 @@ Design: [`threads-pipes-signals.md`](../design/threads-pipes-signals.md).
 | P3.2 | Up to 64 threads per program; boot option `threads=N` | Done | `c175467` |
 | P3.3 | Futexes; lock, condition variable and `join` for programs | Done | `19e268d` |
 | P3.4 | Pipes | Done | `9d22cb7` |
-| P3.5 | Signals | **Step 1 of 4 done** | |
+| P3.5 | Signals | **Steps 1 and 2 of 4 done** | |
 
 Also on the branch: `1c70494` fixes an idle CPU that could sleep through a call from another CPU.
 
@@ -326,7 +326,7 @@ about 8 s.
 - [x] Write the detailed design ([P3.5](../design/threads-pipes-signals.md))
 - [x] Get it approved, with its three questions
 - [x] Step 1: `kill`, `signal_action`, `signal_mask`, `signal_return`; signals 2, 9, 15 and 17
-- [ ] Step 2: sleeping calls return `EINTR`; the signal for an ended child
+- [x] Step 2: sleeping calls return `EINTR`; the signal for an ended child
 - [ ] Step 3: shell: `run` waits, Ctrl-C interrupts, `run ... &` does not wait
 - [ ] Step 4: remaining tests, deliberate mistakes, measurements
 - [ ] Until P4 a program may signal only itself and its descendants
