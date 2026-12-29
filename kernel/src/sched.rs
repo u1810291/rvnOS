@@ -654,6 +654,11 @@ pub fn next_after(after: Option<Tid>) -> Option<ThreadInfo> {
     Some(next)
 }
 
+/// For the tests: see [`::sched::Scheduler::kept_bytes`].
+pub fn kept_bytes() -> usize {
+    SCHED.with(|s| s.as_ref().map_or(0, |s| s.kept_bytes()))
+}
+
 /// Every thread, for the tests only: it allocates under the scheduler's lock, without a way to be
 /// refused. [`next_after`] is for everything else.
 pub fn threads() -> Vec<ThreadInfo> {

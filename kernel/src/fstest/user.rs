@@ -605,26 +605,14 @@ fn listing_allocates(cpu: usize) -> Result<(), String> {
     }
 }
 
-/// The run queues keep room for the most threads a CPU has had at once, and how those of
-/// `readers` fall on the CPUs differs from run to run: each CPU has this many once, before what is
-/// compared.
-fn grow_run_queues() -> Result<(), String> {
-    const PER_CPU: usize = 200;
-    fn nap(_: usize) {
-        sched::sleep_ms(1000);
-    }
-    let before = system_threads();
-    let cpus = (0..crate::smp::cpus().len()).filter(|&cpu| crate::smp::is_ready(cpu));
-    for cpu in cpus {
-        let made = (0..PER_CPU)
-            .filter_map(|_| sched::spawn(cpu, sched::PRIO_NORMAL, "queued", nap, 0))
-            .count();
-        let gone = wait_until(LIMIT_MS, || system_threads() == before);
-        if made != PER_CPU || !gone {
-            return Err(format!("CPU {cpu}: {made} threads made, all gone {gone}"));
-        }
-    }
-    Ok(())
+/// What must be the same after each round: free heap and frames, each with what the kernel keeps of
+/// it, and ASIDs. Its queues and the page tables for its stacks grow with how many threads happen to
+/// wait or to exist at once, and stay.
+fn nothing_kept() -> Result<(i64, i64, usize), String> {
+    let (heap, frames, asids) = resources()?;
+    let kept = sched::kept_bytes() + crate::block::kept_bytes();
+    let (_, tables) = kcore::mm::kstack::stats();
+    Ok((heap + kept as i64, frames + tables as i64, asids))
 }
 
 /// Row `user-recovery`.
@@ -640,13 +628,13 @@ fn recovery(r: &mut Results, cpu: usize, threads: bool) {
         for (used, (what, count)) in found.iter_mut().zip(cases()) {
             *used = use_up(cpu, what, count)?;
         }
-        let kept = resources()?;
+        let kept = nothing_kept()?;
         let counts = (system_threads(), processes().count());
         let open = (crate::pipe::pipes(), crate::fs::open_files());
         Ok((kept, counts, open))
     };
-    // The first round also grows what the kernel keeps: the table and the queues.
-    let lost = grow_run_queues().and_then(|()| round()).and_then(|before| {
+    // The first round also grows the table of processes.
+    let lost = round().and_then(|before| {
         let after = round()?;
         if before == after {
             Ok(())

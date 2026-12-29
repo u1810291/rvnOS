@@ -368,6 +368,14 @@ impl IrqHandler for Disk {
     }
 }
 
+/// The bytes of heap that the first disk's queue of waiting threads has room in, for the tests: it
+/// stays as long as the most that have waited at once.
+pub fn kept_bytes() -> usize {
+    primary().map_or(0, |disk| {
+        disk.driver.queue().1 * size_of::<crate::sched::Tid>()
+    })
+}
+
 fn primary() -> Result<Arc<Disk>, BlockError> {
     let link = PRIMARY.with(|p| p.as_ref().map(|p| p.link.clone()));
     upgrade(&link.ok_or(BlockError::NoDisk)?).ok_or(BlockError::NotBound)

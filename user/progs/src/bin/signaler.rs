@@ -715,13 +715,17 @@ struct Ends {
 
 /// A child that runs wild has this long.
 const VICTIM_MS: u64 = 30;
+/// One that must end by itself: no host is busy for so long, so only one that hangs is killed.
+const ENDS_MS: u64 = 5000;
 
 fn frames(rounds: u64, seed: u64) -> i64 {
     let mut r = Random(seed | 1);
     let mut ends = Ends::default();
-    let limit = VICTIM_MS * sys::clock_frequency() / 1000;
     for round in 0..rounds {
         let (how, seed) = (round % KINDS, r.next() | 1);
+        let wild = how == ANYTHING || how == UNASKED;
+        let ms = if wild { VICTIM_MS } else { ENDS_MS };
+        let limit = ms * sys::clock_frequency() / 1000;
         let child = sys::fork();
         if child == 0 {
             sys::exit(victim(how, seed));
@@ -742,8 +746,7 @@ fn frames(rounds: u64, seed: u64) -> i64 {
             sys::yield_now();
         };
         let good = match (how, sys::exited(status), sys::ended_by(status)) {
-            // Preempted for so long, on a busy host.
-            _ if killed => how == ANYTHING || how == UNASKED,
+            _ if killed => wild,
             (ANYTHING | UNASKED, ..) => true,
             (HARMLESS, code, _) => code == Some(0),
             (SIGNAL, code, by) => code == Some(3) || by == 9,
