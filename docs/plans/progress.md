@@ -3,14 +3,15 @@
 What is done, what is left and how to continue. **Start here when picking the work up again**, and update this file
 whenever a step ends. Details are in the linked documents.
 
-**Last updated:** 2026-12-29, 14:00.
+**Last updated:** 2026-12-29, 14:30.
 
 ## Where we are right now
 
 **P3 is finished and in `main`** (#41, #42).
 
-**Working on:** how long CPUs wait for each other's locks (F8 of the audit). Rule from the audit: change something only if four
-CPUs together do less than three times the work of one.
+**Working on:** system calls without locks shared by all CPUs (F8 of the audit). Measured: four CPUs making simple system calls
+together do only **0.22 times** the work of one; a loop without system calls does 4.0 times. The rule was to change something below
+3 times. An agent is writing the fix: each thread carries its own answers to "who am I" and "is a signal waiting for me".
 
 | Work | Branch | State |
 |---|---|---|
