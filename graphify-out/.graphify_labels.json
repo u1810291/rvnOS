@@ -13,7 +13,6 @@
   "37": "model.rs",
   "38": "DT Structure Parsing",
   "42": "Transport",
-  "43": "fdt/src/lib.rs",
   "44": "GICv3 Driver Registers",
   "45": "pl011/src/lib.rs",
   "46": "virtio/src/lib.rs",
