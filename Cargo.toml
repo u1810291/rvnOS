@@ -21,6 +21,7 @@ members = [
     "crates/proctable",
     "crates/pipe",
     "crates/signal",
+    "crates/cred",
     "crates/cmdline",
     "crates/benchcore",
     "crates/drivers/pl011",
@@ -57,6 +58,7 @@ default-members = [
     "crates/proctable",
     "crates/pipe",
     "crates/signal",
+    "crates/cred",
     "crates/cmdline",
     "crates/drivers/pl011",
     "crates/drivers/samsung-uart",
@@ -95,6 +97,7 @@ proc = { path = "crates/proc" }
 proctable = { path = "crates/proctable" }
 pipe = { path = "crates/pipe" }
 signal = { path = "crates/signal" }
+cred = { path = "crates/cred" }
 cmdline = { path = "crates/cmdline" }
 kcore = { path = "crates/kcore" }
 pl011 = { path = "crates/drivers/pl011" }

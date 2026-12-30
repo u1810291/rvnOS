@@ -174,6 +174,19 @@ impl<C> Scheduler<C> {
         self.threads.iter().map(|e| (e.tid, &e.thread))
     }
 
+    /// The bytes of heap that the list of threads and the queues have room in. It only grows, up to
+    /// what the most threads at once needed: tests that look for lost memory count it as kept.
+    pub fn kept_bytes(&self) -> usize {
+        let queues = self
+            .cpus
+            .iter()
+            .flat_map(|c| c.queues.iter().chain(&c.woken));
+        self.threads.capacity() * size_of::<Entry<C>>()
+            + queues
+                .map(|q| q.capacity() * size_of::<Tid>())
+                .sum::<usize>()
+    }
+
     /// The ID the next [`Self::add`] will return (IDs are never reused).
     pub fn next_tid(&self) -> Tid {
         self.next

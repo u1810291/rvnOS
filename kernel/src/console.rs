@@ -1,9 +1,11 @@
 //! The boot console: whichever UART `/chosen/stdout-path` names.
 
+use alloc::vec::Vec;
 use core::fmt::{self, Write};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use hal::console::{Console, Writer};
-use kcore::sync::{BootCell, SpinLock};
+use kcore::sync::{BootCell, IrqCell, SpinLock};
 use mmio::MmioRegion;
 use pl011::Pl011;
 use samsung_uart::SamsungUart;
@@ -55,8 +57,34 @@ pub fn read_byte() -> Option<u8> {
 /// Writes raw bytes (e.g. from user space) under the output lock.
 pub fn write_bytes(bytes: &[u8]) {
     if let Some(console) = CONSOLE.get() {
-        OUTPUT.with_reentrant(|| console.write_bytes(bytes));
+        OUTPUT.with_reentrant(|| {
+            if TAPPING.load(Ordering::Relaxed) {
+                TAP.with(|tap| {
+                    let room = tap.capacity() - tap.len();
+                    tap.extend_from_slice(&bytes[..bytes.len().min(room)]);
+                });
+            } else {
+                console.write_bytes(bytes);
+            }
+        });
     }
+}
+
+static TAPPING: AtomicBool = AtomicBool::new(false);
+static TAP: IrqCell<Vec<u8>> = IrqCell::new(Vec::new());
+
+/// Test hook: what [`write_bytes`] is given from now on is kept, up to `room` bytes, instead of
+/// sent: the terminal that reads the log of a test must not get the bytes the test writes.
+pub fn tap_start(room: usize) {
+    let buffer = Vec::with_capacity(room);
+    TAP.with(|tap| *tap = buffer);
+    TAPPING.store(true, Ordering::Relaxed);
+}
+
+/// Ends [`tap_start`] and gives what was kept.
+pub fn tap_stop() -> Vec<u8> {
+    TAPPING.store(false, Ordering::Relaxed);
+    TAP.with(core::mem::take)
 }
 
 /// Releases the output lock whoever holds it. **Panic path only**, after the other CPUs were

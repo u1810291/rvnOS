@@ -329,14 +329,14 @@ fn alloc_failure_tests(r: &mut Results) {
         r.skip("alloc-failure-input", "no input device");
         return;
     }
-    let drain = || while crate::inputs::queued() > 0 && take_input(32).is_ok() {};
+    let drain = || while crate::inputs::queued() > 0 && take_input(32, || true).is_ok() {};
     drain();
     let (free_before, size) = kcore::mm::heap_stats();
 
     // The call without a failure: how many allocations does it make?
     crate::inputs::test_enqueue(EVENTS);
     kcore::mm::inject_arm(u64::MAX);
-    let clean = take_input(EVENTS as u64);
+    let clean = take_input(EVENTS as u64, || true);
     let (allocations, _) = kcore::mm::inject_disarm();
     let clean_ok = matches!(&clean, Ok((n, bytes)) if *n == EVENTS && bytes.len() == EVENTS * 16);
     drop(clean);
@@ -345,7 +345,7 @@ fn alloc_failure_tests(r: &mut Results) {
     for nth in 1..=allocations {
         crate::inputs::test_enqueue(EVENTS);
         kcore::mm::inject_arm(nth);
-        let result = take_input(EVENTS as u64);
+        let result = take_input(EVENTS as u64, || true);
         let (_, fired) = kcore::mm::inject_disarm();
         let queued = crate::inputs::queued();
         if !(fired && matches!(result, Err(e) if e == sys::ENOMEM) && queued == EVENTS) {
@@ -1945,7 +1945,7 @@ fn device_tests(r: &mut Results) {
 /// Empties the input queue.
 fn drain_input() {
     let mut events = Vec::new();
-    while crate::inputs::queued() > 0 && crate::inputs::read(&mut events, 32).is_ok() {
+    while crate::inputs::queued() > 0 && crate::inputs::read(&mut events, 32, || true).is_ok() {
         events.clear();
     }
 }
@@ -1963,6 +1963,7 @@ const READ_NO_DEVICE: usize = usize::MAX - 1;
 const READ_NO_MEMORY: usize = usize::MAX - 2;
 /// Never for a thread of the kernel.
 const READ_INTERRUPTED: usize = usize::MAX - 3;
+const READ_NOT_ALLOWED: usize = usize::MAX - 4;
 /// What the readers' reads returned: an event count or one of the above.
 static READS: [AtomicUsize; 2] = [const { AtomicUsize::new(READ_PENDING) }; 2];
 
@@ -1970,11 +1971,12 @@ static READS: [AtomicUsize; 2] = [const { AtomicUsize::new(READ_PENDING) }; 2];
 fn read_input_once() -> usize {
     use crate::inputs::ReadError;
     let mut events = Vec::new();
-    match crate::inputs::read(&mut events, 8) {
+    match crate::inputs::read(&mut events, 8, || true) {
         Ok(n) => n,
         Err(ReadError::NoDevice) => READ_NO_DEVICE,
         Err(ReadError::NoMemory) => READ_NO_MEMORY,
         Err(ReadError::Interrupted) => READ_INTERRUPTED,
+        Err(ReadError::NotAllowed) => READ_NOT_ALLOWED,
     }
 }
 
@@ -2071,7 +2073,7 @@ fn input_unbind_reader_test(r: &mut Results) {
 
     let late = spawn_reader(1);
     let at_once = read_returned(1);
-    let check = crate::inputs::read(&mut Vec::new(), 0);
+    let check = crate::inputs::read(&mut Vec::new(), 0, || true);
     ended &= end_readers(&[late]);
 
     let bound = bind_all(&paths);

@@ -9,13 +9,55 @@ impl BySignal for i32 {
     }
 }
 
+/// The IDs of `pid` as a call would remember them now.
+pub(crate) fn seen<P, S, T, M, A>(t: &Table<P, S, T, M, A>, pid: Pid) -> Changes
+where
+    S: Copy + BySignal,
+    T: Copy,
+    A: Asked,
+{
+    t.credentials(pid).map_or(Changes(0), |ids| ids.1)
+}
+
+/// A child of `parent` with the parent's IDs as they are, or one of the kernel as user 0.
+pub(crate) fn insert<P, S, T, M, A>(
+    t: &mut Table<P, S, T, M, A>,
+    parent: Option<Pid>,
+    payload: P,
+    start: M,
+) -> Result<(Pid, Key), (InsertError, P, M)>
+where
+    S: Copy + BySignal,
+    T: Copy,
+    A: Asked,
+{
+    match parent {
+        None => t.insert_from_kernel(0, Credentials::ROOT, payload, start),
+        Some(parent) => {
+            let now = seen(t, parent);
+            t.insert(parent, now, payload, start)
+        }
+    }
+}
+
+/// [`Table::begin_exec`] with the IDs as they are: whether it has begun.
+pub(crate) fn begin_exec<P, S, T, M, A>(t: &mut Table<P, S, T, M, A>, pid: Pid, key: Key) -> bool
+where
+    S: Copy + BySignal,
+    T: Copy,
+    A: Asked,
+{
+    let now = seen(t, pid);
+    t.begin_exec(pid, key, now) == BeginExec::Begun
+}
+
 fn drain(t: &mut T) -> Vec<u32> {
     core::iter::from_fn(|| t.collect()).collect()
 }
 
 /// A process whose one thread runs, with the pid for its id.
 fn add(t: &mut T, parent: Option<Pid>) -> Pid {
-    let (pid, key) = t.insert(parent, 0, ()).unwrap();
+    let (pid, key) = insert(t, parent, 0, ()).unwrap();
     assert_eq!(t.begin(key, pid as usize, Flag::default()), Some((pid, ())));
     pid
 }
@@ -224,19 +266,23 @@ fn a_full_table_refuses_and_pids_are_not_reused() {
         add(&mut t, Some(first));
     }
     // A process gets no more; the kernel does.
-    assert!(t.is_full(Some(first)) && !t.is_full(None));
+    assert_eq!(t.may_insert(Some(first)), Err(InsertError::Full));
+    assert_eq!(t.may_insert(None), Ok(()));
     assert_eq!(
-        t.insert(Some(first), 41, ()),
+        insert(&mut t, Some(first), 41, ()),
         Err((InsertError::Full, 41, ()))
     );
     for _ in 0..KERNEL_ENTRIES {
         add(&mut t, None);
     }
-    assert!(t.is_full(None));
-    assert_eq!(t.insert(None, 42, ()), Err((InsertError::Full, 42, ())));
+    assert_eq!(t.may_insert(None), Err(InsertError::Full));
+    assert_eq!(
+        insert(&mut t, None, 42, ()),
+        Err((InsertError::Full, 42, ()))
+    );
     // A finished one still takes its place until removed.
     finish(&mut t, 2, 0);
-    assert!(t.is_full(None));
+    assert_eq!(t.may_insert(None), Err(InsertError::Full));
     assert_eq!(wait(&mut t, first, Some(2), false), Wait::Finished(2, 0));
     t.remove_child(first, 2).unwrap();
     assert_eq!(add(&mut t, None), MAX_ENTRIES as Pid + 1);
@@ -297,7 +343,7 @@ fn random_sequences_match_a_naive_model() {
                     .find(|e| e.0 == a && e.2.is_none())
                     .map(|e| e.0);
                 let ending = m.live.iter().any(|e| Some(e.0) == parent && e.3.is_some());
-                let got = t.insert(parent, 0, ()).map(|(pid, _)| pid);
+                let got = insert(&mut t, parent, 0, ()).map(|(pid, _)| pid);
                 let limit = MAX_ENTRIES - parent.map_or(0, |_| KERNEL_ENTRIES);
                 if ending {
                     assert_eq!(got, Err((InsertError::ParentEnding, 0, ())), "step {step}");
@@ -374,7 +420,7 @@ fn random_sequences_match_a_naive_model() {
 fn a_child_that_never_started_does_not_leave_a_thread_waiting() {
     let mut t = T::new();
     let p = add(&mut t, None);
-    let (child, _) = t.insert(Some(p), 7, ()).unwrap();
+    let (child, _) = insert(&mut t, Some(p), 7, ()).unwrap();
     assert_eq!(wait(&mut t, p, None, true), Wait::Running);
     assert_eq!(t.next_wake(), None);
     assert_eq!(t.remove(child), Some(7));

@@ -1,6 +1,6 @@
 # Shared by tools/make-ext2-images.sh and scripts/make-root-image.sh (source it; needs
-# `set -euo pipefail`): finding mke2fs, and the files the tests expect on an ext2 disk. The
-# content must match crates/fs/ext2/tests/common/mod.rs and user/init/src/fs.rs.
+# `set -euo pipefail`): finding mke2fs, the files the tests expect on an ext2 disk, and their
+# owners and modes. The content must match crates/fs/ext2/tests/common/mod.rs and user/init/src/fs.rs.
 
 # Sets `bin` to the directory holding mke2fs and e2fsck; exits with status 3 without one.
 find_e2fsprogs() {
@@ -47,4 +47,86 @@ PY
 ext2_fixed() {
     chmod -R u=rwX,go=rX "$1"
     find "$1" -exec touch -h -t 202001010000 {} +
+}
+
+# ext2_owners IMAGE SRC TABLE: sets the owner and mode of every inode of IMAGE, made from the tree
+# SRC with `mke2fs -d`, which copies the IDs of whoever runs it. A line of TABLE is
+# "MODE UID GID PATH", with PATH ending in /* for every file directly in a directory; an exact
+# path counts before such a line. Everything else is 0:0, a directory 0755, a symbolic link 0777
+# and a file 0644 (/lost+found 0700, as mke2fs makes it). Then reads every inode back: debugfs
+# succeeds even if a command fails, so anything unexpected fails here.
+ext2_owners() {
+    python3 -I - "$bin/debugfs" "$@" <<'PY'
+import os, re, stat, subprocess, sys
+
+debugfs, image, src, table = sys.argv[1:]
+rows = {}
+with open(table) as f:
+    for line in f:
+        if line.split():
+            mode, user, group, path = line.split()
+            rows[path] = (int(mode, 8), int(user), int(group))
+
+
+def quoted(path):
+    assert '"' not in path and "\n" not in path, path
+    return f'"{path}"'
+
+
+want, used = {}, set()
+paths = ["/", "/lost+found"]
+for directory, directories, files in os.walk(src):
+    for name in directories + files:
+        paths.append("/" + os.path.relpath(os.path.join(directory, name), src))
+for path in sorted(paths):
+    if path == "/lost+found":
+        kind, mode = stat.S_IFDIR, 0o700
+    else:
+        kind = stat.S_IFMT(os.lstat(src + path).st_mode)
+        mode = {stat.S_IFDIR: 0o755, stat.S_IFLNK: 0o777, stat.S_IFREG: 0o644}[kind]
+    mode, user, group = (mode, 0, 0)
+    for row in (path, os.path.dirname(path) + "/*"):
+        if row in rows and (row == path or kind != stat.S_IFDIR):
+            mode, user, group = rows[row]
+            used.add(row)
+            break
+    want[path] = (kind | mode, user, group)
+if rows.keys() - used:
+    sys.exit(f"no such file: {sorted(rows.keys() - used)}")
+
+
+def run(args, **more):
+    return subprocess.run([debugfs, *args, image], capture_output=True, text=True, check=True, **more)
+
+
+commands = "".join(
+    f"sif {quoted(path)} mode 0{mode:o}\nsif {quoted(path)} uid {user}\n"
+    f"sif {quoted(path)} gid {group}\n"
+    for path, (mode, user, group) in want.items()
+)
+run(["-w", "-f", "-"], input=commands)
+
+# `ls -l` prints inode, mode, (type), user, group, size, date, time and name.
+got, directories = {}, ["/"]
+while directories:
+    directory = directories.pop()
+    for line in run(["-R", f"ls -l {quoted(directory)}"]).stdout.splitlines():
+        fields = line.split(None, 8)
+        if not fields or fields[0] == "0":  # an entry that is not in use
+            continue
+        name = fields[8]
+        if name == ".." or (name == "." and directory != "/"):
+            continue
+        path = "/" if name == "." else os.path.join(directory, name)
+        got[path] = (int(fields[1], 8), int(fields[3]), int(fields[4]))
+        if stat.S_ISDIR(got[path][0]) and name != ".":
+            directories.append(path)
+wrong = [
+    f"{path}: {got.get(path)} instead of {want.get(path)}"
+    for path in sorted(want.keys() | got.keys())
+    if want.get(path) != got.get(path)
+]
+if wrong:
+    sys.exit("unexpected owners or modes (mode, user, group):\n" + "\n".join(wrong))
+PY
 }

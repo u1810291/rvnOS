@@ -50,6 +50,8 @@ pub mod sys {
     pub const SIGNAL_ACTION: u64 = 31;
     pub const SIGNAL_MASK: u64 = 32;
     pub const SIGNAL_RETURN: u64 = 33;
+    pub const GET_IDS: u64 = 34;
+    pub const SET_IDS: u64 = 35;
     pub const PAN_PROBE: u64 = 0x100;
 
     pub const EPERM: i64 = -1;
@@ -84,6 +86,7 @@ pub mod sys {
     pub const EBUSY: i64 = -16;
     pub const ENOMEM: i64 = -12;
     pub const EFAULT: i64 = -14;
+    pub const EACCES: i64 = -13;
     pub const ENODEV: i64 = -19;
     pub const EINVAL: i64 = -22;
     pub const ENOSYS: i64 = -38;
@@ -163,8 +166,8 @@ pub mod sys {
         syscall(DUP, old, new, 0)
     }
 
-    /// Sends a signal to this process or a descendant: 0 or a negative error. 0 for `signal` only
-    /// asks whether that is allowed. See [`crate::signal`].
+    /// Sends a signal to a process of the same user, or to any if this one is of user 0: 0 or a
+    /// negative error. 0 for `signal` only asks whether that is allowed. See [`crate::signal`].
     pub fn kill(pid: u64, signal: u64) -> i64 {
         syscall(KILL, pid, signal, 0)
     }
@@ -178,6 +181,42 @@ pub mod sys {
     /// Blocks (`how` 0), unblocks (1) or sets (2) signals. Returns the set before.
     pub fn signal_mask(how: u64, set: u64) -> i64 {
         syscall(SIGNAL_MASK, how, set, 0)
+    }
+
+    /// The record of the IDs of a process: user, group, number of further groups, 0, then 16 places
+    /// for those (`cred::Credentials` in the kernel).
+    pub type Ids = [u32; 20];
+
+    /// The IDs of this process.
+    pub fn get_ids(ids: &mut Ids) -> i64 {
+        get_ids_raw(ids.as_mut_ptr() as u64)
+    }
+
+    /// `get_ids` with an arbitrary address.
+    pub fn get_ids_raw(addr: u64) -> i64 {
+        syscall(GET_IDS, addr, 0, 0)
+    }
+
+    /// Replaces all IDs of this process, which only user 0 may: 0, or `EPERM`, `EINVAL` or `EINTR`.
+    /// Call [`close_from`] first unless the descriptors are meant to stay.
+    pub fn set_ids(ids: &Ids) -> i64 {
+        set_ids_raw(ids.as_ptr() as u64)
+    }
+
+    /// `set_ids` with an arbitrary address.
+    pub fn set_ids_raw(addr: u64) -> i64 {
+        syscall(SET_IDS, addr, 0, 0)
+    }
+
+    /// Descriptor numbers run from 0 to one below this (`vfs::MAX_DESCRIPTORS` in the kernel).
+    pub const MAX_DESCRIPTORS: u64 = 64;
+
+    /// Closes every descriptor from `first` up. Neither `set_ids` nor `exec` closes anything, so a
+    /// program that gives up rights calls this before them.
+    pub fn close_from(first: u64) {
+        for fd in first..MAX_DESCRIPTORS {
+            close(fd);
+        }
     }
 
     /// Maps the framebuffer at page-aligned `va` and becomes the compositor. Returns the row
@@ -238,6 +277,8 @@ pub mod sys {
         pub size: u64,
         pub mode: u32,
         pub links: u32,
+        pub user: u32,
+        pub group: u32,
     }
 
     pub fn fstat(fd: u64) -> Result<Stat, i64> {
@@ -252,6 +293,8 @@ pub mod sys {
             size: word(8),
             mode: word(16) as u32,
             links: (word(16) >> 32) as u32,
+            user: word(24) as u32,
+            group: (word(24) >> 32) as u32,
         })
     }
 

@@ -142,6 +142,7 @@ address space, not with the first thread to finish (`process::finish`).
 ## P4: users and permissions (size M)
 
 User and group IDs per process, permission checks in `open` and `exec`, set-ID calls. After P2.
+Design: [`users-and-permissions.md`](../design/users-and-permissions.md), approved on 2026-12-29.
 
 ## P5: networking (size L)
 

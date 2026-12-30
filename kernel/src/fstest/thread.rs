@@ -20,7 +20,7 @@ const END_MS: u64 = 2000;
 const HOLDERS: usize = 9;
 /// What the scheduler holds at most while programs make threads (`MAX_SYSTEM_THREADS`), and the
 /// threads of the kernel's own process started beside them.
-const SYSTEM_THREADS: usize = 512;
+pub(super) const SYSTEM_THREADS: usize = 512;
 
 pub(super) fn rows(r: &mut Results, cpu: usize) {
     if process::thread_limit() == 1 {

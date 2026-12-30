@@ -2,13 +2,14 @@
 
 #![allow(dead_code)] // each test binary uses a part
 
+use cred::{Access, Credentials};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use blockdev::ram::RamDisk;
 use blockdev::{BlockDevice, Error, SECTOR_SIZE, check_request};
 use ext2::{Ext2, MountError};
-use vfs::{DirEntry, FileSystem, Inode, Kind, Reader};
+use vfs::{DirEntry, FileSystem, Inode, Kind, OpenFile, Reader};
 
 /// The ext2 images and their block sizes.
 pub const IMAGES: [(&str, u64); 5] = [
@@ -139,15 +140,20 @@ impl BlockDevice for TestDisk {
 }
 
 pub fn mount_bytes(data: Vec<u8>) -> Result<Arc<Ext2>, MountError> {
-    Ext2::mount(Arc::new(RamDisk::from_bytes(data)))
+    Ext2::mount(Arc::new(RamDisk::from_bytes(data)), || true)
 }
 
 pub fn mount(name: &str) -> Arc<Ext2> {
     mount_bytes(image(name)).unwrap()
 }
 
+/// Opens an inode to read it, as user 0.
+pub fn open_file(inode: Arc<dyn Inode>) -> Result<OpenFile, vfs::Error> {
+    OpenFile::open(inode, &Credentials::ROOT, Access::Read)
+}
+
 pub fn find(fs: &Ext2, path: &str) -> Result<Arc<dyn Inode>, vfs::Error> {
-    vfs::walk(fs, path.as_bytes())
+    vfs::walk(fs, path.as_bytes(), &Credentials::ROOT)
 }
 
 /// A directory entry that outlives the call that gave it.

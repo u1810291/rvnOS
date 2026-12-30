@@ -8,7 +8,7 @@ use core::sync::atomic::Ordering;
 use blockdev::SECTOR_SIZE;
 use vfs::{DirEntry, Error, Kind, Metadata};
 
-use crate::{Volume, buffer, le16, le32};
+use crate::{Volume, le16, le32};
 
 /// Spec, "i_block": 12 direct blocks, then single, double and triple indirect.
 const DIRECT: u64 = 12;
@@ -28,6 +28,8 @@ pub(crate) struct Inode {
     kind: Kind,
     mode: u16,
     links: u16,
+    user: u32,
+    group: u32,
     size: u64,
     block: [u32; POINTERS],
 }
@@ -49,6 +51,13 @@ impl Inode {
         if mode == 0 || links == 0 {
             return Err(Error::Corrupt);
         }
+        // Spec, "Inode Table" and "Inode i_osd2 Structure: Linux": the low and high halves of the
+        // IDs, joined as Linux's `ext2_iget` does. Mounting checked that the creator is Linux.
+        let id = |low, high| -> Result<u32, Error> {
+            Ok(u32::from(le16(&raw, low)?) | u32::from(le16(&raw, high)?) << 16)
+        };
+        let user = id(2, 120)?;
+        let group = id(24, 122)?;
         // Spec, "i_mode": the file format bits.
         let kind = match mode & 0xF000 {
             0x8000 => Kind::File,
@@ -89,6 +98,8 @@ impl Inode {
             kind,
             mode,
             links,
+            user,
+            group,
             size,
             block,
         })
@@ -135,7 +146,7 @@ impl Inode {
             self.volume.check_block(block)?;
             if *held != block {
                 if data.is_empty() {
-                    *data = buffer(self.volume.block_size as usize)?;
+                    *data = self.volume.block_buffer()?;
                 }
                 // Not valid while it is being overwritten.
                 *held = 0;
@@ -156,7 +167,7 @@ impl Inode {
     /// Reads all of disk block `block` into `cursor.data`.
     pub(crate) fn load_block(&self, cursor: &mut Cursor, block: u32) -> Result<(), Error> {
         if cursor.data.is_empty() {
-            cursor.data = buffer(self.volume.block_size as usize)?;
+            cursor.data = self.volume.block_buffer()?;
         }
         self.volume
             .read_disk(self.volume.sector_of(block), &mut cursor.data)
@@ -234,6 +245,8 @@ impl vfs::Inode for Inode {
             size: self.size,
             mode: self.mode,
             links: self.links,
+            user: self.user,
+            group: self.group,
         }
     }
 
@@ -242,7 +255,11 @@ impl vfs::Inode for Inode {
             return Err(Error::NotDirectory);
         }
         let number = self.find(name)?.ok_or(Error::NotFound)?;
-        Ok(Arc::new(Self::load(&self.volume, number)?))
+        let found = Self::load(&self.volume, number)?;
+        // The disk has been read for it. The `Arc`, and the `Box` of a reader that may follow
+        // with no disk read between, cannot be refused: asked here.
+        self.volume.ask()?;
+        Ok(Arc::new(found))
     }
 
     fn reader(self: Arc<Self>) -> Box<dyn vfs::Reader> {
@@ -401,7 +418,7 @@ mod tests {
             reads: AtomicU32::new(0),
             fail: AtomicU32::new(u32::MAX),
         });
-        let fs = Ext2::mount(disk.clone()).unwrap();
+        let fs = Ext2::mount(disk.clone(), || true).unwrap();
         (disk, fs)
     }
 

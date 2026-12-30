@@ -58,6 +58,8 @@ OURS_ONLY = [
     ("blk_rebind", "remove the virtio-blk driver and bind it again", 1000, "us/cycle", True),
     ("display_small", "fill and show 8x8 pixels", 1000, "us/fill", True),
     ("display_full", "fill and show the whole screen", 1000, "us/fill", True),
+    ("open_nested", "open and close /a/b/c/d/leaf on ext2", 1000, "us/open", True),
+    ("spawn_path", "start a program from the ext2 disk and wait for it", 1000, "us/process", True),
     *[(f"scale_compute_{k}", f"100 hash rounds, no system call, {k} CPUs at once", 1, "ns", True) for k in SCALE_CPUS],
     *[(f"scale_getpid_{k}", f"null system call, {k} CPUs at once", 1, "ns", True) for k in SCALE_CPUS],
     *[(f"scale_yield_{k}", f"yield between two processes, {k} CPUs at once", 1, "ns", True) for k in SCALE_CPUS],

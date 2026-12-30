@@ -53,6 +53,11 @@ impl<'a> BitmapAllocator<'a> {
         unit < self.units && self.words[unit / 64] & (1 << (unit % 64)) == 0
     }
 
+    /// Whether a unit of `start..end` is not available; one past the last unit is not either.
+    pub fn any_used(&self, start: usize, end: usize) -> bool {
+        start < end && (end > self.units || self.last_used(start, end).is_some())
+    }
+
     fn check(&self, start: usize, count: usize) -> Result<usize, Error> {
         let end = start.checked_add(count).ok_or(Error::OutOfRange)?;
         if end > self.units {

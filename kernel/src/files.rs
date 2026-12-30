@@ -5,6 +5,7 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use cred::Access;
 use kcore::try_arc::TryArc;
 use vfs::{Error, Kind, Metadata, PATH_MAX, Whence};
 
@@ -54,6 +55,7 @@ pub(crate) fn errno(e: Error) -> i64 {
         Error::Invalid => sys::EINVAL,
         Error::TooManyFiles => sys::EMFILE,
         Error::ReadOnly => sys::EROFS,
+        Error::Denied => sys::EACCES,
         Error::NameTooLong => sys::ENAMETOOLONG,
         Error::Unsupported => sys::EOPNOTSUPP,
     }
@@ -101,11 +103,15 @@ fn try_open(path: u64, len: u64, flags: u64) -> Result<i64, i64> {
     }
     let mut name = buffer(len as usize)?;
     kcore::user::copy_from_user(&mut name, path).map_err(|_| sys::EFAULT)?;
-    let file = crate::fs::open(&name).map_err(errno)?;
-    // If the table is full, the file closes here, outside its lock.
-    process::add_object(&Object::File(file))
-        .map(i64::from)
-        .map_err(errno)
+    process::with_ids(|who, seen| {
+        let file = crate::fs::open(&name, who, Access::Read);
+        // Before a refusal too: it was judged by the IDs as well.
+        process::race_pause(true);
+        let file = file.map_err(errno)?;
+        // If the table is full or the IDs have changed, the file closes here, outside its lock.
+        let fd = process::add_object_unchanged(&Object::File(file), seen)?;
+        Ok(i64::from(fd))
+    })
 }
 
 pub fn read(fd: u64, buf: u64, len: u64) -> i64 {
@@ -180,7 +186,9 @@ fn try_write(fd: u64, buf: u64, len: u64) -> Result<i64, i64> {
     written.map(|n| n as i64)
 }
 
-/// Copies through the checked user-copy path.
+/// Copies through the checked user-copy path. A caller that is not user 0 gets printable text
+/// only, whoever opened the descriptor. That is judged for each chunk once it is copied, so after
+/// `set_ids` returns at most the chunk under way appears as it was.
 fn write_console(buf: u64, len: u64) -> Result<u64, i64> {
     let len = len.min(CONSOLE_MAX);
     let mut chunk = [0u8; 256];
@@ -189,6 +197,9 @@ fn write_console(buf: u64, len: u64) -> Result<u64, i64> {
         let n = (len - done).min(chunk.len() as u64) as usize;
         if kcore::user::copy_from_user(&mut chunk[..n], buf + done).is_err() {
             return partial(done, sys::EFAULT);
+        }
+        if !process::is_root() {
+            cmdline::to_printable(&mut chunk[..n]);
         }
         crate::console::write_bytes(&chunk[..n]);
         done += n as u64;
@@ -276,6 +287,8 @@ fn try_fstat(fd: u64, buf: u64) -> Result<i64, i64> {
         size: 0,
         mode,
         links: 1,
+        user: 0,
+        group: 0,
     };
     let meta = match object(fd)? {
         Object::File(file) => file.lock().map_err(errno)?.metadata(),

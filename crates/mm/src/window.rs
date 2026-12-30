@@ -52,6 +52,21 @@ impl Window {
         self.used
     }
 
+    /// The bytes of heap that [`Self::try_clone`] takes.
+    pub fn size(&self) -> usize {
+        self.spans.len() * size_of::<Span>()
+    }
+
+    /// The bytes of heap that one more range takes now, 0 while there is room: for a caller that
+    /// asks for them before [`Self::insert`] or [`Self::reserve_split`].
+    pub fn growth(&self) -> usize {
+        let held = self.spans.capacity();
+        if self.spans.len() < held {
+            return 0;
+        }
+        (2 * held).max(4) * size_of::<Span>()
+    }
+
     /// A copy, or [`WindowError::NoMemory`].
     pub fn try_clone(&self) -> Result<Self, WindowError> {
         let mut spans = Vec::new();

@@ -57,6 +57,8 @@ fn fields(data: &[u8]) -> (Vec<(usize, usize)>, Vec<u32>) {
                 continue;
             }
             fields.extend([(at, 2), (at + 4, 4), (at + 26, 2), (at + 108, 4)]);
+            // The owners, both halves.
+            fields.extend([2, 24, 120, 122].map(|offset| (at + offset, 2)));
             fields.extend((0..15).map(|i| (at + 40 + 4 * i, 4)));
             let pointer = |i: usize| word(at + 40 + 4 * i);
             if mode & 0xF000 == 0x4000 {
@@ -165,7 +167,7 @@ fn several_damaged_fields_get_an_answer() {
             println!("{name}, seed {seed:#x}, round {round}: {damage:?}");
             let disk = TestDisk::new(Arc::new(data), None);
             disk.fail_from.store(REQUESTS, Ordering::Relaxed);
-            if let Ok(fs) = Ext2::mount(disk.clone())
+            if let Ok(fs) = Ext2::mount(disk.clone(), || true)
                 && let Ok(root) = fs.root()
             {
                 mounted += 1;

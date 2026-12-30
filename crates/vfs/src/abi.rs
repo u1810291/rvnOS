@@ -10,7 +10,7 @@ pub const STAT_LEN: usize = 32;
 /// Bytes of a directory record before its name.
 const DIRENT_HEADER: usize = 19;
 
-/// The `fstat` record: u64 inode, u64 size, u32 mode, u32 links, u64 reserved (0).
+/// The `fstat` record: u64 inode, u64 size, u32 mode, u32 links, u32 user, u32 group.
 pub fn stat_record(meta: &Metadata) -> [u8; STAT_LEN] {
     let mut out = [0; STAT_LEN];
     let fields = meta
@@ -19,7 +19,9 @@ pub fn stat_record(meta: &Metadata) -> [u8; STAT_LEN] {
         .into_iter()
         .chain(meta.size.to_le_bytes())
         .chain(u32::from(meta.mode).to_le_bytes())
-        .chain(u32::from(meta.links).to_le_bytes());
+        .chain(u32::from(meta.links).to_le_bytes())
+        .chain(meta.user.to_le_bytes())
+        .chain(meta.group.to_le_bytes());
     for (to, from) in out.iter_mut().zip(fields) {
         *to = from;
     }
@@ -81,12 +83,15 @@ mod tests {
             size: 0x1_0000_0001,
             mode: 0o100644,
             links: 2,
+            user: 70_000,
+            group: 80_000,
         });
         assert_eq!(record[0..8], 12u64.to_le_bytes());
         assert_eq!(record[8..16], 0x1_0000_0001u64.to_le_bytes());
         assert_eq!(record[16..20], 0o100644u32.to_le_bytes());
         assert_eq!(record[20..24], 2u32.to_le_bytes());
-        assert_eq!(record[24..32], [0; 8]);
+        assert_eq!(record[24..28], 70_000u32.to_le_bytes());
+        assert_eq!(record[28..32], 80_000u32.to_le_bytes());
     }
 
     #[test]

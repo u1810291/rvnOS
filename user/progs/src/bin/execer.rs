@@ -289,12 +289,13 @@ fn refusals(kept: &Kept) -> i64 {
             sys::E2BIG
         );
     }
+    // Without an x bit, not even for user 0.
+    refused!(kept, 24, sys::exec("/hello.txt", none), sys::EACCES);
     for (code, bad) in [
         (20, "/bin/notelf"),
         (21, "/bin/truncated"),
         (22, "/bin/wx"),
         (23, "/bin/huge"),
-        (24, "/hello.txt"),
         (25, "/empty"),
     ] {
         refused!(kept, code, sys::exec(bad, none), sys::ENOEXEC);

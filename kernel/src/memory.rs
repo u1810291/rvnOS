@@ -15,8 +15,13 @@ pub const HEAP_RESERVE_FRACTION: u64 = 8;
 /// Whether less than the reserve is free. Whoever makes something for a program that stays, however
 /// small, asks this first.
 pub fn heap_is_low() -> bool {
-    let (free, total) = kcore::mm::heap_stats();
-    free < total / HEAP_RESERVE_FRACTION
+    kcore::mm::heap_below(HEAP_RESERVE_FRACTION)
+}
+
+/// Whether a list may grow by `bytes` for a program: the reserve is there after it. 0, for a
+/// list that has room, takes nothing and is never refused.
+pub fn may_grow(bytes: usize) -> bool {
+    bytes == 0 || kcore::mm::heap_leaves(bytes as u64, HEAP_RESERVE_FRACTION)
 }
 
 /// An empty buffer with room for `size` bytes, for sizes a program or a disk chooses; `None`
@@ -46,13 +51,16 @@ pub fn piece_buffer(size: usize) -> Option<Vec<u8>> {
 }
 
 /// An empty buffer with room for `size` bytes, if the heap left after it is at least what
-/// `least` says for the size of the whole heap.
+/// `least` says for the size of the whole heap, and the reserve stays in any case.
 fn reserve(size: usize, least: impl FnOnce(u64) -> u64) -> Option<Vec<u8>> {
     static RESERVING: IrqCell<()> = IrqCell::new(());
     RESERVING.with(|()| {
         let (free, total) = kcore::mm::heap_stats();
         free.checked_sub(size as u64)
             .filter(|&rest| rest >= least(total))?;
+        if !kcore::mm::heap_leaves(size as u64, HEAP_RESERVE_FRACTION) {
+            return None;
+        }
         let mut buffer = Vec::new();
         buffer.try_reserve_exact(size).ok()?;
         Some(buffer)

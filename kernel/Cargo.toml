@@ -25,6 +25,7 @@ sched.workspace = true
 elf.workspace = true
 proc.workspace = true
 proctable.workspace = true
+cred.workspace = true
 signal.workspace = true
 cmdline.workspace = true
 pipe.workspace = true

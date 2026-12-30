@@ -164,15 +164,17 @@ Usual work, also with 1 KiB blocks and measured in the same tests:
 - `read` and `getdents` take at most 256 KiB. `read` uses a kernel buffer of at most what is left of the
   file, and a smaller one when the heap is short (`memory::piece_buffer`). `getdents` fills at most 4 KiB per call, so it may
   return fewer entries than would fit.
-- `fstat` record: u64 inode, u64 size, u32 mode, u32 links, u64 reserved (0).
+- `fstat` record: u64 inode, u64 size, u32 mode, u32 links, u32 user, u32 group.
+- Paths, `open`, `spawn` and `exec` are checked against the permission bits and can give `EACCES`
+  ([`users-and-permissions.md`](users-and-permissions.md), section 5).
 - Directory records have the `linux_dirent64` layout of the Linux man-page `getdents64(2)`: u64
   `d_ino`, i64 `d_off` (cookie of the next entry), u16 `d_reclen` (a multiple of 8), u8 `d_type`
   (unknown 0, directory 4, file 8, link 10), then the name, a NUL and zero padding. Both records
   are encoded in `crates/vfs/src/abi.rs` and tested on the host.
 - Errors: `NotFound` `ENOENT`, `Io` and `Corrupt` `EIO`, `BadDescriptor` `EBADF`, `NoMemory`
   `ENOMEM`, `NotDirectory` `ENOTDIR`, `IsDirectory` `EISDIR`, `Invalid` `EINVAL`, `TooManyFiles`
-  `EMFILE`, `ReadOnly` `EROFS`, `NameTooLong` `ENAMETOOLONG`, `Unsupported` `EOPNOTSUPP`; a bad
-  user pointer is `EFAULT`.
+  `EMFILE`, `ReadOnly` `EROFS`, `NameTooLong` `ENAMETOOLONG`, `Unsupported` `EOPNOTSUPP`,
+  `Denied` `EACCES`; a bad user pointer is `EFAULT`.
 
 ## Tests
 

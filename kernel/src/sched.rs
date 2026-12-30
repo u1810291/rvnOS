@@ -136,7 +136,13 @@ fn spawn_inner(
     arg: usize,
     memory: Memory,
 ) -> Option<Tid> {
-    SCHED.with(|s| {
+    // If nothing is started, kept until the lock is free: dropping the last reference to an address
+    // space frees all of it, which is too long to do with the lock held and IRQs masked.
+    let mut kept = match &memory {
+        Memory::Kernel => None,
+        Memory::User(a) | Memory::Forked(a) => Some(a.clone()),
+    };
+    let spawned = SCHED.with(|s| {
         let s = s.as_mut()?;
         // Create the context before the thread becomes runnable, under the scheduler lock,
         // so no CPU can pick it up half-built.
@@ -151,9 +157,14 @@ fn spawn_inner(
         s.add_claimed(tid, cpu, priority, idle).ok()?;
         START.with(|m| m.insert(tid, (f, arg)));
         NAMES.with(|n| n.insert(tid, name));
+        // Before the thread can run: from then on only its process holds its memory, which `exec`
+        // relies on to give up the screen. `ctx` has a reference, so nothing is freed here.
+        kept = None;
         s.attach(tid, ctx).ok()?;
         Some(tid)
-    })
+    });
+    drop(kept);
+    spawned
 }
 
 /// Starts `f(arg)` in a new kernel thread on `cpu` at `priority` (0 = highest).
@@ -617,6 +628,39 @@ pub struct ThreadInfo {
     pub switches: u64,
 }
 
+/// The thread with the smallest ID above `after`, or of all if `None` (the boot thread has ID 0).
+/// No allocation, and the two locks are taken one after the other: whoever walks all of them misses
+/// those that end meanwhile.
+pub fn next_after(after: Option<Tid>) -> Option<ThreadInfo> {
+    let mut next = SCHED.with(|s| {
+        let (tid, t) = s
+            .as_ref()?
+            .threads()
+            .filter(|&(other, _)| after.is_none_or(|tid| other > tid))
+            .min_by_key(|&(other, _)| other)?;
+        Some(ThreadInfo {
+            tid,
+            name: Name::UNKNOWN,
+            cpu: t.cpu,
+            priority: t.priority,
+            state: t.state,
+            runtime: t.runtime,
+            switches: t.switches,
+        })
+    })?;
+    if let Some(name) = NAMES.with(|n| n.get(&next.tid).copied()) {
+        next.name = name;
+    }
+    Some(next)
+}
+
+/// For the tests: see [`::sched::Scheduler::kept_bytes`].
+pub fn kept_bytes() -> usize {
+    SCHED.with(|s| s.as_ref().map_or(0, |s| s.kept_bytes()))
+}
+
+/// Every thread, for the tests only: it allocates under the scheduler's lock, without a way to be
+/// refused. [`next_after`] is for everything else.
 pub fn threads() -> Vec<ThreadInfo> {
     let names = NAMES.with(|n| n.clone());
     SCHED.with(|s| {

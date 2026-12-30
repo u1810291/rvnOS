@@ -11,6 +11,7 @@ vfs.workspace = true
 
 [dev-dependencies]
 blockdev = { workspace = true, features = ["mock"] }
+cred.workspace = true
 
 [lints]
 workspace = true

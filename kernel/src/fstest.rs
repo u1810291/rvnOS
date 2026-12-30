@@ -10,11 +10,13 @@ mod map;
 mod pipe;
 mod signal;
 mod thread;
+mod user;
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use cred::{Access, Credentials};
 use kcore::mm::AddressSpace;
 use proc::ArgBlock;
 
@@ -42,7 +44,8 @@ fn run_user(name: &'static str, cpu: usize, mode: u64, aux: u64) -> Option<Statu
     spawn(name, cpu, mode, aux).and_then(|p| process::wait_reap(p, 30_000))
 }
 
-pub fn run() -> bool {
+/// `long` runs the rows that have a longer form in it (`fstest.long`).
+pub fn run(long: bool) -> bool {
     let mut r = Results::default();
     if !sched::is_running() {
         r.check("fs", false, format_args!("scheduler not running"));
@@ -91,6 +94,7 @@ pub fn run() -> bool {
     futex::rows(&mut r, other);
     pipe::rows(&mut r, other);
     signal::rows(&mut r, other);
+    user::rows(&mut r, other, long);
     unbind(&mut r, other); // last: the mount is dead afterwards
     kprintln!("fstest: {}/{} passed", r.passed, r.total);
     r.passed == r.total
@@ -624,7 +628,7 @@ fn read_start(file: &crate::fs::File) -> Result<usize, vfs::Error> {
 }
 
 fn unbind(r: &mut Results, cpu: usize) {
-    let file = match crate::fs::open(b"/pattern.bin") {
+    let file = match crate::fs::open(b"/pattern.bin", &Credentials::ROOT, Access::Read) {
         Ok(file) => file,
         Err(e) => {
             r.check("fs-unbind", false, format_args!("open: {e}"));
@@ -636,11 +640,11 @@ fn unbind(r: &mut Results, cpu: usize) {
     let ready = user.is_some_and(|p| wait_until(5000, || process::bytes_written(p) > 0));
     let unbound = crate::block::unbind();
     let gone = read_start(&file);
-    let open_gone = crate::fs::open(b"/pattern.bin").err();
+    let open_gone = crate::fs::open(b"/pattern.bin", &Credentials::ROOT, Access::Read).err();
     let status = user.and_then(|p| process::wait_reap(p, 10_000));
     let rebound = crate::block::rebind();
     let old = read_start(&file);
-    let again = crate::fs::open(b"/pattern.bin").err();
+    let again = crate::fs::open(b"/pattern.bin", &Credentials::ROOT, Access::Read).err();
     drop(file);
     r.check(
         "fs-unbind",

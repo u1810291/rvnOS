@@ -2,6 +2,7 @@
 //! each step as the kernel makes it: one call of the table, then things outside its lock.
 
 use super::*;
+use crate::tests::{begin_exec, insert};
 use asked_tests::{Checked, Flag};
 
 const LIMIT: usize = 5;
@@ -24,6 +25,11 @@ enum At {
     WaitAsleep(Option<Pid>),
     /// Reports this child.
     Taken(Pid),
+    /// Has looked at the IDs to spawn a child, and has not added it. With the model's count of
+    /// changes then.
+    Spawns(Changes, u32),
+    /// Has looked at the IDs for an `exec`, and has not begun it.
+    Execs(Changes, u32),
     ExecSoon,
     ExecAsleep,
     /// Has entered the queue of this futex address, and has not compared the word.
@@ -53,6 +59,9 @@ struct Process {
     first_cause: Option<u32>,
     published: Option<u32>,
     kernels: bool,
+    /// What the model says its IDs are, and how often they changed.
+    ids: Credentials,
+    changes: u32,
 }
 
 struct World {
@@ -73,6 +82,12 @@ struct World {
     woken: usize,
     /// Those of them that found another value, or ran out of time, after they were chosen.
     late: usize,
+    /// Children and `exec`s refused because the IDs had changed, changes made, and changes
+    /// refused to an ordinary process.
+    stale_spawns: usize,
+    stale_execs: usize,
+    changed: usize,
+    refused_changes: usize,
     /// No process is started any more.
     closing: bool,
 }
@@ -89,24 +104,90 @@ impl World {
         self.processes.iter_mut().find(|p| p.pid == pid).unwrap()
     }
 
-    fn start(&mut self, parent: Option<Pid>) {
+    /// User 0 or one of two ordinary users, with groups of any kind.
+    fn random_ids(&mut self) -> Credentials {
+        let user = [0, 0, 1000, 1001][self.random(4)];
+        let groups = [self.random(3) as u32, self.random(3) as u32];
+        let n = self.random(3);
+        Credentials::new(user, self.random(3) as u32, &groups[..n]).unwrap()
+    }
+
+    /// The kernel starts a process.
+    fn start(&mut self) {
         if self.closing || self.t.len() >= PROCESSES {
             return;
         }
-        let ending = parent.is_some_and(|p| self.process(p).first_cause.is_some());
-        let made = self.t.insert(parent, (), ());
-        if ending {
-            assert_eq!(made, Err((InsertError::ParentEnding, (), ())));
+        let ids = self.random_ids();
+        let (pid, key) = self.t.insert_from_kernel(0, ids, (), ()).unwrap();
+        self.add_process(pid, key, ids, true);
+    }
+
+    /// A thread of `pid` adds a child: it forks (`looked` is `None`), or spawns, having looked
+    /// at the IDs before.
+    fn add_child(&mut self, pid: Pid, key: Key, looked: Option<(Changes, u32)>) {
+        if self.closing || self.t.len() >= PROCESSES {
             return;
         }
-        let (pid, key) = made.unwrap();
+        let p = self.process(pid);
+        let (ending, changes, ids) = (p.first_cause.is_some(), p.changes, p.ids);
+        let made = match looked {
+            Some((seen, _)) => self.t.insert(pid, seen, (), ()),
+            None => self.t.insert_forked(pid, key, (), ()),
+        };
+        if ending {
+            assert_eq!(made, Err((InsertError::ParentEnding, (), ())));
+        } else if looked.is_some_and(|(_, then)| then != changes) {
+            assert_eq!(made, Err((InsertError::Changed, (), ())));
+            self.stale_spawns += 1;
+        } else {
+            let (child, child_key) = made.unwrap();
+            assert_eq!(
+                self.t.credentials(child).unwrap().0,
+                ids,
+                "not the parent's IDs"
+            );
+            self.add_process(child, child_key, ids, false);
+        }
+    }
+
+    fn add_process(&mut self, pid: Pid, key: Key, ids: Credentials, kernels: bool) {
         self.processes.push(Process {
             pid,
             first_cause: None,
             published: None,
-            kernels: parent.is_none(),
+            kernels,
+            ids,
+            changes: 0,
         });
         self.new_thread(pid, key);
+    }
+
+    fn set_credentials(&mut self, pid: Pid, key: Key) {
+        let new = self.random_ids();
+        let leaving = self.t.must_leave(pid, key);
+        let result = self.t.set_credentials(pid, key, new);
+        let p = self.process(pid);
+        if leaving {
+            assert_eq!(result, Err(SetError::Leaving));
+        } else if !p.ids.is_root() {
+            assert_eq!(result, Err(SetError::NotAllowed));
+            self.refused_changes += 1;
+        } else {
+            assert_eq!(result, Ok(()));
+            p.ids = new;
+            p.changes += 1;
+            self.changed += 1;
+        }
+    }
+
+    /// The IDs of every process are the model's. (Too few processes for the limits of a user:
+    /// `credentials_tests` has those.)
+    fn check_ids(&self) {
+        for e in &self.t.entries {
+            let p = self.processes.iter().find(|p| p.pid == e.pid).unwrap();
+            assert_eq!(e.credentials, p.ids, "pid {}", e.pid);
+            assert_eq!(e.changes.0, u64::from(p.changes), "pid {}", e.pid);
+        }
     }
 
     fn new_thread(&mut self, pid: Pid, key: Key) {
@@ -282,6 +363,25 @@ impl World {
                     self.threads[tid].at = At::WaitAsleep(which);
                 }
             }
+            At::Spawns(seen, then) => {
+                self.threads[tid].at = At::Kernel;
+                self.add_child(pid, key, Some((seen, then)));
+            }
+            At::Execs(seen, then) => {
+                self.threads[tid].at = At::Kernel;
+                let leaving = self.t.must_leave(pid, key);
+                let stale = self.process(pid).changes != then;
+                let got = self.t.begin_exec(pid, key, seen);
+                if leaving {
+                    assert_eq!(got, BeginExec::Leaving);
+                } else if stale {
+                    assert_eq!(got, BeginExec::Changed);
+                    self.stale_execs += 1;
+                } else {
+                    assert_eq!(got, BeginExec::Begun);
+                    self.look_exec(tid);
+                }
+            }
             At::ExecSoon => {
                 if core::mem::take(&mut self.threads[tid].token) {
                     self.look_exec(tid);
@@ -333,7 +433,7 @@ impl World {
     fn call(&mut self, tid: usize) {
         let (pid, key) = (self.threads[tid].pid, self.threads[tid].key);
         self.threads[tid].at = At::Kernel;
-        match self.random(24) {
+        match self.random(32) {
             0..=3 => {
                 let others = self.t.members(pid);
                 match self.t.add(pid, key, (), 4, LIMIT) {
@@ -348,7 +448,14 @@ impl World {
                     }
                 }
             }
-            4..=6 => self.start(Some(pid)),
+            4..=6 => match self.random(3) {
+                0 => self.add_child(pid, key, None),
+                _ => {
+                    let seen = self.t.credentials(pid).unwrap().1;
+                    let then = self.process(pid).changes;
+                    self.threads[tid].at = At::Spawns(seen, then);
+                }
+            },
             7..=11 => {
                 let children: Vec<Pid> = self
                     .t
@@ -362,10 +469,11 @@ impl World {
                 self.look(tid, which);
             }
             12 => {
-                if self.t.begin_exec(pid, key) {
-                    self.look_exec(tid);
-                }
+                let seen = self.t.credentials(pid).unwrap().1;
+                let then = self.process(pid).changes;
+                self.threads[tid].at = At::Execs(seen, then);
             }
+            24..=31 => self.set_credentials(pid, key),
             13 | 14 => self.leave(tid),
             16..=19 => {
                 let at = 4 * (1 + self.random(ADDRESSES as usize) as u64);
@@ -438,7 +546,7 @@ impl World {
     }
 }
 
-fn run(seed: u64) -> [usize; 6] {
+fn run(seed: u64) -> [usize; 10] {
     let mut w = World {
         t: T::new(),
         threads: Vec::new(),
@@ -453,10 +561,14 @@ fn run(seed: u64) -> [usize; 6] {
         woken: 0,
         late: 0,
         closing: false,
+        stale_spawns: 0,
+        stale_execs: 0,
+        changed: 0,
+        refused_changes: 0,
     };
     for step in 0..3000 {
         match w.random(64) {
-            0 | 1 => w.start(None),
+            0 | 1 => w.start(),
             2 => {
                 let pids: Vec<Pid> = w.t.iter().map(|(pid, _, _)| pid).collect();
                 if !pids.is_empty() {
@@ -478,6 +590,7 @@ fn run(seed: u64) -> [usize; 6] {
                 }
             }
         }
+        w.check_ids();
         if step % 16 == 0 {
             w.check_sleepers();
         }
@@ -511,12 +624,16 @@ fn run(seed: u64) -> [usize; 6] {
         w.entered as usize,
         w.woken,
         w.late,
+        w.stale_spawns,
+        w.stale_execs,
+        w.changed,
+        w.refused_changes,
     ]
 }
 
 #[test]
 fn random_interleavings_end_every_process_once() {
-    let mut seen = [0; 6];
+    let mut seen = [0; 10];
     for seed in 1..80u64 {
         for (sum, n) in seen
             .iter_mut()
@@ -525,14 +642,14 @@ fn random_interleavings_end_every_process_once() {
             *sum += n;
         }
     }
-    let least = [500, 500, 100, 5000, 300, 15];
+    let least = [500, 500, 100, 5000, 300, 15, 5, 5, 500, 2000];
     assert!(seen.iter().zip(least).all(|(&n, l)| n > l), "{seen:?}");
 }
 
 /// A process with `n` threads that run; their ids are 0, 1, ...
 fn process(n: usize) -> (T, Pid, Vec<Key>) {
     let mut t = T::new();
-    let (pid, first) = t.insert(None, (), ()).unwrap();
+    let (pid, first) = insert(&mut t, None, (), ()).unwrap();
     let mut keys = vec![first];
     for i in 1..n {
         keys.push(t.add(pid, first, (), 4 * i as u64, 64).unwrap());
@@ -554,7 +671,7 @@ fn the_first_cause_wins_and_the_last_thread_gets_it() {
     assert_eq!(woken(&mut t), [0, 2]);
     assert_eq!(t.end(pid, 8, Some(keys[0])), Some(false));
     assert_eq!(t.add(pid, keys[0], (), 0, 64), Err((AddError::Leaving, ())));
-    assert!(!t.begin_exec(pid, keys[2]));
+    assert!(!begin_exec(&mut t, pid, keys[2]));
     assert_eq!(t.leave(pid, keys[1], 0), Left::Others);
     assert_eq!(t.leave(pid, keys[0], 0), Left::Others);
     assert!(!t.finish(pid));
@@ -578,8 +695,8 @@ fn the_end_of_the_last_thread_is_an_end_without_a_cause() {
 #[test]
 fn exec_waits_for_the_others_and_a_second_one_loses() {
     let (mut t, pid, keys) = process(3);
-    assert!(t.begin_exec(pid, keys[1]));
-    assert!(!t.begin_exec(pid, keys[2]));
+    assert!(begin_exec(&mut t, pid, keys[1]));
+    assert!(!begin_exec(&mut t, pid, keys[2]));
     assert_eq!(woken(&mut t), [0, 2]);
     assert_eq!(t.add(pid, keys[0], (), 0, 64), Err((AddError::Leaving, ())));
     assert!(t.must_leave(pid, keys[0]) && !t.must_leave(pid, keys[1]));
@@ -596,7 +713,7 @@ fn exec_waits_for_the_others_and_a_second_one_loses() {
 #[test]
 fn a_kill_beats_an_exec_that_waits() {
     let (mut t, pid, keys) = process(2);
-    assert!(t.begin_exec(pid, keys[0]));
+    assert!(begin_exec(&mut t, pid, keys[0]));
     t.end(pid, 9, None);
     assert_eq!(woken(&mut t), [0, 1]);
     assert_eq!(t.poll_exec(pid, keys[0]), Exec::Ended);
@@ -618,7 +735,7 @@ fn a_thread_that_has_not_run_looks_for_itself() {
 #[test]
 fn a_taken_child_is_found_by_one_and_both_outcomes_wake_the_others() {
     let (mut t, pid, keys) = process(3);
-    let (child, only) = t.insert(Some(pid), (), ()).unwrap();
+    let (child, only) = insert(&mut t, Some(pid), (), ()).unwrap();
     for &key in &keys {
         assert_eq!(t.wait(pid, key, None, true), Wait::Running);
     }
@@ -651,7 +768,7 @@ fn the_limit_counts_members_until_they_leave() {
 #[test]
 fn a_futex_wakes_the_longest_waiting_at_that_address_only() {
     let (mut t, pid, keys) = process(6);
-    let (other, only) = t.insert(None, (), ()).unwrap();
+    let (other, only) = insert(&mut t, None, (), ()).unwrap();
     assert_eq!(t.begin(only, 9, Flag::default()), Some((other, ())));
     assert!(t.futex_enter(other, only, 8));
     // Not in the order of the list.
@@ -688,7 +805,7 @@ fn a_futex_waiter_that_gives_up_knows_whether_it_was_chosen() {
     assert_eq!(t.futex_wake(pid, 8, 1), 1);
     assert!(t.futex_cancel(pid, keys[0]));
     // `wait` has a flag of its own.
-    let (_, _) = t.insert(Some(pid), (), ()).unwrap();
+    let (_, _) = insert(&mut t, Some(pid), (), ()).unwrap();
     assert!(t.futex_enter(pid, keys[0], 8));
     assert_eq!(t.wait(pid, keys[1], None, true), Wait::Running);
     woken(&mut t);
@@ -703,7 +820,7 @@ fn a_futex_waiter_is_told_to_leave_and_leaves_no_record() {
     assert!(t.futex_enter(pid, keys[1], 8));
     assert_eq!(t.futex_wake(pid, 8, 1), 1);
     woken(&mut t);
-    assert!(t.begin_exec(pid, keys[2]));
+    assert!(begin_exec(&mut t, pid, keys[2]));
     assert_eq!(woken(&mut t), [0, 1]);
     assert_eq!(t.futex_state(pid, keys[0]), Futex::Chosen);
     assert_eq!(t.futex_state(pid, keys[1]), Futex::Leaving);

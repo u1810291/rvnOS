@@ -49,6 +49,13 @@ fn main() -> i64 {
         Some(b"registers") => registers(number() as u32),
         Some(b"frames") => frames(number(), number()),
         Some(b"sleep") => sleeping(number(), number()),
+        Some(b"ready-first") => {
+            let rounds = number();
+            match data_first(rounds) {
+                0 => room_first(rounds),
+                failed => failed,
+            }
+        }
         Some(b"child") => children(number()),
         Some(b"family") => all_of(&[
             family,
@@ -317,7 +324,8 @@ fn family() -> i64 {
     // A finished child is there until it is waited for. The pipe ends as the child does.
     let child = sys::fork();
     if child == 0 {
-        // Its parent is no descendant.
+        // Its parent belongs to another user once it has given up user 0.
+        expect!(106, become_user(1000), 0);
         for signal in [0, INTERRUPT, KILL] {
             expect!(110, sys::kill(me, signal), sys::EPERM);
         }
@@ -333,7 +341,8 @@ fn family() -> i64 {
     expect!(105, sys::kill(child as u64, 0), sys::ESRCH);
     sys::close(reader.into());
 
-    // A grandchild may be signalled until its parent has ended; then it is nobody's.
+    // A grandchild of another user may be signalled by user 0, also once its parent has ended and
+    // it is nobody's, and never by an ordinary user.
     for orphan in [false, true] {
         let (Ok((reader, writer)), Ok((hold, release))) = (sys::pipe(), sys::pipe()) else {
             return 111;
@@ -342,12 +351,13 @@ fn family() -> i64 {
         if child == 0 {
             let grandchild = sys::fork();
             if grandchild == 0 {
+                expect!(120, become_user(2000), 0);
+                number_to(writer, sys::getpid());
                 // Until all have closed the other end.
                 sys::close(release.into());
                 number_from(hold);
                 sys::exit(0);
             }
-            number_to(writer, grandchild as u64);
             if orphan {
                 sys::exit(0);
             }
@@ -356,14 +366,25 @@ fn family() -> i64 {
         let grandchild = number_from(reader);
         if orphan {
             expect!(112, end_of(child), 0);
+        }
+        let refused = in_child(|| {
+            expect!(121, become_user(1000), 0);
             expect!(113, sys::kill(grandchild, 0), sys::EPERM);
             expect!(114, sys::kill(grandchild, KILL), sys::EPERM);
-        } else {
-            expect!(115, sys::kill(grandchild, 0), 0);
-            expect!(116, sys::kill(grandchild, TERMINATE), 0);
+            61
+        });
+        expect!(122, refused, 61);
+        expect!(115, sys::kill(grandchild, 0), 0);
+        expect!(116, sys::kill(grandchild, TERMINATE), 0);
+        if !orphan {
             expect!(117, end_of(child), 0);
-            expect!(118, sys::kill(grandchild, 0), sys::ESRCH);
         }
+        // An orphan is removed as it ends.
+        let from = sys::clock_ticks();
+        while sys::kill(grandchild, 0) != sys::ESRCH && ms_since(from) < LIMIT_MS {
+            sys::sleep_ms(1);
+        }
+        expect!(118, sys::kill(grandchild, 0), sys::ESRCH);
         for fd in [reader, writer, hold, release] {
             expect!(119, sys::close(fd.into()), 0);
         }
@@ -701,13 +722,17 @@ struct Ends {
 
 /// A child that runs wild has this long.
 const VICTIM_MS: u64 = 30;
+/// One that must end by itself: no host is busy for so long, so only one that hangs is killed.
+const ENDS_MS: u64 = 5000;
 
 fn frames(rounds: u64, seed: u64) -> i64 {
     let mut r = Random(seed | 1);
     let mut ends = Ends::default();
-    let limit = VICTIM_MS * sys::clock_frequency() / 1000;
     for round in 0..rounds {
         let (how, seed) = (round % KINDS, r.next() | 1);
+        let wild = how == ANYTHING || how == UNASKED;
+        let ms = if wild { VICTIM_MS } else { ENDS_MS };
+        let limit = ms * sys::clock_frequency() / 1000;
         let child = sys::fork();
         if child == 0 {
             sys::exit(victim(how, seed));
@@ -728,8 +753,7 @@ fn frames(rounds: u64, seed: u64) -> i64 {
             sys::yield_now();
         };
         let good = match (how, sys::exited(status), sys::ended_by(status)) {
-            // Preempted for so long, on a busy host.
-            _ if killed => how == ANYTHING || how == UNASKED,
+            _ if killed => wild,
             (ANYTHING | UNASKED, ..) => true,
             (HARMLESS, code, _) => code == Some(0),
             (SIGNAL, code, by) => code == Some(3) || by == 9,
@@ -1103,6 +1127,37 @@ fn data_first(rounds: u64) -> i64 {
     sys::close(reader.into());
     sys::close(writer.into());
     expect!(223, end, 0);
+    0
+}
+
+/// The same for a `write`: room for its byte, then the signal.
+fn room_first(rounds: u64) -> i64 {
+    let Ok((reader, writer)) = sys::pipe() else {
+        return 224;
+    };
+    let full = sys::write_to(writer.into(), &[0; CAPACITY]);
+    expect!(225, full, CAPACITY as i64);
+    let child = |ready| {
+        sig::handle(INTERRUPT, count);
+        for round in 0..rounds {
+            number_to(ready, 1);
+            pause(sweep(round, rounds).0, rounds / 2);
+            // It fills the pipe again.
+            expect!(172, sys::write_to(writer.into(), &[7]), 1);
+            expect!(173, becomes(&HANDLED[INTERRUPT as usize], 1), true);
+            handled(INTERRUPT);
+        }
+        0
+    };
+    let end = with_child(rounds, child, |child, round| {
+        pause(sweep(round, rounds).1, rounds / 2);
+        expect!(226, sys::read(reader.into(), &mut [0]), 1);
+        expect!(227, sig::send(child, INTERRUPT), 0);
+        0
+    });
+    sys::close(reader.into());
+    sys::close(writer.into());
+    expect!(228, end, 0);
     0
 }
 
@@ -1513,10 +1568,11 @@ fn children(rounds: u64) -> i64 {
     0
 }
 
-/// Two children of one parent are strangers to each other.
+/// A child that has given up user 0 cannot signal its sibling, which has not.
 fn siblings() -> i64 {
     let first = ends_after(60_000, 0);
     let second = in_child(|| {
+        expect!(62, become_user(1000), 0);
         for signal in [0, INTERRUPT, KILL, CHILD_EXIT] {
             expect!(61, sys::kill(first as u64, signal), sys::EPERM);
         }

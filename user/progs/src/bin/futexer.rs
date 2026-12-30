@@ -514,8 +514,14 @@ extern "C" fn waits_shortly(i: u64) -> ! {
     while get(&STOP) == 0 {
         let now = get(&WORD);
         random.delay(64);
-        if random.below(8) == 0 {
-            sys::yield_now(); // with one CPU the word changes under it only so
+        // With one CPU the word changes under it only if it lets others run here. A yield may
+        // go to another waiter every time; a sleep lets the wakers go on.
+        match random.below(32) {
+            0 => {
+                sys::sleep_ms(1);
+            }
+            1..=4 => sys::yield_now(),
+            _ => {}
         }
         let ms = random.below(3).into();
         let counter = match sys::futex_wait(&WORD, now, ms) {
@@ -531,7 +537,10 @@ extern "C" fn waits_shortly(i: u64) -> ! {
 
 extern "C" fn wakes_often(rounds: u64) -> ! {
     let mut random = Random(thread::id() + 1);
-    for round in 0..rounds {
+    // Longer than asked if a case has not happened yet, up to a cap.
+    let end = sys::clock_ticks() + 10 * sys::clock_frequency();
+    let mut round = 0;
+    while round < rounds || (!every_case() && sys::clock_ticks() < end) {
         if random.below(2) == 0 {
             WORD.fetch_add(1, Ordering::AcqRel);
         }
@@ -549,8 +558,14 @@ extern "C" fn wakes_often(rounds: u64) -> ! {
             r if r % 8 == 0 => sys::yield_now(),
             _ => random.delay(256),
         }
+        round += 1;
     }
     thread::exit()
+}
+
+/// A wait has been woken, one has found another value and one has run out of time.
+fn every_case() -> bool {
+    [&CAME, &CHANGED, &TIMED_OUT].iter().all(|n| get(n) > 0)
 }
 
 fn race(rounds: u32) -> i64 {
@@ -574,8 +589,7 @@ fn race(rounds: u32) -> i64 {
         get(&TIMED_OUT)
     );
     expect!(1, get(&CAME), get(&COUNTED));
-    let all = [&CAME, &CHANGED, &TIMED_OUT];
-    expect!(2, all.iter().all(|n| get(n) > 0), true);
+    expect!(2, every_case(), true);
     0
 }
 

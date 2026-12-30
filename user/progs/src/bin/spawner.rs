@@ -79,13 +79,14 @@ fn errors() -> i64 {
     for too_long in [16 * 1024 + 1, u64::MAX] {
         expect!(13, sys::spawn_raw(at, len, UNMAPPED, too_long), sys::E2BIG);
     }
+    // Without an x bit, not even for user 0.
+    expect!(24, sys::spawn("/hello.txt", none), sys::EACCES);
     // Not loadable programs.
     for (code, bad) in [
         (20, "/bin/notelf"),
         (21, "/bin/truncated"),
         (22, "/bin/wx"),
         (23, "/bin/huge"),
-        (24, "/hello.txt"),
         (25, "/empty"),
     ] {
         expect!(code, sys::spawn(bad, none), sys::ENOEXEC);

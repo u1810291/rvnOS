@@ -175,6 +175,9 @@ Step 2 adds three rows, each with the children on another CPU and on the same on
   and the call gives `EINTR` or its result; the long write gives whole pieces and loses no byte. A call of over 2 s fails.
   Data that is there and a futex waiter that was chosen come before `EINTR`; ignored and blocked signals end no call; of two
   threads that sleep one goes on. `read_input` with an input device.
+- `signal-ready`: 50 times a byte, then a signal, for a pipe's `read`, and room, then a signal, for its `write`, while the kernel
+  pauses between its look at the pipe and the one for a signal. Without the second look at the pipe it fails at once; `signal-sleep`
+  found that gap by chance, once in many boots.
 - `signal-child`: a handler for signal 17 finds 32 children that end at once or one by one, each once, and always a status.
   Not handled, the signal ends no `wait`; a finished child comes before `EINTR`.
 - `signal-family`: the table "Fork, exec, spawn, threads" of the design, and `kill` on a parent, a sibling and an orphan.

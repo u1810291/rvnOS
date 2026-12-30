@@ -102,6 +102,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "user"
+path = "src/bin/user.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "stormer"
 path = "src/bin/stormer.rs"
 test = false

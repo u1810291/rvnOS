@@ -4,9 +4,10 @@ mod common;
 
 use std::sync::Arc;
 
+use blockdev::ram::RamDisk;
 use common::*;
 use ext2::{Ext2, MountError};
-use vfs::{Error, FileSystem, Inode, Kind, OpenFile, Whence};
+use vfs::{Error, FileSystem, Inode, Kind, Whence};
 
 /// Reads `length` bytes at `offset` in calls of at most `step`, against `expected(position)`:
 /// with a fresh reader for each call, and with one for all.
@@ -239,7 +240,7 @@ fn symlinks_and_wrong_kinds_are_refused() {
         assert_eq!(link.metadata().kind, Kind::Symlink);
         assert_eq!(read_at(&link, 0, &mut [0; 8]), Err(Error::Unsupported));
         assert_eq!(read_dir(&link, 0), Err(Error::NotDirectory));
-        assert_eq!(OpenFile::open(link).err(), Some(Error::Unsupported));
+        assert_eq!(open_file(link).err(), Some(Error::Unsupported));
         let dir = find(&fs, "/dir").unwrap();
         assert_eq!(read_at(&dir, 0, &mut [0; 8]), Err(Error::IsDirectory));
         let hello = find(&fs, "/hello.txt").unwrap();
@@ -252,7 +253,7 @@ fn symlinks_and_wrong_kinds_are_refused() {
 #[test]
 fn an_open_file_reads_through() {
     let fs = mount("ext2-1k.img");
-    let mut file = OpenFile::open(find(&fs, "/pattern.bin").unwrap()).unwrap();
+    let mut file = open_file(find(&fs, "/pattern.bin").unwrap()).unwrap();
     assert_eq!(file.seek(Whence::End, -4), Ok(PATTERN_LEN as u64 - 4));
     let mut buf = [0; 16];
     assert_eq!(file.read(&mut buf), Ok(4));
@@ -263,7 +264,7 @@ fn an_open_file_reads_through() {
 #[test]
 fn a_sequential_read_joins_blocks_and_keeps_pointer_blocks() {
     let disk = TestDisk::new(Arc::new(image("ext2-1k.img")), None);
-    let fs = Ext2::mount(disk.clone()).unwrap();
+    let fs = Ext2::mount(disk.clone(), || true).unwrap();
     let file = find(&fs, "/pattern.bin").unwrap();
     let before = disk.reads();
     let mut buf = vec![0; PATTERN_LEN];
@@ -312,11 +313,11 @@ fn a_failing_disk_is_an_io_error() {
     disk.fail_from
         .store(0, std::sync::atomic::Ordering::Relaxed);
     assert_eq!(
-        Ext2::mount(disk).err(),
+        Ext2::mount(disk, || true).err(),
         Some(MountError::Io(blockdev::Error::TimedOut))
     );
     let disk = TestDisk::new(data, None);
-    let fs = Ext2::mount(disk.clone()).unwrap();
+    let fs = Ext2::mount(disk.clone(), || true).unwrap();
     let file = find(&fs, "/pattern.bin").unwrap();
     disk.fail_from
         .store(disk.reads(), std::sync::atomic::Ordering::Relaxed);
@@ -350,7 +351,7 @@ fn files_beyond_the_first_block_group() {
 }
 
 fn pattern_file(disk: &Arc<TestDisk>) -> Arc<dyn Inode> {
-    find(&Ext2::mount(disk.clone()).unwrap(), "/pattern.bin").unwrap()
+    find(&Ext2::mount(disk.clone(), || true).unwrap(), "/pattern.bin").unwrap()
 }
 
 #[test]
@@ -386,7 +387,7 @@ fn a_failed_look_ahead_loses_nothing() {
 #[test]
 fn a_path_walk_reads_each_group_descriptor_once() {
     let disk = TestDisk::new(Arc::new(image("ext2-1k-groups.img")), None);
-    let (fs, requests) = disk.count(|| Ext2::mount(disk.clone()).unwrap());
+    let (fs, requests) = disk.count(|| Ext2::mount(disk.clone(), || true).unwrap());
     assert_eq!(requests, 1);
     let path = "/nested/a/b/deep.txt";
     // The root and four names: an inode each, and a directory block for each name. The first
@@ -403,7 +404,7 @@ fn a_bad_group_descriptor_is_not_remembered() {
     // The high byte of the first group's inode table, in the block after the superblock's.
     let damage = Some((2 * 1024 + 8 + 3, 0xFF));
     let disk = TestDisk::new(Arc::new(image("ext2-1k.img")), damage);
-    let fs = Ext2::mount(disk.clone()).unwrap();
+    let fs = Ext2::mount(disk.clone(), || true).unwrap();
     let root = || disk.count(|| fs.root().map(|_| ()));
     for _ in 0..2 {
         assert_eq!(root(), (Err(Error::Corrupt), 1));
@@ -421,8 +422,8 @@ fn a_kept_reader_has_no_data_once_the_disk_fails() {
     use std::sync::atomic::Ordering::Relaxed;
     for path in ["/hello.txt", "/pattern.bin"] {
         let disk = TestDisk::new(Arc::new(image("ext2-1k.img")), None);
-        let fs = Ext2::mount(disk.clone()).unwrap();
-        let mut file = OpenFile::open(find(&fs, path).unwrap()).unwrap();
+        let fs = Ext2::mount(disk.clone(), || true).unwrap();
+        let mut file = open_file(find(&fs, path).unwrap()).unwrap();
         // Of the longer file, this leaves the reader its indirect block.
         assert!(file.read(&mut [0; 20_000]).unwrap() > 0);
         file.seek(Whence::Start, 0).unwrap();
@@ -435,7 +436,7 @@ fn a_kept_reader_has_no_data_once_the_disk_fails() {
         }
     }
     let disk = TestDisk::new(Arc::new(image("ext2-1k.img")), None);
-    let fs = Ext2::mount(disk.clone()).unwrap();
+    let fs = Ext2::mount(disk.clone(), || true).unwrap();
     let mut dir = find(&fs, "/nested").unwrap().reader();
     for _ in 0..2 {
         let (found, result) = entries(&mut *dir, 0, usize::MAX);
@@ -448,4 +449,52 @@ fn a_kept_reader_has_no_data_once_the_disk_fails() {
             (Vec::new(), Err(Error::Io))
         );
     }
+}
+
+thread_local! {
+    /// How often [`limited`] still says yes on this thread.
+    static ALLOWED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn limited() -> bool {
+    ALLOWED.with(|left| left.get().checked_sub(1).map(|n| left.set(n)).is_some())
+}
+
+/// The bytes of /pattern.bin after the first, read from an offset inside a block.
+fn pattern_tail(fs: &Ext2) -> Result<Vec<u8>, Error> {
+    let file = fs.root()?.lookup(b"pattern.bin")?;
+    let mut bytes = vec![0; PATTERN_LEN - 1];
+    let mut reader = file.reader();
+    let mut done = 0;
+    while done < bytes.len() {
+        done += reader.read_at(1 + done as u64, &mut bytes[done..])?;
+    }
+    Ok(bytes)
+}
+
+#[test]
+fn a_refused_buffer_or_object_is_no_memory_and_changes_nothing() {
+    let disk = Arc::new(RamDisk::from_bytes(image("ext2-1k.img")));
+    ALLOWED.set(0);
+    assert_eq!(
+        Ext2::mount(disk.clone(), limited).err(),
+        Some(MountError::NoMemory)
+    );
+    ALLOWED.set(1);
+    let fs = Ext2::mount(disk, limited).unwrap();
+    // Each place that asks is in turn the first refused, until none is.
+    let mut places = 0;
+    loop {
+        ALLOWED.set(places);
+        match pattern_tail(&fs) {
+            Ok(_) => break,
+            Err(e) => assert_eq!(e, Error::NoMemory, "after {places}"),
+        }
+        ALLOWED.set(u32::MAX);
+        let bytes = pattern_tail(&fs).unwrap();
+        assert!((0..bytes.len()).all(|i| bytes[i] == pattern(1 + i)));
+        places += 1;
+    }
+    // The root, the file, pointer blocks and data blocks.
+    assert!(places >= 4, "{places}");
 }

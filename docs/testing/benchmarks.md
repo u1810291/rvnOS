@@ -93,9 +93,10 @@ unverified and not implemented:
 
 ## Comparing two versions of this kernel
 
-`scripts/bench-versions.sh [--runs N] [--hvf] BASE NEW` answers "did this change make it slower?". It
+`scripts/bench-versions.sh [--runs N] [--hvf] [--smp N] BASE NEW` answers "did this change make it slower?". It
 builds both git revisions (committed code only) in a temporary worktree, boots them alternately on the
-same machine as above, and writes `target/bench-versions/report.md`.
+same machine as above, and writes `target/bench-versions/report.md`. `--smp N` sets the number of CPUs (default 1).
+`scripts/make-bench-root.sh` makes the root disk for the path scenarios, the same one for both versions.
 
 These scenarios run on this kernel only and are shown only here:
 
@@ -106,8 +107,10 @@ These scenarios run on this kernel only and are shown only here:
 | `display_full` | filling and showing the whole screen (1280x800 in QEMU): mostly pixels |
 | `yield_crowded` | `yield_switch` beside 200 sleeping threads: what a switch costs because other threads exist |
 | `signal_self` | a process signals itself: `kill`, an empty handler and its return, 20,000 times |
-| `signal_running` | from before `kill` to the handler of a child that computes on another CPU, 2,000 times; ends with one reading of the clock, a system call. Needs two CPUs, so `bench-versions.sh`, which boots one, says it is skipped |
+| `signal_running` | from before `kill` to the handler of a child that computes on another CPU, 2,000 times; ends with one reading of the clock, a system call. Needs two CPUs, so with one (the default of `bench-versions.sh`) `bench` says it is skipped |
 | `signal_asleep` | the same for a child that sleeps in `futex_wait` |
+| `open_nested` | a process opens and closes `/a/b/c/d/leaf` on the ext2 root disk, 500 times |
+| `spawn_path` | the kernel starts `/bin/exit0` from that disk and waits for it, 1,000 times |
 | `scale_compute_K` | the same work on K CPUs at once, K = 1, 2, 4 and all if there are more; here 100 hash rounds, no system call: the control |
 | `scale_getpid_K` | the same with the null system call |
 | `scale_yield_K` | the same with two processes on each CPU that yield to each other; one operation is one yield |
@@ -357,6 +360,28 @@ With one CPU (`--smp 1`, 20 boots each in turn, median and middle half, `tools/b
 
 It costs memory: a `Thread` with its reference counts takes 640 bytes instead of 208, the image in memory 20 KiB more. There
 is no scenario for pipes. Nothing was measured on a phone.
+
+### P4 (users and permissions), 2026-12-30
+
+957fab4 (P4's benchmarks only) against cf1b851, `--hvf`, 40 boots each, medians, on a Mac restarted just before. In brackets the
+base against itself, also 40 boots each. With 20 boots `proc_spawn_exit` differed by 2 to 3% from itself, hence 40.
+
+| Measurement | One CPU | Four CPUs | Limit |
+|---|---|---|---|
+| `syscall_null` | -0.4% (+0.4%) | -0.4% (+0.1%) | +5% |
+| `open_nested` | +0.1% (-0.0%) | -0.1% (-0.1%) | +5% |
+| `spawn_path` | +0.9% (+0.0%) | +0.5% (+0.1%) | +5% |
+| `proc_spawn_exit` | -0.7% (+0.4%) | +1.9% (-0.8%) | +5% |
+| `scale_getpid`, one CPU over four | | 45.4 / 11.9 ns = 3.8 | at least 3.0 |
+
+`open_nested` makes no disk request more: `a_path_walk_reads_each_group_descriptor_once` counts them, 11 and then 9 as before P4.
+
+**Slower, without a limit: the futex turn.** `scale_futex` with two CPUs at once went from 277 to 338 ns (+22%, clear); with
+one CPU from 248 to 256 ns (+3%), with four no change. The yield of two processes with two CPUs at once is 4% slower. The base
+against itself differed by 0.4% at most in these. By commit (6 boots each, two CPUs): step 2 (IDs in the table) +6%, step 3 (file
+permissions) +19%, every later one 18 to 22%. Step 3 changes nothing in the futex, the scheduler or the process table, and the
+locks of both lie in cache lines of their own before and after. So where the code lies in memory is the likely cause. That is
+not proven.
 
 ## Sleep sweep (TMR-001)
 

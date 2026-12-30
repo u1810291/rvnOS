@@ -78,6 +78,11 @@ pub const BENCH_SIGNAL: u64 = 27;
 /// Benchmark: works for a given time beside processes that do the same on other CPUs, and ends with
 /// the number of its operations. `aux` is a `benchcore::scale::argument`.
 pub const BENCH_SCALE: u64 = 28;
+/// Benchmark: opens and closes a file at the end of a nested path on the root filesystem
+/// (scripts/make-bench-root.sh).
+pub const BENCH_OPEN: u64 = 29;
+/// Times [`BENCH_OPEN`] opens and closes it.
+const OPENS: u64 = 500;
 /// Colour of the marker pixel at (3, 2) that `FB_HOLD` draws, checked by the kernel self-test.
 pub const FB_MARKER: u32 = 0x0012_3456;
 
@@ -185,6 +190,7 @@ fn main() -> i64 {
         BENCH_YIELD_THREAD => bench_yield_thread(),
         BENCH_SIGNAL => bench_signal(aux == 1),
         BENCH_SCALE => bench_scale(aux),
+        BENCH_OPEN => bench_open(),
         BENCH_SLEEP => bench_sleep(aux),
         BENCH_NOOP => 0,
         BENCH_SURVIVOR => bench_survivor(),
@@ -400,6 +406,23 @@ fn bench_solo() -> i64 {
 fn bench_survivor() -> i64 {
     let (ns, check) = timed(|| benchcore::int_hash(benchcore::iters::ISOLATION_ROUNDS));
     report("isolation", ns, 1, check);
+    0
+}
+
+fn bench_open() -> i64 {
+    let (ns, failed) = timed(|| {
+        for _ in 0..OPENS {
+            let fd = sys::open("/a/b/c/d/leaf");
+            if fd < 0 || sys::close(fd as u64) != 0 {
+                return 1;
+            }
+        }
+        0
+    });
+    if failed != 0 {
+        return 1;
+    }
+    report("open_nested", ns, OPENS, 0);
     0
 }
 
@@ -741,7 +764,7 @@ fn sys_sweep(pid: u64) -> i64 {
     // argument set, the special numbers (powers of two and their predecessors, the probe
     // number that must stay refused, the top of the range) with all of them.
     let small = [0, 1, u64::MAX, dots];
-    for nr in 34..=255u64 {
+    for nr in 36..=255u64 {
         for &a0 in &small {
             for &a1 in &small {
                 for &a2 in &small {
@@ -802,6 +825,9 @@ fn sys_sweep(pid: u64) -> i64 {
                     s.call(sys::CLOSE, [a0, a1, a2], |r| r == sys::EBADF);
                 }
                 s.call(sys::PIPE, [a0, a1, a2], |r| r == EFAULT);
+                // No address here can be written, and none holds a record of IDs.
+                s.call(sys::GET_IDS, [a0, a1, a2], |r| r == EFAULT);
+                s.call(sys::SET_IDS, [a0, a1, a2], |r| matches!(r, EFAULT | EINVAL));
                 let want = match (a0, a1) {
                     (0 | 1, 0 | 1) => a1 as i64,
                     _ => sys::EBADF,

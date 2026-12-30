@@ -17,6 +17,7 @@ const BENCH_YIELD_THREAD: u64 = 25;
 const BENCH_YIELD_CROWDED: u64 = 26;
 const BENCH_SIGNAL: u64 = 27;
 const BENCH_SCALE: u64 = 28;
+const BENCH_OPEN: u64 = 29;
 const BENCH_NOOP: u64 = 18;
 const BENCH_SURVIVOR: u64 = 19;
 /// `FAULT_UNMAPPED` of user/init: loads from an unmapped address, so the kernel kills it.
@@ -26,6 +27,7 @@ const FAULT_UNMAPPED: u64 = 1;
 const REBIND_OPS: u64 = 32;
 const DISPLAY_SMALL_OPS: u64 = 256;
 const DISPLAY_FULL_OPS: u64 = 16;
+const SPAWN_PATH_OPS: u64 = 1000;
 /// Sleeping threads beside the yielding pair of `yield_crowded`.
 const CROWD: usize = 200;
 
@@ -256,6 +258,36 @@ fn signal_scenario() -> bool {
     ended == Some(Status::Exited(0))
 }
 
+/// Path walking on the root filesystem: a process opens a nested file again and again, and the
+/// kernel starts a program from it. The files are those of scripts/make-bench-root.sh. Skipped,
+/// with a line saying so, without a root filesystem.
+fn path_scenarios() -> bool {
+    if !crate::fs::is_mounted() {
+        kprintln!("bench: no root filesystem, path scenarios skipped");
+        return true;
+    }
+    benchcore::warm_up();
+    let opened = run_process(BENCH_OPEN) == Some(Status::Exited(0));
+
+    const PROGRAM: &[u8] = b"/bin/exit0";
+    let mut args = proc::ArgBlock::new();
+    if args.push(PROGRAM).is_err() {
+        return false;
+    }
+    benchcore::warm_up();
+    let start = kcore::timer::counter();
+    let exited = (0..SPAWN_PATH_OPS)
+        .filter(|_| {
+            process::spawn_path(PROGRAM, &args, 0)
+                .ok()
+                .and_then(|p| process::wait_reap(p, LIMIT_MS))
+                == Some(Status::Exited(0))
+        })
+        .count() as u64;
+    emit("spawn_path", since(start), SPAWN_PATH_OPS, 0);
+    opened && exited == SPAWN_PATH_OPS
+}
+
 /// The same work on 1, 2, 4 and all CPUs at once, one process or pair of them on each. A line's
 /// `iters` is what all CPUs did together in the common time `total_ns`.
 fn scale_scenarios() -> bool {
@@ -351,6 +383,7 @@ pub fn run() {
     let devices = rebind_scenario() & display_scenarios();
     let crowded = crowded_scenario();
     let signals = signal_scenario();
+    let paths = path_scenarios();
     let scaled = scale_scenarios();
 
     let ok = solo == Some(Status::Exited(0))
@@ -361,6 +394,7 @@ pub fn run() {
         && devices
         && crowded
         && signals
+        && paths
         && scaled;
     kprintln!("bench: {}", if ok { "done" } else { "FAILED" });
 }

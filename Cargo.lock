@@ -21,8 +21,13 @@ version = "0.1.0"
 name = "cmdline"
 version = "0.1.0"
 dependencies = [
+ "cred",
  "signal",
 ]
+
+[[package]]
+name = "cred"
+version = "0.1.0"
 
 [[package]]
 name = "devgraph"
@@ -51,6 +56,7 @@ name = "ext2"
 version = "0.1.0"
 dependencies = [
  "blockdev",
+ "cred",
  "vfs",
 ]
 
@@ -88,6 +94,7 @@ dependencies = [
  "benchcore",
  "blockdev",
  "cmdline",
+ "cred",
  "devgraph",
  "displaydev",
  "elf",
@@ -172,6 +179,7 @@ version = "0.1.0"
 name = "proctable"
 version = "0.1.0"
 dependencies = [
+ "cred",
  "signal",
 ]
 
@@ -201,6 +209,9 @@ dependencies = [
 [[package]]
 name = "vfs"
 version = "0.1.0"
+dependencies = [
+ "cred",
+]
 
 [[package]]
 name = "virtio"

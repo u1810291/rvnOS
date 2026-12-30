@@ -4,7 +4,8 @@
 
 use alloc::vec::Vec;
 
-use cmdline::{Ahead, Edit, Line};
+use cmdline::{Ahead, Edit, Line, Target};
+use cred::{Access, Credentials};
 use fdt::Fdt;
 
 use crate::files::Object;
@@ -79,7 +80,11 @@ fn ls_line(meta: Option<vfs::Metadata>, name: &str) {
         vfs::Kind::Symlink => 'l',
         vfs::Kind::Other => '?',
     };
-    kprintln!("{kind} {:>10} {name}", meta.size);
+    let (mode, user, group) = (meta.mode & 0o7777, meta.user, meta.group);
+    kprintln!(
+        "{kind} {mode:04o} {user:>5} {group:>5} {:>10} {name}",
+        meta.size
+    );
 }
 
 fn ls(path: &str) {
@@ -89,7 +94,7 @@ fn ls(path: &str) {
 }
 
 fn list_directory(path: &str) -> Result<(), vfs::Error> {
-    let inode = crate::fs::lookup(path.as_bytes())?;
+    let inode = crate::fs::lookup(path.as_bytes(), &Credentials::ROOT)?;
     if inode.metadata().kind != vfs::Kind::Directory {
         ls_line(Some(inode.metadata()), path);
         return Ok(());
@@ -105,6 +110,36 @@ fn list_directory(path: &str) -> Result<(), vfs::Error> {
     })
 }
 
+/// The `ps` command. One entry at a time and nothing allocated, so that it works with a full heap;
+/// a process that ends meanwhile is not shown.
+pub fn ps() {
+    let mut after = 0;
+    while let Some(p) = crate::process::next_after(after) {
+        let (pid, user, name) = (p.pid, p.user, p.name);
+        let (status, written) = (p.status, p.written);
+        kprintln!("{pid:>3} {user:>5} {name:<8} {status:?}, wrote {written} bytes");
+        after = pid;
+    }
+}
+
+/// The `threads` command, like [`ps`].
+pub fn threads() {
+    let mut after = None;
+    while let Some(t) = crate::sched::next_after(after) {
+        after = Some(t.tid);
+        kprintln!(
+            "{:>3} {:<10} cpu{} prio {} {:?}, runtime {} ticks, {} switches",
+            t.tid,
+            t.name,
+            t.cpu,
+            t.priority,
+            t.state,
+            t.runtime,
+            t.switches
+        );
+    }
+}
+
 fn cat(path: &str) {
     if let Err(e) = print_file(path) {
         kprintln!("cat: {e}");
@@ -114,7 +149,7 @@ fn cat(path: &str) {
 /// Writes the file to the console, with every byte that is not printable ASCII, newline or tab
 /// shown as '.': a terminal would act on others, 0x80 to 0x9F included.
 fn print_file(path: &str) -> Result<(), vfs::Error> {
-    let file = crate::fs::open(path.as_bytes())?;
+    let file = crate::fs::open(path.as_bytes(), &Credentials::ROOT, Access::Read)?;
     let mut buf = Vec::new();
     buf.try_reserve_exact(4096)
         .map_err(|_| vfs::Error::NoMemory)?;
@@ -126,11 +161,7 @@ fn print_file(path: &str) -> Result<(), vfs::Error> {
             return Ok(());
         }
         let chunk = buf.get_mut(..n).ok_or(vfs::Error::Io)?;
-        for b in chunk.iter_mut() {
-            if !matches!(*b, 0x20..=0x7e | b'\n' | b'\t') {
-                *b = b'.';
-            }
-        }
+        cmdline::to_printable(chunk);
         crate::console::write_bytes(chunk);
     }
 }
@@ -160,9 +191,10 @@ struct Programs {
 ///
 /// No end is kept here. So if one cannot start, the one before it gets `EPIPE` and the one after
 /// it the end of the data. `false` if one of them is empty; then nothing starts. They and their
-/// descendants belong to `job`.
+/// descendants belong to `job`, and every one of them has the IDs `who`.
 pub fn start_pipeline(
     job: Job,
+    who: Credentials,
     command: &str,
     mut report: impl FnMut(&str, Result<Pid, SpawnError>),
 ) -> bool {
@@ -183,7 +215,7 @@ pub fn start_pipeline(
         let input = core::mem::replace(&mut input, next);
         report(
             path,
-            output.and_then(|output| start_stage(job, path, stage, input, output)),
+            output.and_then(|output| start_stage(job, who, path, stage, input, output)),
         );
     }
     true
@@ -192,6 +224,7 @@ pub fn start_pipeline(
 /// Starts one program of a pipeline. argv[0] is the path.
 fn start_stage(
     job: Job,
+    who: Credentials,
     path: &str,
     words: &str,
     input: Object,
@@ -207,6 +240,7 @@ fn start_stage(
     }
     crate::process::spawn_in_job(
         job,
+        who,
         path.as_bytes(),
         &args,
         crate::process::next_cpu(),
@@ -214,9 +248,12 @@ fn start_stage(
     )
 }
 
-/// `run PATH [ARGS...] [| PATH [ARGS...]]... [&]`: starts the programs, prints their pids and, without
-/// `&`, waits until all have ended.
-fn run_programs(command: &str, programs: &mut Programs) {
+/// The user `run` starts programs as, and the group of the same number.
+const RUN_USER: u32 = 1000;
+
+/// `run PATH [ARGS...] [| PATH [ARGS...]]... [&]`, and the same after `as USER[:GROUP]`: starts the
+/// programs with the IDs `who`, prints their pids and, without `&`, waits until all have ended.
+fn run_programs(who: Credentials, command: &str, programs: &mut Programs) {
     report_finished(&mut programs.started);
     let (command, background) = cmdline::background(command);
     if command.is_empty() {
@@ -235,7 +272,7 @@ fn run_programs(command: &str, programs: &mut Programs) {
         return;
     }
     let job = crate::process::new_job();
-    let whole = start_pipeline(job, command, |path, started| match started {
+    let whole = start_pipeline(job, who, command, |path, started| match started {
         Ok(pid) => {
             kprintln!("started pid {pid}");
             pids.push(pid);
@@ -267,12 +304,36 @@ fn wait_for(waited: &mut Vec<Pid>, job: Job, ahead: &mut Ahead) {
     }
 }
 
+/// `run`: user [`RUN_USER`]. A number that is no ID starts nothing: there is no other user to fall
+/// back to.
+fn run_ordinary(command: &str, programs: &mut Programs) {
+    if let Some(who) = Credentials::new(RUN_USER, RUN_USER, &[]) {
+        run_programs(who, command, programs);
+    }
+}
+
+/// `as USER[:GROUP] ...`. A bad or missing number starts nothing.
+fn run_as(args: &str, programs: &mut Programs) {
+    match cmdline::run_as(args) {
+        Ok((who, command)) => run_programs(who, command, programs),
+        Err(e) => kprintln!("as: {e}"),
+    }
+}
+
 /// `kill PID [SIGNAL]`, for any process: nothing else reaches those of `&` and those whose parent
-/// has ended.
+/// has ended. `kill user USER [SIGNAL]` reaches all of a user at once, so that one that keeps
+/// forking does not outrun it.
 fn kill(args: &str) {
     match cmdline::kill(args) {
-        Ok((pid, signal)) if crate::process::send(pid, signal) => {}
-        Ok((pid, _)) => kprintln!("kill: no process {pid}"),
+        Ok((Target::Process(pid), signal)) => {
+            if !crate::process::send(pid, signal) {
+                kprintln!("kill: no process {pid}");
+            }
+        }
+        Ok((Target::User(user), signal)) => match crate::process::signal_user(user, signal) {
+            0 => kprintln!("kill: no process of user {user}"),
+            n => kprintln!("kill: signalled {n} processes of user {user}"),
+        },
         Err(e) => kprintln!("kill: {e}"),
     }
 }
@@ -281,7 +342,7 @@ fn execute(command: &str, fdt: &Fdt, programs: &mut Programs) {
     match command.trim() {
         "" => {}
         "help" => kprintln!(
-            "commands: uptime, cpus, threads, ps, timeline, mem, devices, bind PATH, unbind PATH, ls [PATH], cat PATH, run PATH [ARGS...] [| PATH [ARGS...]]... [&], kill PID [SIGNAL], dt, date, selftest, poweroff, reboot"
+            "commands: uptime, cpus, threads, ps, timeline, mem, devices, bind PATH, unbind PATH, ls [PATH], cat PATH, run PATH [ARGS...] [| PATH [ARGS...]]... [&], as USER[:GROUP] PATH ..., kill PID [SIGNAL], kill user USER [SIGNAL], dt, date, selftest, poweroff, reboot"
         ),
         "ls" => ls("/"),
         "cpus" => {
@@ -299,25 +360,8 @@ fn execute(command: &str, fdt: &Fdt, programs: &mut Programs) {
                 );
             }
         }
-        "ps" => {
-            for (pid, name, status, written) in crate::process::list() {
-                kprintln!("{pid:>3} {name:<8} {status:?}, wrote {written} bytes");
-            }
-        }
-        "threads" => {
-            for t in crate::sched::threads() {
-                kprintln!(
-                    "{:>3} {:<10} cpu{} prio {} {:?}, runtime {} ticks, {} switches",
-                    t.tid,
-                    t.name,
-                    t.cpu,
-                    t.priority,
-                    t.state,
-                    t.runtime,
-                    t.switches
-                );
-            }
-        }
+        "ps" => ps(),
+        "threads" => threads(),
         "devices" => crate::devices::print(),
         "date" => match crate::rtc::now() {
             Some(t) => kprintln!("{}", pl031::DateTime::from_unix(u64::from(t))),
@@ -350,6 +394,7 @@ fn execute(command: &str, fdt: &Fdt, programs: &mut Programs) {
             crate::selftest::run(fdt, None, true);
         }
         "kill" => kill(""),
+        "as" => run_as("", programs),
         "poweroff" => crate::power::shutdown(crate::power::Action::Off),
         "reboot" => crate::power::shutdown(crate::power::Action::Reset),
         other => match other.split_once(' ') {
@@ -357,7 +402,8 @@ fn execute(command: &str, fdt: &Fdt, programs: &mut Programs) {
             Some(("bind", path)) => report(crate::devices::bind(path.trim())),
             Some(("ls", path)) => ls(path.trim()),
             Some(("cat", path)) => cat(path.trim()),
-            Some(("run", words)) => run_programs(words, programs),
+            Some(("run", words)) => run_ordinary(words, programs),
+            Some(("as", args)) => run_as(args, programs),
             Some(("kill", args)) => kill(args),
             _ => kprintln!("unknown command: {other}"),
         },

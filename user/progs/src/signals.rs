@@ -41,6 +41,14 @@ pub fn in_child(f: impl FnOnce() -> i64) -> i64 {
     }
 }
 
+/// Gives up user 0: the process is of `user` and the group of the same number from here on.
+pub fn become_user(user: u32) -> i64 {
+    let mut ids = [0; 20];
+    ids[0] = user;
+    ids[1] = user;
+    sys::set_ids(&ids)
+}
+
 /// Runs `parts` until one fails, and gives its number.
 pub fn all_of(parts: &[fn() -> i64]) -> i64 {
     let results = parts.iter().map(|part| part());

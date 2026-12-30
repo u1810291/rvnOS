@@ -13,6 +13,8 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use cred::{Access, Credentials, may_access};
+
 pub mod abi;
 mod file;
 mod table;
@@ -44,6 +46,8 @@ pub enum Error {
     TooManyFiles,
     Invalid,
     ReadOnly,
+    /// The permission bits do not allow it.
+    Denied,
 }
 
 impl Error {
@@ -61,6 +65,7 @@ impl Error {
             Self::TooManyFiles => "too many open files",
             Self::Invalid => "invalid argument",
             Self::ReadOnly => "read-only filesystem",
+            Self::Denied => "permission denied",
         }
     }
 }
@@ -88,6 +93,20 @@ pub struct Metadata {
     /// The mode word as the filesystem stores it (type and permission bits).
     pub mode: u16,
     pub links: u16,
+    /// The owner.
+    pub user: u32,
+    pub group: u32,
+}
+
+impl Metadata {
+    /// [`Error::Denied`] unless the permission bits give `who` this `access`.
+    fn check(&self, who: &Credentials, access: Access) -> Result<(), Error> {
+        if may_access(who, self.user, self.group, self.mode, access) {
+            Ok(())
+        } else {
+            Err(Error::Denied)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,13 +150,15 @@ pub trait FileSystem: Send + Sync {
     fn root(&self) -> Result<Arc<dyn Inode>, Error>;
 }
 
-/// Finds the inode named by an absolute `path`.
+/// Finds the inode named by an absolute `path`, on behalf of `who`, who needs search permission on
+/// each directory in which a name is looked up, `.` and `..` included. The access to what is found
+/// is not looked at: that is [`OpenFile::open`]'s.
 ///
 /// `..` returns to a directory already walked, never asking the disk, so a damaged directory
 /// cannot make a loop. A directory that holds itself can still be entered again and again, so
 /// a path that needs more than [`LOOKUPS_MAX`] lookups is [`Error::NameTooLong`]. Symbolic links
 /// are not followed.
-pub fn walk(fs: &dyn FileSystem, path: &[u8]) -> Result<Arc<dyn Inode>, Error> {
+pub fn walk(fs: &dyn FileSystem, path: &[u8], who: &Credentials) -> Result<Arc<dyn Inode>, Error> {
     if path.is_empty() {
         return Err(Error::NotFound);
     }
@@ -152,8 +173,13 @@ pub fn walk(fs: &dyn FileSystem, path: &[u8]) -> Result<Arc<dyn Inode>, Error> {
     let mut lookups = 0;
     for name in path.split(|&b| b == b'/') {
         // Anything after a slash, even nothing, needs a directory before it.
-        if current.metadata().kind != Kind::Directory {
+        let directory = current.metadata();
+        if directory.kind != Kind::Directory {
             return Err(Error::NotDirectory);
+        }
+        // Empty components, from `//` or a slash at the end, name nothing.
+        if !name.is_empty() {
+            directory.check(who, Access::Search)?;
         }
         match name {
             b"" | b"." => {}

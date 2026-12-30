@@ -142,6 +142,13 @@ impl<R: Copy + PartialEq> Class<R> {
         }
     }
 
+    /// Takes `me` off as the reader to be woken: it will not look again. Another stays.
+    pub fn forget(&mut self, me: Option<R>) {
+        if self.reader == me {
+            self.reader = None;
+        }
+    }
+
     /// The reader to wake after events were pushed.
     pub fn take_reader(&mut self) -> Option<R> {
         self.reader.take()
@@ -307,6 +314,17 @@ mod tests {
         assert_eq!(c.reader(), Some(1));
         c.push(KEY, 0);
         assert_eq!(c.poll(&mut Vec::new(), 8, Some(1), true), Poll::Ready(1));
+        assert_eq!(c.reader(), None);
+    }
+
+    #[test]
+    fn a_reader_that_is_forgotten_clears_only_its_own_slot() {
+        let (mut c, _) = one();
+        sleep(&mut c, 1);
+        c.forget(Some(2));
+        c.forget(None);
+        assert_eq!(c.reader(), Some(1));
+        c.forget(Some(1));
         assert_eq!(c.reader(), None);
     }
 

@@ -81,6 +81,8 @@ pub enum ReadError {
     NoMemory,
     /// Nothing is queued, and the caller must leave its process or has a signal to handle.
     Interrupted,
+    /// The caller may not read input. Nothing was taken from the queue.
+    NotAllowed,
 }
 
 pub fn is_present() -> bool {
@@ -92,14 +94,29 @@ pub fn is_present() -> bool {
 /// then, possibly nothing; that is [`ReadError::Interrupted`] if the caller is to leave or handle a
 /// signal. What is queued is delivered even when no device is left; only then is it
 /// [`ReadError::NoDevice`]. `max` 0 asks whether there is a device.
-pub fn read(out: &mut Vec<Stamped>, max: usize) -> Result<usize, ReadError> {
+///
+/// `allowed` is asked before each look, also after the sleep, as the rights of the caller can
+/// change meanwhile. A caller refused then is not left registered and takes no event.
+pub fn read(
+    out: &mut Vec<Stamped>,
+    max: usize,
+    allowed: impl Fn() -> bool,
+) -> Result<usize, ReadError> {
     if max == 0 {
+        if !allowed() {
+            return Err(ReadError::NotAllowed);
+        }
         return is_present().then_some(0).ok_or(ReadError::NoDevice);
     }
     // Everything that can fail happens before an event leaves the queue, and outside its lock.
     out.try_reserve(max).map_err(|_| ReadError::NoMemory)?;
     let me = sched::current();
     for attempt in 0..2 {
+        // Outside the class's lock: the question takes other locks.
+        if !allowed() {
+            CLASS.with(|c| c.forget(me));
+            return Err(ReadError::NotAllowed);
+        }
         // Looking for a device and registering to be woken are one step: a removal comes
         // either before both or after both.
         match CLASS.with(|c| c.poll(out, max, me, attempt == 0)) {
