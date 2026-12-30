@@ -3,15 +3,22 @@
 What is done, what is left and how to continue. **Start here when picking the work up again**, and update this file
 whenever a step ends. Details are in the linked documents.
 
-**Last updated:** 2026-12-29, evening.
+**Last updated:** 2026-12-30, morning.
 
 ## Where we are right now
 
 **P3 is finished and in `main`** (#41, #42), and so are the faster `exec` and the system calls without shared locks (#43).
 
 **Working on:** P4, users and permissions, on `feat/p4-users`. The
-[design](../design/users-and-permissions.md) is approved. Steps 1 to 4 of 5 are done. Of step 5 the independent review and its
-fixes are done; the full suite and the measurements are left.
+[design](../design/users-and-permissions.md) is approved and all 5 steps are done, on the local branch. The push and the pull
+request are left.
+
+- **Full suite:** 69 of 71 jobs passed in one run at 078fd53. The other two failed because of a test that did not fill the heap,
+  since corrected, and a disk request that took over 1 s while macOS was short of memory; both pass since. No single run had all 71.
+- **Speed:** all within the limits. A futex turn with two CPUs at once is 22% slower, which has no limit; the cause is not proven
+  ([benchmarks](../testing/benchmarks.md)).
+- **Found on the way, older than P4:** a pipe's `read` or `write` could give `EINTR` although its byte or room had come before the
+  signal. Fixed in 078fd53.
 
 | Work | Branch | State |
 |---|---|---|
@@ -19,7 +26,7 @@ fixes are done; the full suite and the measurements are left.
 | Signals, known limits, parallel tests, memory review and its fixes | `feat/p3-signals` | In `main` (#42) |
 | Slow `exec` beside busy threads: **23.5 s before, 0.17 s now** | `perf/exec-wakeup` | In `main` (#43) |
 | System calls without shared locks (F8): four CPUs do **3.8 times** the work of one, before 0.2 | `perf/exec-wakeup` | In `main` (#43) |
-| P4, users and permissions | `feat/p4-users` | Design approved; step 5 of 5 in work |
+| P4, users and permissions | `feat/p4-users` | All 5 steps done, not pushed |
 
 **Next, in this order**
 
@@ -28,13 +35,13 @@ fixes are done; the full suite and the measurements are left.
 | 1 | **Finish P3:** signals step 4 and its review | Done | No |
 | 2 | **Finish P3:** full suite with 5 repeats, independent review, pull request | Done | No |
 | 3 | Slow `exec` beside busy threads; measure how long CPUs wait for each other's locks (F8 of the audit) | Done | No |
-| 4 | P4, users and permissions: 5 steps | 2 to 3 hours, much of it tests | To approve the push |
+| 4 | P4, users and permissions: 5 steps | Done, not pushed | To approve the push |
 | 5 | P5, networking: comparison and design only | 30 to 60 minutes | To approve the design |
 | 6 | D3.1, the Pixel part that needs no phone | not estimated | No |
 
 The times are estimates of 2026-12-29, about 10:00. The code of P4 and P5 is not in them.
 
-**Waiting for the owner:** nothing at the moment. Before the phone holds real data: whether its serial shell stays (decision 10 of the
+**Waiting for the owner:** the push of P4. Before the phone holds real data: whether its serial shell stays (decision 10 of the
 [P4 design](../design/users-and-permissions.md)).
 
 **How steps are tested from item 3 on:** each step gets the host tests and one fast run with four CPUs. One CPU, emulation
@@ -281,7 +288,7 @@ SMMU and on HVF with four CPUs; `ls` and `cat` in the shell. The full `scripts/t
 | P1 | Reading files from an ext2 disk | Done, in `main` (#31) |
 | P2 | Programs from disk: `spawn`, `wait`, `exec`, `fork` | Done, in `main` (#32) |
 | P3 | Threads, futexes, pipes, signals | Done, in `main` (#33, #41, #42) |
-| P4 | Users and permissions | In work on `feat/p4-users` |
+| P4 | Users and permissions | Done on `feat/p4-users`, not pushed |
 | P5 | Networking | Not designed |
 | D3, P6 | Pixel 6 Pro drivers | Blocked: needs the phone |
 
@@ -366,7 +373,8 @@ Decided on the way:
 - Each `run` command is a job with a number that all its descendants keep, so Ctrl-C reaches programs whose parent has ended.
 - A program that is ending can start no other. Otherwise the new one could escape Ctrl-C and even signal 9.
 - Ctrl-C and Ctrl-\ throw away what was typed ahead, as a Linux terminal does.
-- Until P4 a program may signal only itself and its descendants. The shell may signal any program.
+- Until P4 a program could signal only itself and its descendants; since then, the programs of its user. The shell may signal
+  any program.
 
 **Result of step 4:** the new tests found no mistake in the kernel. All 12 deliberate mistakes of steps 1 to 3 and all 10 of
 step 4 were caught. The two that only the host tests caught before are now caught on the kernel too, in 5 and in 4 of 5 boots.
@@ -430,7 +438,10 @@ Design: [`users-and-permissions.md`](../design/users-and-permissions.md).
 - [x] Step 2: IDs for each process, two calls, who may signal whom, limits per user, tests of the races
 - [x] Step 3: owners from ext2; checks in `open`, `spawn`, `exec` and on every directory of a path; owners on the test disk
 - [x] Step 4: screen and input, output of ordinary programs, shell (`as`, `kill user`), recovery when something is used up
-- [ ] Step 5: deliberate mistakes, full suite, measurements, independent review
+- [x] Step 5: deliberate mistakes, full suite, measurements, independent review
+
+Left open: no test notices if `fork` no longer asks for the heap's reserve again after it has waited for the process's lock, and
+the futex turn above.
 
 ### 5. P5, networking (large)
 

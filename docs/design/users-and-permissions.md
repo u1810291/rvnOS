@@ -286,6 +286,8 @@ Otherwise `EPERM`.
   by more than 2%, the measurement is not used.
 - It fails if a median is over 5% slower and the middle halves do not overlap, in two separate sets. Over 5% with an
   overlap: again with 40 boots.
+- **Result, 2026-12-30:** all within the limits ([benchmarks](../testing/benchmarks.md), "P4"). One value without a limit became slower:
+  a futex turn with two CPUs at once, by 22%; its cause is not proven.
 - Unchanged code differed by about 3% between builds here, so a tighter limit would fail by chance. Nothing is measured on the phone.
 
 ## Differences from Linux
