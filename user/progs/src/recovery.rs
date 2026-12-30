@@ -22,6 +22,8 @@ const SHARED: u64 = 28 << 20;
 /// Processes of `readers` that read, and the reading threads of each.
 const READERS: usize = 4;
 const WORKERS: usize = 50;
+/// Forks refused, 1 ms apart, before `readers` takes the heap for full.
+const REFUSALS: u32 = 20;
 /// What the lock holder of `readers` maps and unmaps.
 const LOCKED: u64 = 16 << 20;
 /// Set when the heap is full.
@@ -130,18 +132,47 @@ fn readers() -> ! {
         forks_and_maps();
     }
     sys::sleep_ms(GATE_MS);
-    sys::map(SHARED);
-    loop {
+    // All that is mapped here at once nearly fills the memory, so this too may be refused for a
+    // moment. Less will do.
+    let (mut size, mut refused) = (SHARED, 0);
+    let at = loop {
+        let at = sys::map(size);
+        if at >= 0 {
+            break at;
+        }
+        refused += 1;
+        if refused % REFUSALS == 0 && size > LOCKED / 4 {
+            size /= 2;
+        }
+        sys::sleep_ms(1);
+    };
+    // Forks that copy less and less: with copies of one size the heap could stay a little less than
+    // one of them away from full. A refusal alone says little: others fill the heap for a moment.
+    refused = 0;
+    while refused < REFUSALS || size > 4096 {
+        if refused == REFUSALS {
+            let half = (size / 2).next_multiple_of(4096);
+            sys::unmap(at as u64 + half, size - half);
+            (size, refused) = (half, 0);
+        }
         match sys::fork() {
             0 => idle(),
-            pid if pid < 0 => break,
+            pid if pid < 0 => {
+                refused += 1;
+                sys::sleep_ms(1);
+            }
             _ => {}
         }
     }
-    while sys::map(4096) >= 0 {}
-    while sys::pipe().is_ok() {}
     sys::write_to(u64::from(open_gate), &[0; READERS]);
-    idle()
+    // Goes on, so that the heap is full again whenever others give something back.
+    loop {
+        if sys::fork() == 0 {
+            while sys::pipe().is_ok() {}
+            idle();
+        }
+        sys::sleep_ms(1);
+    }
 }
 
 fn idle() -> ! {

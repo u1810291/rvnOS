@@ -429,6 +429,8 @@ const CASES: [(&str, u32); 7] = [
     ("readers", 2),
 ];
 const FIRST: u32 = 1001;
+/// The heap is full for `readers` when less than this is left above the reserve.
+const NEARLY_KIB: usize = 16;
 /// The most `kill user` may take to end all of them.
 const GONE_MS: u64 = 5000;
 /// Frames left when they count as used up.
@@ -444,6 +446,8 @@ struct Used {
     /// ASIDs the kernel can still take then.
     kernel_asids: usize,
     heap_free: u64,
+    /// [`above_reserve`].
+    above_reserve: usize,
     frames_free: usize,
     pipes: usize,
     ended_ms: u64,
@@ -463,6 +467,13 @@ fn system_threads() -> usize {
     core::iter::successors(sched::next_after(None), |t| sched::next_after(Some(t.tid))).count()
 }
 
+/// KiB of the heap that a program may still take, at most [`NEARLY_KIB`].
+fn above_reserve() -> usize {
+    (0..NEARLY_KIB)
+        .find(|kib| !crate::memory::may_grow((kib + 1) << 10))
+        .unwrap_or(NEARLY_KIB)
+}
+
 /// Whether `what` is used up, by the kernel's own counters.
 fn used_up(what: &str, users: &Range<u32>) -> bool {
     match what {
@@ -471,7 +482,9 @@ fn used_up(what: &str, users: &Range<u32>) -> bool {
         // These do not reach the limit of ASIDs by themselves: the test holds the rest.
         "asids" => running_of(users) == users.len() * USER_PROCESSES,
         // Whole blocks count, not bytes: pipes leave gaps in which nothing of the kernel fits.
-        "heap" | "readers" => crate::memory::heap_is_low(),
+        "heap" => crate::memory::heap_is_low(),
+        // Calls are refused already for what they would take, a little above the reserve.
+        "readers" => above_reserve() < NEARLY_KIB,
         "frames" => kcore::mm::frame_stats().0 < FRAMES_LEFT,
         _ => crate::pipe::new().is_none(),
     }
@@ -552,6 +565,7 @@ fn use_up(cpu: usize, what: &'static str, count: u32) -> Result<Used, String> {
     used.processes = processes().count();
     used.threads = system_threads();
     used.heap_free = kcore::mm::heap_stats().0;
+    used.above_reserve = above_reserve();
     used.frames_free = kcore::mm::frame_stats().0;
     used.pipes = crate::pipe::pipes();
     crate::shell::ps();
